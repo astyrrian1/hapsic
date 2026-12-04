@@ -1188,13 +1188,28 @@ class HapsicController(hass.Hass):
         self._restore_learning()
         self._invalidate_current_diagnostics()
 
-        # --- 3. RESTART HANDLING (Safety Park) ---
-        self.log("SYSTEM RESTART DETECTED: Executing Safety Park Protocol...", level="WARNING")
-        self.call_service("button/press", entity_id="button.zehnder_comfoair_q_a4cb9c_boost_off")
-        self.call_service("switch/turn_on", entity_id="switch.zehnder_comfoair_q_a4cb9c_auto_ventilation")
-        self.turn_off(self.SHELLY_LIGHT_ENTITY)
-        self.log("SAFETY PARK COMPLETE: Fan -> Auto, Valve -> 0V. Entering STANDBY.")
+        self.log("Controller restarting. Requesting safety park.", level="WARNING")
+        self._park_before_starting_control({})
 
+    def _park_before_starting_control(self, kwargs):
+        actions = (
+            ("light/turn_off", self.SHELLY_LIGHT_ENTITY),
+            ("button/press", "button.zehnder_comfoair_q_a4cb9c_boost_off"),
+            ("switch/turn_on", "switch.zehnder_comfoair_q_a4cb9c_auto_ventilation"),
+        )
+        failed_services = []
+        for service, entity in actions:
+            try:
+                self.call_service(service, entity_id=entity)
+            except Exception as error:
+                failed_services.append(f"{service}: {error}")
+
+        if failed_services:
+            self.log(f"Startup safety park will retry in 5 seconds: {', '.join(failed_services)}", level="WARNING")
+            self.run_in(self._park_before_starting_control, 5)
+            return
+
+        self.log("Safety park requested. Starting controller in STANDBY.")
         self.run_every(self.master_tick, "now", 5)
 
     # =========================================================================

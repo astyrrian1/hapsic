@@ -5,6 +5,11 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- Retry AppDaemon startup safety commands when Home Assistant services are
+  temporarily unavailable. Request humidifier shutdown first and wait for all
+  three service calls to return before starting the control loop.
+
 ## [v2.8.2] — 2026-10-18
 
 ### Fixed
