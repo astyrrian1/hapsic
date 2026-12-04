@@ -5,21 +5,20 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [v2.8.2] — 2026-12-03
+
 ### Fixed
 - Retry AppDaemon startup safety commands when Home Assistant services are
   temporarily unavailable. Request humidifier shutdown first and wait for all
   three service calls to return before starting the control loop.
-
-## [v2.8.2] — 2026-10-18
-
-### Fixed
 - Keep populated boiler curves within narrow Mission Control cards: use one
   commanded-voltage band per row and remove the oversized decorative text bars.
   Capacity, actual training counts and legacy-record compatibility are preserved.
 
 ### Deployment Notes
-Update the copied dashboard YAML to apply the layout fix. HACS does not replace
-manually installed dashboards. Controller and firmware behavior are unchanged.
+Restart AppDaemon after updating HAPSIC to load the startup fix. Update the
+manually installed Mission Control dashboard YAML to apply the layout fix.
+HACS updates the controller package. The dashboard YAML is installed separately.
 
 ## [v2.8.1] — 2026-10-17
 
