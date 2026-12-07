@@ -1,0 +1,34 @@
+---
+# A successful acquisition qualifies dry-out even if the analog value is steady.
+rest_command:
+  hapsic_read_duct_rh:
+    url: !secret hapsic_shelly_input_status_url
+    timeout: 2
+
+template:
+  - triggers:
+      - trigger: time_pattern
+        seconds: "/5"
+    actions:
+      - action: rest_command.hapsic_read_duct_rh
+        response_variable: reply
+        continue_on_error: true
+      - variables:
+          reading: >-
+            {% set body = reply.content if reply is defined and reply.status == 200 else none %}
+            {% if body is mapping and body.get('id') == 100 and not body.get('errors')
+                  and body.get('percent') is number and body.percent is not boolean
+                  and 0 <= body.percent <= 100 %}
+              {{ body.percent }}
+            {% else %}
+              {{ none }}
+            {% endif %}
+    sensor:
+      - name: HAPSIC Sampled Duct RH
+        unique_id: hapsic_sampled_duct_rh
+        unit_of_measurement: "%"
+        device_class: humidity
+        availability: "{{ reading is number }}"
+        state: "{{ reading }}"
+        attributes:
+          sampled_at: "{{ now().isoformat() if reading is number else none }}"
