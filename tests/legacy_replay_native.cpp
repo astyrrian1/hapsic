@@ -299,8 +299,8 @@ int main(int argc, char **argv) {
       return 2;
     test_ms = static_cast<uint32_t>(stamp * 1000);
     duct_t.state = dt;
-    duct_rh.state = dr;
-    flow.state = sf;
+    duct_rh.publish_state(dr);
+    flow.publish_state(sf);
     extract.state = ef;
     room_t.state = rt;
     room_rh.state = rr;
@@ -325,6 +325,8 @@ int main(int argc, char **argv) {
       actual.run_diagnostics();
     }
 #ifndef LEGACY_BASELINE
+    if (mode == 'F')
+      assert(std::abs(steam.last * 10.0f - actual.steam_voltage_) < 0.0001f);
     std::string payload = actual.legacy_telemetry_json();
 #else
     auto number = [](float v) { return std::isfinite(v) ? std::to_string(v) : std::string("null"); };

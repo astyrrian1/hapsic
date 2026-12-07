@@ -144,6 +144,7 @@ void HapsicController::setup() {
   last_ha_update_ms_ = esp_timer_get_time() / 1000;
 
   restore_learning();
+  setup_recovery();
 
   // Reset PRD batch timers
   boil_achieved_ = false;
@@ -257,17 +258,21 @@ void HapsicController::update() {
     active_cruise_ticks_ = 0;
   }
 
+  recovery_firing_ = steam_voltage_ >= 3.5f;
+  recovery_demand_ = false;
   bool sensors_ok = read_sensors();
   if (!sensors_ok) {
     if (fsm_state_ != INITIALIZING) {
       trigger_fault(pending_sensor_fault_reason_);
     }
+    apply_recovery(false);
     write_output();
     publish_telemetry();
     return;
   }
 
   if (execute_interlocks()) {
+    apply_recovery(false);
     write_output();
     publish_telemetry();
     return;
@@ -285,15 +290,7 @@ void HapsicController::update() {
     steam_voltage_ = 0.0f;
   }
 
-  // Unfiltered Hardware E-Stop (Overrides ALL loops and states)
-  if (raw_duct_rh_ >= 88.0f) {
-    if (steam_voltage_ > 0.0f) {
-      ESP_LOGW("hapsic", "SAFETY ABORT: Raw Duct RH (%.1f%%) critically high! Forcing 0.0V.", raw_duct_rh_);
-    }
-    steam_voltage_ = 0.0f;
-    stasis_active_ = false;
-  }
-
+  apply_recovery(fsm_state_ == ACTIVE_CRUISE || fsm_state_ == ACTIVE_TURBO || fsm_state_ == TURBO_PENDING);
   write_output();
   run_diagnostics();
   update_economy_advisory();
@@ -819,7 +816,7 @@ void HapsicController::execute_loop_a() {
     // Freeze
   } else if (is_target_infeasible_ && error > 0) {
     // Feasibility Freeze
-  } else {
+  } else if (recovery_.record.mode == RecoveryMode::NORMAL) {
     integrator_a_ += error;
   }
 
@@ -872,7 +869,8 @@ void HapsicController::execute_loop_b() {
 #ifdef DESK_MODE
   // Shadow Integrator (Mode C): Override integrator to track production
   uint32_t now_ms = millis();
-  if (shadow_mode_active_ && shadow_prod_voltage_ >= 0.0f && (now_ms - shadow_last_update_ms_) < 30000) {
+  if (recovery_.record.mode == RecoveryMode::NORMAL && shadow_mode_active_ && shadow_prod_voltage_ >= 0.0f &&
+      (now_ms - shadow_last_update_ms_) < 30000) {
     // Back-compute integrator so ideal_voltage matches production output
     if (KI_B > 0.001f) {
       integrator_b_ = (shadow_prod_voltage_ - v_ff_ - p_term) / KI_B;
@@ -884,6 +882,9 @@ void HapsicController::execute_loop_b() {
 #endif
 
   float quantized_target = roundf(ideal_voltage_ * 2.0f) / 2.0f;
+  recovery_demand_ = ideal_voltage_ >= 3.5f;
+  if (recovery_.record.mode != RecoveryMode::NORMAL)
+    return;
 
   float next_voltage = 0.0f;
   active_limit_ = "NONE";
@@ -1009,7 +1010,72 @@ void HapsicController::execute_loop_b() {
 // OUTPUT WRITING
 // =============================================================================
 
+void HapsicController::setup_recovery() {
+  if (duct_rh_sensor_)
+    duct_rh_sensor_->add_on_state_callback(
+        [this](float value) { rh_report_ = std::isfinite(value) ? esp_timer_get_time() / 1e6 : NAN; });
+  if (supply_flow_sensor_)
+    supply_flow_sensor_->add_on_state_callback(
+        [this](float value) { flow_report_ = std::isfinite(value) ? esp_timer_get_time() / 1e6 : NAN; });
+  recovery_pref_ = global_preferences->make_preference<RecoveryCheckpoint>(fnv1_hash("hapsic_recovery_v1"));
+  if (recovery_pref_.load(&saved_recovery_)) {
+    auto mode = saved_recovery_.mode;
+    recovery_error_ = mode > RecoveryMode::AIRFLOW_HOLD || !std::isfinite(saved_recovery_.reference) ||
+                      saved_recovery_.reference < 0 ||
+                      (mode >= RecoveryMode::MINIMUM_FIRE && !saved_recovery_.reference);
+    if (recovery_error_) {
+      recovery_.cap = 0;
+      return;
+    }
+    recovery_.record = saved_recovery_;
+    if (mode == RecoveryMode::MINIMUM_FIRE)
+      recovery_.record.mode = RecoveryMode::AIRFLOW_HOLD;
+    if (mode != RecoveryMode::NORMAL) {
+      recovery_.cap = 0;
+      recovery_.deadline = esp_timer_get_time() / 1e6 + 300;
+      recovery_.reason = "RESTART_HOLD";
+    }
+  }
+}
+
+void HapsicController::apply_recovery(bool enabled) {
+  auto previous = recovery_.record.mode;
+  float previous_flow = recovery_.record.reference;
+  auto rh = sensor_value(duct_rh_sensor_);
+  auto flow = sensor_value(supply_flow_sensor_);
+  double report = std::isfinite(rh_report_) && std::isfinite(flow_report_) ? std::min(rh_report_, flow_report_) : NAN;
+  recovery_.step(esp_timer_get_time() / 1e6, rh, flow, report, enabled, recovery_demand_, 9.5f - (duct_rh_ - 82) * 1.6f,
+                 recovery_firing_);
+  if (previous != RecoveryMode::NORMAL || recovery_.record.mode != RecoveryMode::NORMAL) {
+    stasis_active_ = false;
+    stasis_timer_sec_ = upward_rate_ticks_ = downward_rate_ticks_ = 0;
+    steam_voltage_ = enabled && recovery_demand_ ? recovery_.cap : 0;
+  }
+  const auto &record = recovery_.record;
+  if (!recovery_error_ && (saved_recovery_.mode != record.mode || saved_recovery_.reference != record.reference)) {
+    if (recovery_.cap == 0)
+      write_output();
+    if (recovery_pref_.save(&record) && global_preferences->sync())
+      saved_recovery_ = record;
+    else {
+      if (record.mode == RecoveryMode::NORMAL) {
+        recovery_ = DuctRecovery{};
+        recovery_.record = {RecoveryMode::AIRFLOW_HOLD, previous_flow};
+        recovery_.deadline = esp_timer_get_time() / 1e6 + 300;
+        recovery_.remaining = 300;
+      }
+      recovery_.cap = steam_voltage_ = 0;
+      recovery_.reason = "CHECKPOINT_FAILED";
+    }
+  }
+  if (recovery_error_) {
+    recovery_.cap = steam_voltage_ = 0;
+    recovery_.reason = "CHECKPOINT_UNREADABLE";
+  }
+}
+
 void HapsicController::write_output() {
+  steam_voltage_ = std::min(steam_voltage_, recovery_.cap);
   if (steam_dac_) {
     steam_dac_->set_level(steam_voltage_ / 10.0f);
   }
@@ -1251,7 +1317,24 @@ float HapsicController::get_effective_max_capacity() {
 // TELEMETRY — MQTT JSON + HA Text Sensors
 // =============================================================================
 
+void HapsicController::update_airflow_shadow() {
+  const auto now = esp_timer_get_time() / 1e6;
+  const auto flow = sensor_value(supply_flow_sensor_);
+  const auto rh = sensor_value(duct_rh_sensor_);
+  airflow_shadow_v_ = NAN;
+  if (!std::isfinite(flow) || flow <= 0 || !std::isfinite(rh))
+    return;
+  shadow_samples_[shadow_index_] = {now, flow};
+  shadow_index_ = (shadow_index_ + 1) % 13;
+  float peak = flow;
+  for (const auto &sample : shadow_samples_)
+    if (now - sample.time <= 60)
+      peak = std::max(peak, sample.flow);
+  airflow_shadow_v_ = rh >= 82 && flow <= .9f * peak ? 0 : steam_voltage_;
+}
+
 void HapsicController::publish_telemetry() {
+  update_airflow_shadow();
   steam_mass_kg_hr_ = steam_voltage_ / 10.0f * max_capacity_;
   if (fsm_state_ == FAULT)
     boil_status_ = "UNKNOWN";
@@ -1414,6 +1497,8 @@ std::string HapsicController::legacy_telemetry_json() {
       json, sizeof(json),
       "{"
       "\"fsm\":{\"state\":\"%s\",\"fault_reason\":\"%s\"},"
+      "\"airflow_shadow_v\":%.2f,"
+      "\"recovery\":{\"state\":\"%s\",\"reason\":\"%s\",\"remaining_s\":%.0f,\"reference_m3h\":%.3f,\"cap_v\":%.1f},"
       "\"feasibility\":{\"max_achievable_dp\":%.2f,\"is_infeasible\":%s,"
       "\"total_loss_cfm\":%.2f},"
       "\"loop_a\":{\"sp_user_target\":%.2f,\"pv_room_dp\":%.2f,\"error\":%"
@@ -1442,21 +1527,22 @@ std::string HapsicController::legacy_telemetry_json() {
       "\"boiler_curve\":[%.3f,%.3f,%.3f,%.3f],"
       "\"boiler_curve_samples\":[%u,%u,%u,%u]}"
       "}",
-      state_name(fsm_state_), fault_reason_.c_str(), max_achievable_dp_, is_target_infeasible_ ? "true" : "false",
-      total_loss_cfm_, target_room_dp_, room_dp_, loop_a_error, loop_a_p_term, loop_a_i_term, integrator_a_, "false",
-      target_duct_dp_, target_duct_dp_, duct_dp_, loop_b_error, v_ff_, loop_b_p_term, loop_b_i_term, integrator_b_,
-      "false", ideal_voltage_, boil_achieved_ ? "true" : "false", stasis_active_ ? "true" : "false", stasis_timer_sec_,
-      zero_volt_ticks_, ceiling_volts_, active_limit_.c_str(), loss.c_str(), flux.c_str(), duct_derivative_,
-      structure_velocity_, supply_dp_, outdoor_dp_, duct_rh_, duct_temp_fallback_active_ ? "true" : "false",
-      steam_voltage_, steam_mass_kg_hr_ / 0.453592f, economy_advisory_active_ ? "true" : "false",
-      economy_advisory_severe_ ? "true" : "false", economy_steaming_active_ ? "true" : "false",
-      economy_useful_demand_ ? "true" : "false", economy_passive_import_candidate_ ? "true" : "false",
-      economy_passive_import_lbs_hr_, economy_passive_export_lbs_hr_, economy_advisory_reason_.c_str(),
-      economy_negative_streak_sec_ / 60.0f, economy_severe_streak_sec_ / 60.0f, economy_recovery_streak_sec_ / 60.0f,
-      economy_advisory_target_delta_, chi_eligible_ ? "true" : "false", ratio.c_str(), chi_ema_, boil_status_.c_str(),
-      get_effective_max_capacity(), measured.c_str(), prod_eff, boiler_curve_[0], boiler_curve_[1], boiler_curve_[2],
-      boiler_curve_[3], boiler_curve_counts_[0], boiler_curve_counts_[1], boiler_curve_counts_[2],
-      boiler_curve_counts_[3]);
+      state_name(fsm_state_), fault_reason_.c_str(), airflow_shadow_v_, recovery_.name(), recovery_.reason,
+      recovery_.remaining, recovery_.record.reference, recovery_.cap, max_achievable_dp_,
+      is_target_infeasible_ ? "true" : "false", total_loss_cfm_, target_room_dp_, room_dp_, loop_a_error, loop_a_p_term,
+      loop_a_i_term, integrator_a_, "false", target_duct_dp_, target_duct_dp_, duct_dp_, loop_b_error, v_ff_,
+      loop_b_p_term, loop_b_i_term, integrator_b_, "false", ideal_voltage_, boil_achieved_ ? "true" : "false",
+      stasis_active_ ? "true" : "false", stasis_timer_sec_, zero_volt_ticks_, ceiling_volts_, active_limit_.c_str(),
+      loss.c_str(), flux.c_str(), duct_derivative_, structure_velocity_, supply_dp_, outdoor_dp_, duct_rh_,
+      duct_temp_fallback_active_ ? "true" : "false", steam_voltage_, steam_mass_kg_hr_ / 0.453592f,
+      economy_advisory_active_ ? "true" : "false", economy_advisory_severe_ ? "true" : "false",
+      economy_steaming_active_ ? "true" : "false", economy_useful_demand_ ? "true" : "false",
+      economy_passive_import_candidate_ ? "true" : "false", economy_passive_import_lbs_hr_,
+      economy_passive_export_lbs_hr_, economy_advisory_reason_.c_str(), economy_negative_streak_sec_ / 60.0f,
+      economy_severe_streak_sec_ / 60.0f, economy_recovery_streak_sec_ / 60.0f, economy_advisory_target_delta_,
+      chi_eligible_ ? "true" : "false", ratio.c_str(), chi_ema_, boil_status_.c_str(), get_effective_max_capacity(),
+      measured.c_str(), prod_eff, boiler_curve_[0], boiler_curve_[1], boiler_curve_[2], boiler_curve_[3],
+      boiler_curve_counts_[0], boiler_curve_counts_[1], boiler_curve_counts_[2], boiler_curve_counts_[3]);
 
   if (length < 0 || static_cast<size_t>(length) >= sizeof(json))
     return "{}";

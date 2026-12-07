@@ -701,8 +701,16 @@ class DeliveryObserver:
             raise ValueError("Malformed diagnostic storage") from error
 
 
+def source_timestamp(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return value
+    if isinstance(value, str):
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    raise ValueError("Missing source timestamp")
+
+
 class DiagnosticStore:
-    """Versioned atomic storage outside the HACS-installed source directory."""
+    """Atomic JSON checkpoints outside the HACS-installed source directory."""
 
     def __init__(self, path):
         self.path = Path(path)
@@ -847,12 +855,6 @@ class HapsicDiagnostics(hass.Hass):
                 self.observer.zero_since = self.observer.demand_since = None
             self.observer.interrupt("MESSAGE_REJECTED")
 
-    @staticmethod
-    def _timestamp(value):
-        if DeliveryObserver._finite(value): return value
-        if isinstance(value, str): return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
-        raise ValueError("Missing source timestamp")
-
     def _snapshot(self):
         snapshot = {}
         for key, binding in self.sources.items():
@@ -865,7 +867,7 @@ class HapsicDiagnostics(hass.Hass):
                 value = float(state["state"])
                 if not math.isfinite(value): continue
                 unit = attrs.get("unit_of_measurement", binding.get("unit"))
-                snapshot[key] = dict(value=value, unit=unit, reported_at=self._timestamp(timestamp),
+                snapshot[key] = dict(value=value, unit=unit, reported_at=source_timestamp(timestamp),
                                      report_id=str(timestamp), source=binding["entity"],
                                      verified=binding.get("reporting_verified", False),
                                      accuracy=binding.get("accuracy"))
@@ -950,6 +952,100 @@ class HapsicDiagnostics(hass.Hass):
 
     def terminate(self):
         self.worker.shutdown(wait=False, cancel_futures=True)
+
+
+def airflow_shadow(samples, now, flow, rh, applied):
+    """Observation only: propose a preemptive stop for a wet duct during a rapid flow decline."""
+    while samples and samples[0][0] < now - 60:
+        samples.popleft()
+    if not math.isfinite(flow) or flow <= 0 or not math.isfinite(rh):
+        return None
+    samples.append((now, flow))
+    peak = max(value for _, value in samples)
+    return 0.0 if rh >= 82 and flow <= 0.9 * peak else applied
+
+
+class DuctRecovery:
+    """Deterministic post-trip guard. Times are monotonic seconds in one clock domain."""
+
+    def __init__(self, state="NORMAL", reference=0.0, now=0.0):
+        if state not in ("NORMAL", "DRYING", "MINIMUM_FIRE", "AIRFLOW_HOLD"):
+            raise ValueError("Invalid duct recovery state")
+        needs_flow = state in ("MINIMUM_FIRE", "AIRFLOW_HOLD")
+        if type(reference) not in (float, int) or not math.isfinite(reference) or reference < 0:
+            raise ValueError("Invalid recovery airflow")
+        if needs_flow and not reference:
+            raise ValueError("Invalid recovery airflow")
+        self.state = state
+        self.reference = reference
+        self.deadline = now + 300 if state != "NORMAL" else 0
+        self.last_tick = self.last_report = math.nan
+        self.dry_since = self.lift_since = self.run_since = None
+        self.cap = 9.5 if state == "NORMAL" else 0.0
+        self.reason = "NORMAL" if state == "NORMAL" else "RESTART_HOLD"
+        self.remaining = max(0, self.deadline - now)
+
+    def step(self, now, rh, flow, report, enabled, demand, ceiling, was_firing):
+        """report is the older of the latest RH and flow observations. NaN means unavailable."""
+        if not (0 <= now - self.last_tick <= 30 and 0 <= report - self.last_report <= 30):
+            self.dry_since = self.lift_since = self.run_since = None
+        self.last_tick, self.last_report = now, report
+        fresh = 0 <= now - report <= 30 and 0 <= rh <= 100 and math.isfinite(flow) and flow >= 20
+        high = rh >= 88
+        if high:
+            self.deadline = now + 300
+            if self.state == "NORMAL":
+                self.state = "DRYING"
+        failed = self.state == "MINIMUM_FIRE" and (high or (was_firing and ceiling < 3.5))
+        if failed:
+            self.state = "AIRFLOW_HOLD"
+            if math.isfinite(flow) and flow >= 20:
+                self.reference = flow
+            self.deadline = now + 300
+
+        def since(start, condition):
+            if not condition:
+                return None
+            return now if start is None else start
+
+        dry = enabled and fresh and rh < 80
+        lifted = enabled and fresh and self.reference > 0 and flow * 100 >= self.reference * 115
+        self.dry_since = since(self.dry_since, dry)
+        self.lift_since = since(self.lift_since, lifted)
+        self.run_since = since(self.run_since, dry and lifted and was_firing and demand
+                               and ceiling >= 3.5 and self.state == "MINIMUM_FIRE")
+
+        def qualified(start):
+            return start is not None and report - start >= 60
+
+        self.remaining = max(0.0, self.deadline - now)
+        self.cap = 0.0
+        self.reason = self.state
+        if self.state == "NORMAL":
+            self.cap = 9.5
+            return
+        if not enabled or not fresh:
+            self.reason = "INTERLOCK" if not enabled else "STALE_INPUT"
+            return
+        if self.remaining or not demand or not ceiling >= 3.5:
+            self.reason = "DRYING_TIMER" if self.remaining else "DEMAND_OR_CEILING"
+            return
+        if self.state in ("DRYING", "AIRFLOW_HOLD"):
+            if not qualified(self.dry_since):
+                self.reason = "DRY_RH_REQUIRED"
+                return
+            if self.state == "AIRFLOW_HOLD" and not qualified(self.lift_since):
+                self.reason = "AIRFLOW_INCREASE_REQUIRED"
+                return
+            if self.state == "DRYING":
+                self.reference = flow
+            self.state = "MINIMUM_FIRE"
+        if qualified(self.run_since):
+            self.state = "NORMAL"
+            self.reference = 0.0
+        # Hand control back at the applied voltage on the release tick.
+        self.cap = 3.5
+        self.reason = "MINIMUM_FIRE"
 
 
 class HapsicController(hass.Hass):
@@ -1185,6 +1281,25 @@ class HapsicController(hass.Hass):
         self.boiler_curve_counts = [0] * self.BOILER_CURVE_BINS
         self.boiler_curve = [0.0] * self.BOILER_CURVE_BINS
 
+        self.recovery_store = DiagnosticStore(getattr(self, "args", {}).get(
+            "recovery_path", "/config/hapsic-data/duct-recovery-v1.json"))
+        self.recovery_error = False
+        try:
+            record = self.recovery_store.load()
+            mode = record["state"]
+            # An interrupted trial has no known outcome.
+            self.recovery = DuctRecovery("AIRFLOW_HOLD" if mode == "MINIMUM_FIRE" else mode,
+                                         record["reference"], time.monotonic())
+        except FileNotFoundError:
+            self.recovery = DuctRecovery()
+        except (ValueError, TypeError, KeyError, OSError) as error:
+            self.recovery = DuctRecovery("DRYING", now=time.monotonic())
+            self.recovery_error = True
+            self.log(f"Duct recovery checkpoint unreadable: {error}", level="ERROR")
+        self.recovery_reports = {}
+        self.shadow_flow_samples = deque(maxlen=13)
+        self.recovery_saved = (self.recovery.state, self.recovery.reference)
+        self.recovery_demand = False
         self._restore_learning()
         self._invalidate_current_diagnostics()
 
@@ -1672,7 +1787,72 @@ class HapsicController(hass.Hass):
     # 3. MASTER SCHEDULER
     # =========================================================================
 
+    def _recovery_observation(self, entity, now):
+        try:
+            meta = self.get_state(entity, attribute="all")
+        except Exception:
+            # Missing report metadata inhibits recovery even when an old scalar is still readable.
+            return math.nan, math.nan
+        if isinstance(meta, dict):
+            try:
+                value = float(meta["state"])
+                stamp = source_timestamp(meta.get("last_reported") or meta["last_updated"])
+                age = time.time() - stamp
+                if 0 <= age <= 30 and math.isfinite(value):
+                    saved = self.recovery_reports.get(entity)
+                    if saved is None or stamp != saved[0]:
+                        saved = (stamp, now - age)
+                        self.recovery_reports[entity] = saved
+                    if 0 <= now - saved[1] <= 30:
+                        return value, saved[1]
+            except (ValueError, KeyError, TypeError, OverflowError):
+                pass
+        return math.nan, math.nan
+
+    def _apply_recovery(self, enabled):
+        guard = self.recovery
+        now = time.monotonic()
+        rh = getattr(self, "raw_duct_rh", math.nan)
+        flow = getattr(self, "supply_flow", math.nan)
+        report = math.nan
+        raw, rh_time = self._recovery_observation(self.SHELLY_DUCT_RH_ENTITY, now)
+        if math.isfinite(raw):
+            rh = max(raw, rh) if rh >= 88 else raw
+        if guard.state != "NORMAL" or rh >= 88:
+            live_flow, flow_time = self._recovery_observation("sensor.hapsic_supply_flow", now)
+            if math.isfinite(live_flow):
+                flow = live_flow
+            if math.isfinite(rh_time) and math.isfinite(flow_time):
+                report = min(rh_time, flow_time)
+        previous, previous_flow = guard.state, guard.reference
+        ceiling = 9.5 - (getattr(self, "duct_rh", math.nan) - 82) * 1.6
+        guard.step(now, rh, flow, report, enabled, self.recovery_demand, ceiling, self.recovery_firing)
+        guarded = previous != "NORMAL" or guard.state != "NORMAL"
+        if guarded:
+            self.stasis_active = False
+            self.stasis_timer = self.upward_rate_ticks = self.downward_rate_ticks = 0
+            self.steam_voltage = guard.cap if enabled and self.recovery_demand else 0.0
+        key = (guard.state, guard.reference)
+        if key != self.recovery_saved and not self.recovery_error:
+            # De-energize before synchronous checkpoint I/O on a trip.
+            if guard.cap == 0:
+                self.write_output()
+            try:
+                self.recovery_store.save(dict(state=key[0], reference=key[1]))
+                self.recovery_saved = key
+            except OSError as error:
+                if guard.state == "NORMAL":
+                    self.recovery = guard = DuctRecovery("AIRFLOW_HOLD", previous_flow, now)
+                guard.cap = self.steam_voltage = 0.0
+                guard.reason = "CHECKPOINT_FAILED"
+                self.log(f"Duct recovery checkpoint failed: {error}", level="ERROR")
+        if self.recovery_error:
+            guard.cap = self.steam_voltage = 0.0
+            guard.reason = "CHECKPOINT_UNREADABLE"
+
     def master_tick(self, kwargs):
+        self.recovery_demand = False
+        self.recovery_firing = self.steam_voltage >= 3.5
         self._invalidate_current_diagnostics()
         now = time.time()
         self.dt = now - self.last_tick_ts
@@ -1698,6 +1878,9 @@ class HapsicController(hass.Hass):
         if not valid_sensors:
             startup_age = now - self.startup_ts
             if startup_age < 90.0:
+                self._apply_recovery(False)
+                self.steam_voltage = 0.0
+                self.write_output()
                 self.log(
                     f"HAL: Sensors not ready ({startup_age:.0f}s "
                     f"since startup). Waiting in STANDBY.",
@@ -1772,15 +1955,7 @@ class HapsicController(hass.Hass):
             self.downward_rate_ticks = 0
             self.boil_achieved = False
 
-        # Unfiltered Hardware E-Stop (Overrides ALL loops and states)
-        if hasattr(self, 'raw_duct_rh') and self.raw_duct_rh >= 88.0:
-            if self.steam_voltage > 0.0:
-                self.log(
-                    f"SAFETY ABORT: Raw Duct RH ({self.raw_duct_rh:.1f}%) critically high! Forcing 0.0V.",
-                    level="WARNING",
-                )
-            self.steam_voltage = 0.0
-            self.stasis_active = False
+        self._apply_recovery(self.fsm_state in ("ACTIVE_CRUISE", "ACTIVE_TURBO", "TURBO_PENDING"))
 
         self.write_output()
         self.run_diagnostics()
@@ -1916,6 +2091,8 @@ class HapsicController(hass.Hass):
                 self.call_service("switch/turn_on", entity_id="switch.zehnder_comfoair_q_a4cb9c_auto_ventilation")
 
     def trigger_fault(self, reason):
+        self.recovery_firing = self.steam_voltage >= 3.5
+        self._apply_recovery(False)
         if self.fsm_state != "FAULT":
             self.log(f"FSM: FAULT TRIGGERED - {reason}", level="ERROR")
             self.fsm_state = "FAULT"
@@ -1965,7 +2142,7 @@ class HapsicController(hass.Hass):
         elif ideal_output > max_clamp and error > 0:
             freeze_integrator = True
 
-        if not freeze_integrator:
+        if not freeze_integrator and self.recovery.state == "NORMAL":
             self.integrator_a += (error * dt_factor)
 
         output_dp = active_target_dp + (Kp * error) + (Ki * self.integrator_a)
@@ -1997,6 +2174,9 @@ class HapsicController(hass.Hass):
         v_trim = (Kp_b * error) + (Ki_b * self.integrator_b)
         ideal_voltage = v_ff + v_trim
         quantized_target = round(ideal_voltage * 2.0) / 2.0
+        self.recovery_demand = ideal_voltage >= 3.5
+        if self.recovery.state != "NORMAL":
+            return
 
         next_voltage = self.steam_voltage
         shattered_this_tick = False
@@ -2091,6 +2271,7 @@ class HapsicController(hass.Hass):
         self.steam_voltage = next_voltage
 
     def write_output(self):
+        self.steam_voltage = min(self.steam_voltage, self.recovery.cap)
         physical_volts = self.steam_voltage
         if physical_volts < 2.0:
             physical_volts = 0.0
@@ -2315,6 +2496,12 @@ class HapsicController(hass.Hass):
             struct_vel = (self.room_dp - self.room_dp_buffer[0]) * 4
 
         payload = {
+            "airflow_shadow_v": airflow_shadow(self.shadow_flow_samples, time.monotonic(),
+                                              getattr(self, "supply_flow", math.nan),
+                                              getattr(self, "raw_duct_rh", math.nan), self.steam_voltage),
+            "recovery": dict(state=self.recovery.state, reason=self.recovery.reason,
+                             remaining_s=round(self.recovery.remaining), reference_m3h=self.recovery.reference,
+                             cap_v=self.recovery.cap),
             "fsm": {
                 "state": self.fsm_state,
                 "fault": self.fault_reason,

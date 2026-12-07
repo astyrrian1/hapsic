@@ -5,6 +5,12 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Duct high-humidity recovery
+
+- An 88% post-steam RH trip now holds the actuator at zero for at least five minutes. Resumption requires a full minute below 80% and starts at a maximum of 3.5 V.
+- A failed minimum-fire trial holds steam off at that airflow across restarts. A sustained 15% increase in measured supply flow permits another guarded trial.
+- MQTT telemetry includes the recovery state, reason, reference flow, remaining hold time, applied recovery cap, and an observation-only airflow reduction candidate. See [replay and commissioning](docs/duct-recovery.md).
+
 ## [v2.8.2] — 2026-12-03
 
 ### Fixed
