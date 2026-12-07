@@ -17,6 +17,7 @@
 #include <limits>
 #include <string>
 
+#include "duct_recovery.h"
 #include "esphome/core/component.h"
 #include "esphome/core/preferences.h"
 
@@ -453,7 +454,21 @@ class HapsicController : public PollingComponent {
   uint32_t boiler_curve_counts_[4] = {0, 0, 0, 0};
 
   // NVS persistence
-  ESPPreferenceObject pref_;
+  ESPPreferenceObject pref_, recovery_pref_;
+  DuctRecovery recovery_;
+  struct FlowSample {
+    double time = -100;
+    float flow = 0;
+  };
+  FlowSample shadow_samples_[13]{};
+  unsigned shadow_index_ = 0;
+  float airflow_shadow_v_ = NAN;
+  void update_airflow_shadow();
+  RecoveryCheckpoint saved_recovery_{};
+  double rh_report_ = NAN, flow_report_ = NAN;
+  bool recovery_firing_ = false, recovery_demand_ = false, recovery_error_ = false;
+  void apply_recovery(bool enabled);
+  void setup_recovery();
   int nvs_persist_counter_ = 0;
 
   // Manual reset flag

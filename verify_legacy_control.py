@@ -23,7 +23,7 @@ def build(binary, baseline=None):
         )
         source.with_name("hapsic.h").write_bytes((folder / "src/esphome/components/hapsic/hapsic.h").read_bytes())
         objects = [p for p in objects if not str(p).endswith("/hapsic/hapsic.o")]
-        extra = ["-DLEGACY_BASELINE", str(source)]
+        extra = ["-DLEGACY_BASELINE", "-I", str(folder / "src/esphome/components/hapsic"), str(source)]
     subprocess.run(
         [
             "c++",
@@ -65,6 +65,23 @@ def verify(binary):
     assert invalid["physics"]["loss_vent"] is None
     assert invalid["physics"]["flux_net"] is None
     assert payload("overflow") == {}  # No truncated/invalid JSON is published.
+    # Drive the real component scheduler and CaptureOutput, including timestamped sensor callbacks.
+    frames = []
+    for t in range(0, 1240, 5):
+        rh = 88 if t in (400, 715) else 70
+        flow = 305 if t < 1020 else 386
+        frames.append(f"F {1000+t} 18 {rh} {flow} {flow} 20 25 16 40 8 35 12 2 0 0 0 0")
+    result = subprocess.check_output([str(binary), "frames"], input="\n".join(frames) + "\n", text=True)
+    rows = [json.loads(line) for line in result.splitlines()]
+    assert any(row["io"]["volts_out"] > 0 for row in rows[:80])
+    assert all(row["io"]["volts_out"] == 0 for row in rows[80:140])
+    assert rows[140]["io"]["volts_out"] == 3.5
+    assert rows[143]["recovery"]["state"] == "AIRFLOW_HOLD"
+    # The abrupt synthetic fan step also triggers the existing imbalance interlock.
+    assert rows[204]["recovery"]["reason"] == "INTERLOCK"
+    assert all(row["io"]["volts_out"] == 0 for row in rows[143:229])
+    assert rows[229]["io"]["volts_out"] == 3.5
+    assert rows[-1]["recovery"]["state"] == "NORMAL"
 
 
 def main():

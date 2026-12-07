@@ -3,7 +3,19 @@
 All notable changes to the HAPSIC Controller are documented here.
 Versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [v2.9.0] — 2026-12-07
+
+### Duct high-humidity recovery
+
+- An 88% post-steam RH trip now holds the actuator at zero for at least five minutes. Resumption requires a full minute below 80% and starts at a maximum of 3.5 V.
+- A failed minimum-fire trial holds steam off at that airflow across restarts. A sustained 15% increase in measured supply flow permits another guarded trial.
+- MQTT telemetry includes the recovery state, reason, reference flow, remaining hold time, applied recovery cap, and an observation-only airflow reduction candidate. See [replay and commissioning](docs/duct-recovery.md).
+
+### Installation and verification
+
+- Install [the HA sampling package](packages/hapsic_rh_sampling.yaml) and configure its endpoint before restarting AppDaemon. [Installation instructions](README.md#installation)
+- HA desk verification on Core 2026.12.0 covered stable inputs, disconnect, and reconnection. The on-site virtual actuator reached 3.5 V after 300 seconds, held 0 V for a 40-second sampling outage, and resumed at 3.5 V after a fresh reading.
+- This release is qualified for the AppDaemon controller. Keep physical PLC steam control disabled until its BAPI voltage conversion and high-limit trip pass a known-voltage test. The separate Zehnder gateway update requires its own deployment.
 
 ## [v2.8.2] — 2026-12-03
 

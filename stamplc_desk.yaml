@@ -267,7 +267,7 @@ sensor:
 
   - platform: homeassistant
     name: "HAPSIC Duct Humidity (Desk Mode)"
-    entity_id: sensor.shelly0110dimg3_28372f3e866c_input_100_analog
+    entity_id: sensor.hapsic_sampled_duct_rh
     id: duct_rh_scaled
 
   # --- Desk Mode: HA Shadows for zehnder_comfoair_q CAN Sensors ---

@@ -9,6 +9,8 @@ HAPSIC solves this with math.
 
 ## Installation
 
+For AppDaemon duct recovery, copy [hapsic_rh_sampling.yaml](packages/hapsic_rh_sampling.yaml) into your enabled HA packages directory. Add `hapsic_shelly_input_status_url` to HA's `secrets.yaml` with the full URL for your Shelly analog input, for example `http://<shelly-host>/rpc/Input.GetStatus?id=100`. The package validates input 100. Reload REST commands and template entities, or restart HA. Verify that `sensor.hapsic_sampled_duct_rh` has a numeric value and its `sampled_at` attribute advances every five seconds before restarting AppDaemon.
+
 ### Option 1: HACS (Recommended)
 
 1. Open HACS in Home Assistant
