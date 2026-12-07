@@ -1050,6 +1050,7 @@ class DuctRecovery:
 
 class HapsicController(hass.Hass):
     SHELLY_LIGHT_ENTITY = "light.shelly0110dimg3_28372f3e866c"
+    SAMPLED_DUCT_RH_ENTITY = "sensor.hapsic_sampled_duct_rh"
     SHELLY_DUCT_RH_ENTITY = "sensor.shelly0110dimg3_28372f3e866c_input_100_analog"
     HAPSIC_DUCT_TEMP_ENTITY = "sensor.hapsic_cleansed_post_steam_temp"
     HAPSIC_DUCT_RH_ENTITY = "sensor.hapsic_cleansed_post_steam_rh"
@@ -1796,7 +1797,12 @@ class HapsicController(hass.Hass):
         if isinstance(meta, dict):
             try:
                 value = float(meta["state"])
-                stamp = source_timestamp(meta.get("last_reported") or meta["last_updated"])
+                if entity == self.SAMPLED_DUCT_RH_ENTITY:
+                    stamp = source_timestamp((meta.get("attributes") or {}).get("sampled_at"))
+                    if not 0 <= value <= 100:
+                        return math.nan, math.nan
+                else:
+                    stamp = source_timestamp(meta.get("last_reported") or meta["last_updated"])
                 age = time.time() - stamp
                 if 0 <= age <= 30 and math.isfinite(value):
                     saved = self.recovery_reports.get(entity)
@@ -1815,7 +1821,7 @@ class HapsicController(hass.Hass):
         rh = getattr(self, "raw_duct_rh", math.nan)
         flow = getattr(self, "supply_flow", math.nan)
         report = math.nan
-        raw, rh_time = self._recovery_observation(self.SHELLY_DUCT_RH_ENTITY, now)
+        raw, rh_time = self._recovery_observation(self.SAMPLED_DUCT_RH_ENTITY, now)
         if math.isfinite(raw):
             rh = max(raw, rh) if rh >= 88 else raw
         if guard.state != "NORMAL" or rh >= 88:

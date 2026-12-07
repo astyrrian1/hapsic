@@ -187,7 +187,7 @@ def test_scheduler_commands_shelly_and_restores_failed_trial(monkeypatch, tmp_pa
         def read(entity, attribute=None):
             value = app.states.get(entity)
             if attribute == "all":
-                return {"state": value, "last_updated": clock[0]}
+                return {"state": value, "last_updated": clock[0], "attributes": {"sampled_at": clock[0]}}
             return value
 
         app.get_state = read
@@ -202,6 +202,7 @@ def test_scheduler_commands_shelly_and_restores_failed_trial(monkeypatch, tmp_pa
 
     def tick(rh):
         clock[0] += 5
+        app.states[app.SAMPLED_DUCT_RH_ENTITY] = str(rh)
         app.states[app.HAPSIC_DUCT_RH_ENTITY] = app.states[app.SHELLY_DUCT_RH_ENTITY] = str(rh)
         app.states[app.SHELLY_LIGHT_ENTITY] = "on" if app.steam_voltage else "off"
         app.master_tick({})
@@ -308,3 +309,20 @@ def test_cached_report_identity_cannot_advance_with_clock_jitter(monkeypatch, tm
     utc[0] += 4.999
     assert app._recovery_observation("rh", 1005) == (75, 999.5)
 
+
+
+def test_sampled_rh_uses_physical_acquisition_time(monkeypatch):
+    import hapsic_controller as module
+
+    app = module.HapsicController()
+    entity = "sensor.hapsic_sampled_duct_rh"
+    meta = {"state": "72.5", "last_updated": 1000.0, "attributes": {"sampled_at": 925.0}}
+    app.get_state = lambda *args, **kwargs: meta
+    app.recovery_reports = {}
+    monkeypatch.setattr(module.time, "time", lambda: 1000.0)
+    import math
+    assert math.isnan(app._recovery_observation(entity, 10)[0])
+    meta["attributes"]["sampled_at"] = 999.0
+    assert app._recovery_observation(entity, 10) == (72.5, 9.0)
+    meta["state"] = "unavailable"
+    assert math.isnan(app._recovery_observation(entity, 10)[0])
