@@ -25,7 +25,7 @@ import sys
 
 P_ATM = 88.6  # kPa (Amarillo altitude)
 RHO = 0.065   # lbs/ft^3
-MAX_CAPACITY = 2.7  # lbs/hr
+MAX_CAPACITY = 4.61  # lbs/hr
 MAX_VOLTAGE = 10.0
 MAX_DUCT_DP = 60.0  # °F
 
@@ -89,6 +89,7 @@ def assert_close(actual, expected, tol, label):
     else:
         fail_count += 1
         results.append(f"  ❌ {label}: got {actual:.4f}, expected {expected:.4f}, Δ={diff:.4f}, tol={tol}")
+        raise AssertionError(results[-1])
     return passed
 
 
@@ -99,6 +100,7 @@ def assert_true(condition, label):
     else:
         fail_count += 1
         results.append(f"  ❌ {label}: condition was False")
+        raise AssertionError(results[-1])
 
 
 # -------------------------------------------------------------------------

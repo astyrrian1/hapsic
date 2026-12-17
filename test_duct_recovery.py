@@ -88,13 +88,19 @@ def test_closed_loop_minimum_fire():
                     continue
                 filtered = 0.2 * raw + 0.8 * filtered
                 guard.step(t, raw, 305, t, True, True, 9.5 - (filtered - 82) * 1.6, output >= 3.5)
+                if guard.state == "NORMAL":
+                    # At handoff the cap stops being a voltage command.
+                    assert equilibrium == 76 and t >= starts[0] + 300 and guard.cap == 3.5
+                    break
                 if guard.cap != output:
                     if guard.cap:
                         starts.append(t)
                     pending[t + (10 if guard.cap else 12) + delay_offset] = guard.cap
                     output = guard.cap
-            assert len(starts) == 1 and starts[0] >= 300
-            assert guard.state == ("AIRFLOW_HOLD" if equilibrium == 92 else "MINIMUM_FIRE")
+            assert starts[0] >= 300
+            assert len(starts) == (3 if equilibrium == 92 else 1)
+            assert all(b - a >= 600 for a, b in zip(starts, starts[1:]))
+            assert guard.state == {76: "NORMAL", 84: "MINIMUM_FIRE", 92: "AIRFLOW_HOLD"}[equilibrium]
 
 
 def test_exact_boundaries_and_airflow_rearm():
@@ -156,6 +162,9 @@ def test_native_and_twin_match_every_frame(tmp_path):
                 1,
             )
         )
+    for t in range(2600, 5600, 5):
+        rh = {2600: 88, 2910: 88, 3520: 80, 3525: 88}.get(t, 70)
+        inputs.append((t, rh, 385, t, 1, 1, 9.5, 1))
     data = "".join(" ".join(map(str, row)) + "\n" for row in inputs)
     rows = subprocess.check_output([str(binary)], text=True, input=data).splitlines()
     guard = DuctRecovery()
@@ -166,7 +175,7 @@ def test_native_and_twin_match_every_frame(tmp_path):
         assert (state, reason) == (guard.state, guard.reason)
         assert (float(cap), float(remaining), float(reference)) == (guard.cap, guard.remaining, guard.reference)
         seen.add(state)
-    assert seen == {"NORMAL", "DRYING", "MINIMUM_FIRE", "AIRFLOW_HOLD"}
+    assert seen == {"NORMAL", "DRYING", "MINIMUM_FIRE", "AIRFLOW_HOLD", "LIMITED_FIRE", "RETRY_BACKOFF"}
 
 
 def test_scheduler_commands_shelly_and_restores_failed_trial(monkeypatch, tmp_path):
@@ -192,8 +201,17 @@ def test_scheduler_commands_shelly_and_restores_failed_trial(monkeypatch, tmp_pa
 
         app.get_state = read
         calls = []
-        app.turn_on = lambda entity, **kwargs: calls.append(kwargs["brightness"])
-        app.turn_off = lambda entity: calls.append(0)
+        app.packets = []
+
+        def service(name, **kwargs):
+            import json
+            if name.startswith("light/"):
+                calls.append(kwargs.get("brightness", 0))
+            if name == "mqtt/publish" and kwargs["topic"] == "hapsic/telemetry/state":
+                app.packets.append(json.loads(kwargs["payload"]))
+            assert not (name == "button/press" and "boost_60" in kwargs["entity_id"])
+
+        app.call_service = service
         app.initialize()
         app.fsm_state = "ACTIVE_CRUISE"
         return app, calls
@@ -229,6 +247,18 @@ def test_scheduler_commands_shelly_and_restores_failed_trial(monkeypatch, tmp_pa
         tick(70)
         assert app.recovery.cap == 0 and app.steam_voltage == 0
     assert app.recovery.state == "AIRFLOW_HOLD"
+    assert app.packets[-1]["fsm"]["state"] == "DUCT_HOLD"
+    assert app.packets[-1]["fsm"]["mode"] == "ACTIVE_CRUISE"
+    assert not app.packets[-1]["advisory"]["steaming_active"]
+    assert app.packets[-1]["recovery"]["remaining_s"] == 200
+    for _ in range(40):
+        tick(70)
+    assert app.packets[-1]["fsm"]["state"] == "DUCT_LIMITED"
+    assert calls[-1] == int(3.5 / 10 * 255)
+    for _ in range(61):
+        tick(70)
+    assert app.recovery.state == "NORMAL"
+    assert app.steam_voltage == 3.5
 
 
 
@@ -326,3 +356,74 @@ def test_sampled_rh_uses_physical_acquisition_time(monkeypatch):
     assert app._recovery_observation(entity, 10) == (72.5, 9.0)
     meta["state"] = "unavailable"
     assert math.isnan(app._recovery_observation(entity, 10)[0])
+
+
+def test_medium_recovery_handles_lag_and_releases_without_turbo():
+    # Dec 14. The 3.5 V retry reached 88.3% after 135 seconds at Medium.
+    guard = DuctRecovery()
+    for t in range(0, 435, 5):
+        guard.step(t, 88.1 if t == 0 else 70, 385.15, t, True, True, 9.5, guard.cap == 3.5)
+    assert guard.state == "MINIMUM_FIRE"
+    guard.step(435, 88.3, 385.15, 435, True, True, 9.5, True)
+    assert guard.cap == 0
+    for t in range(440, 1035, 5):
+        guard.step(t, 30, 385, t, True, True, 9.5, False)
+        assert guard.cap == 0
+    guard.step(1035, 30, 385, 1035, True, True, 9.5, False)
+    assert guard.cap == 3.5 and guard.state == "LIMITED_FIRE"
+    guard.step(1040, 80, 385, 1040, True, True, 9.5, True)
+    assert guard.cap == 0 and guard.state == "AIRFLOW_HOLD"
+    # Residual steam can still trip the hard limit after we stop.
+    guard.step(1045, 88, 385, 1045, True, True, 9.5, False)
+    assert guard.state == "RETRY_BACKOFF" and guard.remaining == 1800
+    for t in range(1050, 2845, 5):
+        guard.step(t, 40, 385, t, True, True, 9.5, False)
+        assert guard.cap == 0
+    for t in range(2845, 3155, 5):
+        guard.step(t, 70, 385, t, True, True, 9.5, t > 2845)
+        assert guard.cap == 3.5
+    assert guard.state == "NORMAL"
+
+
+def test_medium_retry_needs_current_dry_evidence_and_demand():
+    guard = DuctRecovery("AIRFLOW_HOLD", 385)
+    for t in range(0, 700, 5):
+        report = t if t < 565 or t >= 635 else 565
+        guard.step(t, 70, 385, report, True, t != 695, 9.5, False)
+        assert guard.cap == 0
+    guard.step(700, 70, 385, 700, True, True, 9.5, False)
+    assert guard.cap == 3.5
+    guard.step(705, 70, 385, 705, False, True, 9.5, True)
+    assert guard.cap == 0
+    guard.step(710, 70, 385, 710, True, True, 9.5, False)
+    assert guard.cap == 0
+
+
+def test_raw_shelly_trip_cannot_be_masked_by_dry_sample(tmp_path):
+    import hapsic_controller as module
+
+    from test_output_safety import ARGS, BASE_STATES
+
+    app = module.HapsicController()
+    app.args = dict(ARGS, recovery_path=str(tmp_path / "hold.json"))
+    app.states = dict(BASE_STATES)
+    app.initialize()
+    app.steam_voltage = 3.5
+    app.states[app.SHELLY_DUCT_RH_ENTITY] = "88"
+    app.states[app.HAPSIC_DUCT_RH_ENTITY] = "60"
+    app._recovery_observation = lambda entity, now: (60 if entity == app.SAMPLED_DUCT_RH_ENTITY else 385, now)
+    app.master_tick({})
+    assert app.steam_voltage == 0
+    assert app.recovery.state == "DRYING"
+
+
+def test_limited_retry_hard_trip_backoff_survives_restart():
+    guard = DuctRecovery("LIMITED_FIRE", 385)
+    guard.step(310, 88, 385, 310, True, True, 9.5, True)
+    assert guard.state == "RETRY_BACKOFF" and guard.cap == 0
+    restored = DuctRecovery(guard.state, guard.reference, now=2000)
+    for t in range(2000, 3800, 5):
+        restored.step(t, 30, 560, t, True, True, 9.5, False)
+        assert restored.cap == 0
+    restored.step(3800, 30, 560, 3800, True, True, 9.5, False)
+    assert restored.cap == 3.5 and restored.state == "LIMITED_FIRE"

@@ -3,9 +3,6 @@ esphome:
   friendly_name: "HAPSIC Hardware-in-the-Loop Simulation"
   platformio_options:
     board_build.flash_mode: dio
-    lib_deps:
-      - m5stack/M5Unified@0.2.13
-      - m5stack/M5GFX@0.2.19
     build_flags:
       - -DARDUINO_M5STACK_STAMPLC
       - -DARDUINO_USB_CDC_ON_BOOT=1
@@ -212,8 +209,8 @@ number:
     id: shadow_max_capacity
     min_value: 0.0
     max_value: 15.0
-    step: 0.5
-    initial_value: 5.0
+    step: 0.01
+    initial_value: 4.61
     optimistic: true
 
   # PID Tuning

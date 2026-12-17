@@ -1,0 +1,266 @@
+{
+  "purpose": "Execution record for the approved safety remediation plan; incomplete work is not release qualified.",
+  "branch": "codex/safety-remediation",
+  "workflow": "RED, GREEN, adversarial review, full presubmit, atomic local commit",
+  "chunks": [
+    {
+      "id": 1,
+      "name": "Trustworthy tests",
+      "status": "complete"
+    },
+    {
+      "id": 2,
+      "name": "Reproducible validation",
+      "status": "complete"
+    },
+    {
+      "id": 3,
+      "name": "Actual-code adapters",
+      "status": "complete"
+    },
+    {
+      "id": 4,
+      "name": "Independent OFF paths",
+      "status": "complete"
+    },
+    {
+      "id": 5,
+      "name": "Actuator command reconciliation",
+      "status": "in_progress",
+      "dependency": "Agent-owned transport investigation; no user decision required. Qualified completion/recovery remains required before operation can be released.",
+      "increments": [
+        {
+          "id": "5a",
+          "name": "Fail-closed HA command bookkeeping and reconciliation",
+          "status": "complete"
+        },
+        {
+          "id": "5b",
+          "name": "Concrete qualified device completion adapter and recovery integration",
+          "status": "pending"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "name": "Independent input validation",
+      "status": "complete",
+      "increments": [
+        {
+          "id": "6a",
+          "name": "Finite sensor and target/nameplate validation; independent flow/bypass hazards",
+          "status": "complete"
+        },
+        {
+          "id": "6b",
+          "name": "RH and psychrometric domain validation in both controllers",
+          "status": "complete"
+        },
+        {
+          "id": "6c",
+          "name": "Native configurable gain validation",
+          "status": "complete"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "name": "Original source freshness",
+      "status": "pending",
+      "remaining_findings": [
+        "Raw Shelly duct RH must independently stop output when the cleansed HA template still reports a lower value. Preserve raw report identity and age in that integration."
+      ]
+    },
+    {
+      "id": 8,
+      "name": "Observe-only learning",
+      "status": "pending"
+    },
+    {
+      "id": 9,
+      "name": "C++ unit boundaries",
+      "status": "pending"
+    },
+    {
+      "id": 10,
+      "name": "Final clamps and elapsed-time policy",
+      "status": "pending"
+    },
+    {
+      "id": 11,
+      "name": "Durable safety state and recovery",
+      "status": "pending"
+    },
+    {
+      "id": 12,
+      "name": "Reachable bounded turbo",
+      "status": "pending"
+    },
+    {
+      "id": 13,
+      "name": "Diagnostic learning persistence",
+      "status": "pending"
+    },
+    {
+      "id": 14,
+      "name": "Firmware lifetime and telemetry",
+      "status": "pending"
+    },
+    {
+      "id": 15,
+      "name": "Strict complete parity",
+      "status": "pending"
+    },
+    {
+      "id": 16,
+      "name": "Packaging and bounded cleanup",
+      "status": "pending"
+    }
+  ],
+  "completed_commits": {
+    "1": "197bc0d",
+    "2": "8b8605a",
+    "3": "949fc46",
+    "4": "7cc7084",
+    "5a": "93c4ad1",
+    "6a": "00850c8",
+    "6b": "76ff38a",
+    "6c": "a1f1a21"
+  },
+  "evidence": {
+    "1": "15 initial failing meta-tests plus 3 review failures; 92 pytest tests and full presubmit passed; review resolved import order and silent FSM failures.",
+    "2": "4 initial pipeline failures plus environment/PATH regressions; full presubmit passed with pinned isolated environments; 3 bounded review cycles resolved both environment selection defects.",
+    "3": "Missing Python/native adapter RED, clock leakage and interleaved-rig RED; full presubmit passed including sanitizer builds; isolated module globals resolved review finding.",
+    "4": "11 Python and 2 native RED failures; shutdown fixes; all reviewer-requested retry/partial-init/active-native cases pass. Full presubmit with 127 pytest tests, production/desk/native builds passed. No blocking review issues.",
+    "5": "Platform increment 5a: 21 tracker tests and integrated reconciliation/shutdown coverage total 48 passing focused tests. RED demonstrated fixed deadlines, missing provenance, report-read exceptions, concurrent reinitialization, and explicit ON with zero/missing/boolean brightness. Tracker and adapter reviews each completed three bounded cycles with substantive findings resolved. Final full presubmit passed (164 pytest tests, sanitizer coverage, and clean production/desk compilation); log /tmp/hapsic-final-guard-presubmit.log. Concrete qualified device transport and durable recovery remain incomplete; chunk 5 remains in progress.",
+    "6a": "24 initial failing actual-source Python/C++ tests; follow-up RED for bool capacity, boolean parsing, and finite deeply negative target parity (4 more failures). All 78 input regressions pass; two adversarial cycles resolved target boundary mismatch. Existing adapter smoke fixture now supplies required flow/bypass. Complete presubmit passed with 242 pytest tests, sanitizer coverage, standalone suites and clean production/desk builds; log /tmp/hapsic-input-presubmit.log. No source freshness or durable recovery qualification claimed.",
+    "6b": "38 initial actual-source RED cases; four derived-observation failures; adversarial review added two REDs for unused fallback RH and inverse-Magnus denominator roundoff. Two bounded review cycles resolved all substantive findings. 150 focused input tests pass; complete presubmit passed with 314 pytest tests, sanitizer coverage, standalone suites and clean production/desk builds; log /tmp/hapsic-domain-presubmit.log. Source provenance and recovery qualification remain separate.",
+    "6c": "40 actual-source native RED cases for missing/NaN/infinite/negative configured gains at startup and during natural active operation; optional defaults and zero coefficients valid. All 46 focused tests pass; fresh-context adversarial review found no substantive issues. Full presubmit passed with 360 pytest tests, sanitizer coverage, standalone suites, and clean production/desk firmware builds; log /tmp/hapsic-gain-presubmit.log. Python gains are fixed constants, so this is a native configuration-boundary increment."
+  },
+  "locked_contract": {
+    "critical_input_expiry_seconds": 60,
+    "maximum_critical_report_interval_seconds": 30,
+    "command_ack_deadline_seconds": 15,
+    "reconciliation_interval_seconds": 5,
+    "qualified_off_restart_seconds": 300,
+    "stasis_seconds": 180,
+    "thermal_memory_seconds": 900,
+    "healthy_recovery_seconds": 60,
+    "learning_control_policy": "nameplate only; learning and CHI observe-only",
+    "unclean_or_untrusted_startup": "manual re-arm; dirty marker must be durable before ON",
+    "source_of_truth": "apps/hapsic-controller/hapsic_controller.py",
+    "cross_model_review": "Not performed; optional offers made. No external CLI invoked.",
+    "output_operating_range_volts": [
+      3.5,
+      9.5
+    ],
+    "duct_rh_force_off_percent": 88,
+    "final_limits_dominate": [
+      "stasis",
+      "slew",
+      "restart"
+    ],
+    "restart_step": "Explicit minimum operating-voltage step, then final safety limits",
+    "turbo": {
+      "pre_limit_demand_volts_above": 9.5,
+      "duct_rh_percent_above": 82,
+      "room_deficit_f_above": 3,
+      "confirm_flow_cfm_above": 200,
+      "confirmation_timeout_seconds": 60,
+      "lockout_seconds": 1800,
+      "exclude_initial_stasis": true
+    },
+    "manual_latches": [
+      "maintenance imbalance",
+      "E-stop",
+      "uncertain output",
+      "untrusted startup"
+    ],
+    "reset": "Fresh post-fault reset after 60 continuous seconds of healthy fresh inputs; pre-held reset is invalid",
+    "persistence": "Separate versioned safety and learning records. Dirty marker durable before ON; failed persistence inhibits. Missing/corrupt/unreadable/dirty safety data requires manual re-arm.",
+    "clean_shutdown": "Only after qualified reported OFF and no unresolved ON",
+    "capacity": "Validated positive finite nameplate; no learned curve or CHI actuation influence",
+    "canonical_internal_mass": "lb/h; preserve ESPHome SI sensor input interfaces",
+    "legacy_learning": "Preserve backups; imported curves untrusted; never fabricate sample counts",
+    "physical_shutdown": "Service/RPC acknowledgements and reported OFF do not establish physical shutdown"
+  },
+  "release_prerequisites": [
+    "Independent host-loss shutdown remains unverified.",
+    "Qualify actual sensor report cadence, actuator transport/readback, and durable storage.",
+    "Desk fault injection with steam disconnected before production; deployment, flashing, and live restarts remain outside this authorization."
+  ],
+  "open_decisions": [],
+  "transport_findings": {
+    "status": "Investigated by agent; not waiting on user",
+    "ha_success": "Not a device-completion certificate: current upstream Shelly authentication exceptions and unavailable entity filtering can return normally without a completed command.",
+    "implementation": "HA callbacks only enqueue acceptance. Tracker retains pending ON until separately qualified command-correlated device completion plus subsequent matching report. Unknown delivery latches OFF; reinitialization preserves pending requests.",
+    "remaining": "Qualify and implement a concrete stronger transport adapter and recovery procedure; no generic reset may erase unresolved ON. Current HA-only guard will latch after 15 seconds for unresolved ON.",
+    "sources": [
+      "https://github.com/home-assistant/core/blob/dev/homeassistant/components/shelly/entity.py",
+      "https://github.com/home-assistant/core/blob/dev/homeassistant/helpers/service.py",
+      "https://github.com/home-assistant-libs/aioshelly/blob/master/aioshelly/rpc_device/wsrpc.py",
+      "https://shelly-api-docs.shelly.cloud/gen2/ComponentsAndServices/Light/"
+    ],
+    "qualification": "Reviewed upstream source, not installed runtime versions or physical hardware.",
+    "next_adapter": {
+      "approach": "Direct Shelly POST /rpc with session/generation identity and strict id/src/dst validation; HA OFF fallback remains separate.",
+      "default": "Inhibited until transport and device configuration are qualified; settings alone are not qualification.",
+      "required_tests": [
+        "No hidden redirects or ambiguous ON retries",
+        "OFF has independent bounded transport resources",
+        "Recheck inhibition immediately before transport admission",
+        "Mark ON unresolved before submission",
+        "Status query dispatched after all relevant completions; invalidate evidence epoch on new ON",
+        "Late ON completion requires renewed OFF qualification",
+        "Timeout or reconnect cannot erase unresolved ON",
+        "Persist uncertainty across process restart"
+      ],
+      "review": "Fresh-context adversarial architecture review complete; required corrections incorporated; no external cross-model invocation."
+    }
+  },
+  "validation_followup": {
+    "issue": "Clean build exposed unavailable registry artifact m5stack/M5GFX@0.2.19; cached presubmit was not fresh compilation evidence.",
+    "fix": "Pin exact official 0.2.19 Git SHA in component codegen, remove duplicate YAML pins, require esphome clean before production/desk compilation.",
+    "status": "Complete: two RED contract tests pass; adversarial review clear; final clean full presubmit exit 0.",
+    "commit": "2900732"
+  },
+  "implementation_order_note": "Transport qualification work for 5b continues; independent paired Python/C++ input fixes proceed while its protocol and scheduling regressions are prepared. No user engineering decision is pending.",
+  "prepared_regressions": {
+    "5b": "Callable RPC and worker-scheduler acceptance drafts in /tmp/hapsic-rpc-regressions; not implemented or claimed passing.",
+    "7": "Two actual-source RED cases: raw Shelly RH88 concealed by cleansed RH35 at startup and during active output. Drafts in /tmp/hapsic-input-domain-regressions; fix pending.",
+    "8": "Eight actual-source RED cases plus four preservation cases in /tmp/hapsic-nameplate-regressions: trained curves/CHI alter control at fixed nameplate; changes to validated nameplate must still affect control. Fix pending."
+  },
+  "current_release_status": "Not deployable: 5b and chunks7-16 remain unfinished; transport, source freshness, durable recovery and independent host-loss shutdown are not qualified.",
+  "post_merge_release": {
+    "authorization": "User explicitly requested publication of a new HAPSIC release with release notes once this safety remediation is merged.",
+    "repository": "astyrrian1/hapsic",
+    "source_branch": "codex/safety-remediation",
+    "status": "pending completion, merge, and release prerequisites",
+    "workflow": ".agents/workflows/hacs-release.md",
+    "requirements": [
+      "Complete the approved remediation and satisfy existing safety qualification gates.",
+      "Verify this work is merged into main and required presubmit and GitHub CI pass for the release commit.",
+      "Choose semver based on final compatibility changes; update version and CHANGELOG; publish an annotated tag and GitHub Release with user-facing release notes.",
+      "Check existing tags and releases to avoid duplicate publication or moving tags."
+    ],
+    "scope": "Publication after merge is authorized; merging, deployment, flashing, and live restarts are not authorized by this release request."
+  },
+  "ci_runner": {
+    "authorization": "User changed runner preference to Halo: Just use Halo for runners.",
+    "runner": "proxmox-hapsic-ci-110",
+    "labels": [
+      "self-hosted",
+      "Linux",
+      "X64",
+      "halo-ci",
+      "hapsic"
+    ],
+    "registration": "Dedicated HAPSIC registration on the existing Halo CI VM; online and isolated as hapsic-ci.",
+    "scope": "Full offline presubmit in CI, including discovered regressions, sanitizer adapters, scenarios, standalone suites, and clean production/desk builds. Live hardware qualification remains separate.",
+    "validation": "Complete GitHub CI passed on proxmox-hapsic-ci-110: 363 pytest tests, sanitizer adapters, clean desk and production firmware builds, native simulation, and all standalone suites. Both python-tests and esphome-validation succeeded. Local full presubmit and mandatory pre-push gate also passed.",
+    "review": "Two bounded adversarial review cycles; no actionable findings. Verified loopback DNS and dedicated writable tool cache in the running service.",
+    "accepted_commit": "6dff1d7f361bb3779df259d52bb087f455c1a0e5",
+    "accepted_run": "https://github.com/astyrrian1/hapsic/actions/runs/38095174631",
+    "acceptance_record": "Updated locally after the accepted CI run; include with the next implementation increment."
+  }
+}

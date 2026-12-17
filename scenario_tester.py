@@ -62,7 +62,7 @@ def run_tests():
     controller = hapsic.HapsicController()
 
     controller.states = {
-        "input_number.humidifier_max_capacity": 2.7, # lbs/hr
+        "input_number.humidifier_max_capacity": 4.61, # lbs/hr
         "input_number.target_dew_point": 50.0, # 10C
         "sensor.hapsic_cleansed_post_steam_temp": 68.0,
         "sensor.hapsic_supply_flow": 400.0, # Zehnder CAN native

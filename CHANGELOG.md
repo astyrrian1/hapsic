@@ -3,6 +3,25 @@
 All notable changes to the HAPSIC Controller are documented here.
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## [v2.10.0] — 2026-12-16
+
+### Autonomous duct recovery
+
+- A failed minimum-fire trial can now recover with the fan at Medium. After ten minutes and fresh dry readings, retry at 3.5 V. Stop this retry at 80% duct RH. A further hard trip extends the wait to 30 minutes.
+- Keep the 88% high limit and five-minute drying minimum. Allow a return to normal modulation after five continuous minutes of dry minimum fire at unchanged airflow. See [recovery rules](docs/duct-recovery.md).
+- Expose `DUCT_HOLD` and `DUCT_LIMITED` in the main status. MQTT preserves the underlying control mode in `fsm.mode` and reports the reason and remaining seconds in `recovery`. Steaming time counts positive commands only.
+
+### Controller and diagnostics
+
+- Request shutdown before startup dependencies and fault handling. Retain startup retries and inhibit operation on unsafe flow, invalid humidity, capacity or configured firmware gains.
+- Keep Home Assistant sensor reads separate from the diagnostic MQTT namespace. Existing calibration and clock verification settings still apply.
+- Align nominal capacity examples and simulations with 4.61 lb/h. A valid configured capacity is required for operation.
+- Combine the safety regression suite, pinned builds and native replay with the [voltage envelope study](docs/voltage-envelope-study.md). The experimental receipt tracker requires a qualified transport and remains outside the installed HA light-service path.
+
+### Upgrade
+
+Back up the active AppDaemon folder, update the controller module and restart AppDaemon. Keep the existing recovery checkpoint. Copy the optional dashboard and package updates separately. Physical PLC steam control still requires BAPI scaling and high-limit qualification.
+
 ## [v2.9.0] — 2026-12-07
 
 ### Duct high-humidity recovery

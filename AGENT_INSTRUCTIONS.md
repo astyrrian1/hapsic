@@ -58,7 +58,7 @@ Production sensors with designated primary/fallback roles:
 | Pre-Steam Temp | `sensor.hapsic_cleansed_supply_temp` (°F) | *(primary)* |
 | Pre-Steam RH   | `sensor.hapsic_cleansed_supply_rh` | *(primary)* |
 | Target DP | `input_number.target_dew_point` (°F) | — |
-| Max Capacity | `input_number.humidifier_max_capacity` (lbs/hr, default 2.7) | — |
+| Max Capacity | `input_number.humidifier_max_capacity` (lbs/hr, default 4.61) | — |
 | Supply Flow | `sensor.hapsic_supply_flow` (m³/h, fallback) | — |
 | Room DP Goal | `sensor.hapsic_room_dew_point` (°F) | — |
 

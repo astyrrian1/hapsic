@@ -3,6 +3,7 @@ import math
 import os
 import queue
 import tempfile
+import threading
 import time
 import traceback
 from collections import deque
@@ -760,7 +761,7 @@ class HapsicDiagnostics(hass.Hass):
         self.mqtt_online = None
         self.sequence = 0
         self.producer = self.args.get("producer_id", "hapsic-python")
-        self.namespace = self.args.get("mqtt_namespace", "mqtt")
+        self.mqtt_namespace = self.args.get("mqtt_namespace", "mqtt")
         self.topic = self.args.get("diagnostics_topic", "hapsic/telemetry/diagnostics")
         self.control_topic = self.args.get("control_topic", "hapsic/telemetry/state")
         self.sources = {key: {"entity": entity, **self.args.get("sources", {}).get(key, {})}
@@ -788,13 +789,13 @@ class HapsicDiagnostics(hass.Hass):
             self.storage_error = type(error).__name__
             self.log(f"Diagnostic storage rejected: {type(error).__name__}; commissioning required", level="WARNING")
         try:
-            self.listen_event(self.diagnostic_connectivity, "MQTT_MESSAGE", namespace=self.namespace)
+            self.listen_event(self.diagnostic_connectivity, "MQTT_MESSAGE", namespace=self.mqtt_namespace)
         except Exception as error:
             self.log(f"Diagnostic connection events unavailable: {type(error).__name__}", level="WARNING")
         for topic in (self.control_topic, self.topic + "/command"):
             try:
-                self.call_service("mqtt/subscribe", namespace=self.namespace, topic=topic)
-                self.listen_event(self.diagnostic_message, "MQTT_MESSAGE", namespace=self.namespace, topic=topic)
+                self.call_service("mqtt/subscribe", namespace=self.mqtt_namespace, topic=topic)
+                self.listen_event(self.diagnostic_message, "MQTT_MESSAGE", namespace=self.mqtt_namespace, topic=topic)
             except Exception as error:
                 self.log(f"Diagnostic MQTT unavailable: {type(error).__name__}", level="WARNING")
         self.run_every(self.diagnostic_tick, "now", 5)
@@ -810,7 +811,7 @@ class HapsicDiagnostics(hass.Hass):
             self.connection_revision += 1
             for topic in (self.control_topic, self.topic + "/command"):
                 try:
-                    self.call_service("mqtt/subscribe", namespace=self.namespace, topic=topic)
+                    self.call_service("mqtt/subscribe", namespace=self.mqtt_namespace, topic=topic)
                 except Exception as error:
                     self.log(f"Diagnostic resubscribe failed: {type(error).__name__}", level="WARNING")
 
@@ -878,7 +879,7 @@ class HapsicDiagnostics(hass.Hass):
 
     def _publish(self, topic, payload):
         if self.mqtt_online is False: raise RuntimeError("Diagnostic MQTT disconnected")
-        self.call_service("mqtt/publish", namespace=self.namespace, topic=topic, retain=False, qos=0,
+        self.call_service("mqtt/publish", namespace=self.mqtt_namespace, topic=topic, retain=False, qos=0,
                           payload=json.dumps(payload, allow_nan=False, separators=(",", ":")))
 
     def _save_completed(self):
@@ -969,35 +970,43 @@ class DuctRecovery:
     """Deterministic post-trip guard. Times are monotonic seconds in one clock domain."""
 
     def __init__(self, state="NORMAL", reference=0.0, now=0.0):
-        if state not in ("NORMAL", "DRYING", "MINIMUM_FIRE", "AIRFLOW_HOLD"):
+        if state not in ("NORMAL", "DRYING", "MINIMUM_FIRE", "AIRFLOW_HOLD", "LIMITED_FIRE", "RETRY_BACKOFF"):
             raise ValueError("Invalid duct recovery state")
-        needs_flow = state in ("MINIMUM_FIRE", "AIRFLOW_HOLD")
+        needs_flow = state not in ("NORMAL", "DRYING")
         if type(reference) not in (float, int) or not math.isfinite(reference) or reference < 0:
             raise ValueError("Invalid recovery airflow")
         if needs_flow and not reference:
             raise ValueError("Invalid recovery airflow")
         self.state = state
         self.reference = reference
-        self.deadline = now + 300 if state != "NORMAL" else 0
+        cooldown = 1800 if state == "RETRY_BACKOFF" else 300
+        self.deadline = now + cooldown if state != "NORMAL" else 0
+        self.was_high = False
         self.last_tick = self.last_report = math.nan
-        self.dry_since = self.lift_since = self.run_since = None
+        self.dry_since = self.lift_since = self.run_since = self.lifted_run_since = None
         self.cap = 9.5 if state == "NORMAL" else 0.0
         self.reason = "NORMAL" if state == "NORMAL" else "RESTART_HOLD"
-        self.remaining = max(0, self.deadline - now)
+        self.remaining = max(0, self.deadline - now) + (300 if state == "AIRFLOW_HOLD" else 0)
 
     def step(self, now, rh, flow, report, enabled, demand, ceiling, was_firing):
         """report is the older of the latest RH and flow observations. NaN means unavailable."""
         if not (0 <= now - self.last_tick <= 30 and 0 <= report - self.last_report <= 30):
-            self.dry_since = self.lift_since = self.run_since = None
+            self.dry_since = self.lift_since = self.run_since = self.lifted_run_since = None
         self.last_tick, self.last_report = now, report
         fresh = 0 <= now - report <= 30 and 0 <= rh <= 100 and math.isfinite(flow) and flow >= 20
         high = rh >= 88
+        limited = self.state == "LIMITED_FIRE"
+        # Count a sustained high reading as one trip, including the steam tail.
+        if high and (limited or (self.state == "AIRFLOW_HOLD" and not self.was_high)):
+            self.state = "RETRY_BACKOFF"
+        self.was_high = high
         if high:
-            self.deadline = now + 300
+            self.deadline = now + (1800 if self.state == "RETRY_BACKOFF" else 300)
             if self.state == "NORMAL":
                 self.state = "DRYING"
-        failed = self.state == "MINIMUM_FIRE" and (high or (was_firing and ceiling < 3.5))
-        if failed:
+        trial = self.state in ("MINIMUM_FIRE", "LIMITED_FIRE")
+        interrupted = not (enabled and fresh and demand and ceiling >= 3.5)
+        if trial and (high or (was_firing and ceiling < 3.5) or (limited and (rh >= 80 or interrupted))):
             self.state = "AIRFLOW_HOLD"
             if math.isfinite(flow) and flow >= 20:
                 self.reference = flow
@@ -1012,13 +1021,16 @@ class DuctRecovery:
         lifted = enabled and fresh and self.reference > 0 and flow * 100 >= self.reference * 115
         self.dry_since = since(self.dry_since, dry)
         self.lift_since = since(self.lift_since, lifted)
-        self.run_since = since(self.run_since, dry and lifted and was_firing and demand
-                               and ceiling >= 3.5 and self.state == "MINIMUM_FIRE")
+        running = dry and was_firing and demand and ceiling >= 3.5 and trial
+        self.run_since = since(self.run_since, running)
+        self.lifted_run_since = since(self.lifted_run_since, running and lifted)
 
-        def qualified(start):
-            return start is not None and report - start >= 60
+        def qualified(start, seconds=60):
+            return start is not None and report - start >= seconds
 
-        self.remaining = max(0.0, self.deadline - now)
+        # Extra cooling time replaces the airflow increase at unchanged flow.
+        same_flow = self.state == "AIRFLOW_HOLD" and not qualified(self.lift_since)
+        self.remaining = max(0.0, self.deadline + (300 if same_flow else 0) - now)
         self.cap = 0.0
         self.reason = self.state
         if self.state == "NORMAL":
@@ -1027,25 +1039,144 @@ class DuctRecovery:
         if not enabled or not fresh:
             self.reason = "INTERLOCK" if not enabled else "STALE_INPUT"
             return
-        if self.remaining or not demand or not ceiling >= 3.5:
-            self.reason = "DRYING_TIMER" if self.remaining else "DEMAND_OR_CEILING"
+        if self.remaining:
+            self.reason = "RETRY_TIMER" if same_flow or self.state == "RETRY_BACKOFF" else "DRYING_TIMER"
             return
-        if self.state in ("DRYING", "AIRFLOW_HOLD"):
+        if not demand or not ceiling >= 3.5:
+            self.reason = "DEMAND_OR_CEILING"
+            return
+        if self.state in ("DRYING", "AIRFLOW_HOLD", "RETRY_BACKOFF"):
             if not qualified(self.dry_since):
                 self.reason = "DRY_RH_REQUIRED"
                 return
-            if self.state == "AIRFLOW_HOLD" and not qualified(self.lift_since):
-                self.reason = "AIRFLOW_INCREASE_REQUIRED"
-                return
             if self.state == "DRYING":
                 self.reference = flow
-            self.state = "MINIMUM_FIRE"
-        if qualified(self.run_since):
+            self.state = "LIMITED_FIRE" if same_flow or self.state == "RETRY_BACKOFF" else "MINIMUM_FIRE"
+        if qualified(self.lifted_run_since) or qualified(self.run_since, 300):
             self.state = "NORMAL"
             self.reference = 0.0
         # Hand control back at the applied voltage on the release tick.
         self.cap = 3.5
-        self.reason = "MINIMUM_FIRE"
+        self.reason = "LIMITED_FIRE" if self.state == "LIMITED_FIRE" else "MINIMUM_FIRE"
+
+
+class OutputCommandTracker:
+    """Single-owner bookkeeping; callback threads must enqueue acknowledgements.
+
+    Service acceptance is not device execution. Reports must retain their source
+    identity and a validated original timestamp mapped to the monotonic clock.
+    """
+
+    def __init__(self, clock):
+        self.clock = clock
+        self.generation = 0
+        self.requested_brightness = 0
+        self.reported_brightness = None
+        self.pending_on = {}
+        self.completed_on = set()
+        self.last_device_completion_at = None
+        self.oldest_on_at = None
+        self.last_send_at = None
+        self.last_off_at = None
+        self.last_on_ack_at = None
+        self.off_since = None
+        self.uncertain = False
+        self.report_id = None
+        self.report_at = None
+
+    def poll(self):
+        now = self.clock()
+        if self.oldest_on_at is not None and now - self.oldest_on_at >= 15:
+            self.uncertain = True
+        if self.report_at is None or now - self.report_at > 60:
+            self.off_since = None
+
+    def sent(self, brightness):
+        self.poll()
+        if type(brightness) is not int or not 0 <= brightness <= 255:
+            raise ValueError("Invalid output command")
+        if brightness and self.uncertain:
+            raise ValueError("Output delivery uncertain; ON inhibited")
+        now = self.clock()
+        self.generation += 1
+        self.requested_brightness = brightness
+        self.last_send_at = now
+        self.off_since = None
+        if brightness:
+            self.pending_on[self.generation] = False
+            if self.oldest_on_at is None:
+                self.oldest_on_at = now
+        else:
+            self.last_off_at = now
+        return self.generation
+
+    def acknowledge(self, generation, success):
+        self.poll()
+        if generation not in self.pending_on:
+            return
+        if success is not True:
+            # An error/timeout cannot prove the integration never sent the ON.
+            self.uncertain = True
+            return
+        self.pending_on[generation] = True
+        self.last_on_ack_at = self.clock()
+
+    def device_completed(self, generation):
+        """Record qualified, command-correlated completion, never HA acceptance.
+
+        The transport adapter must bind this generation to this tracker/session
+        and exact device/component. A timeout, reconnect, or uncorrelated state
+        report cannot call this method. Completion does not prove physical OFF.
+        """
+        self.poll()
+        if type(generation) is not int or generation not in self.pending_on:
+            return
+        if generation in self.completed_on:
+            return
+        self.completed_on.add(generation)
+        self.last_device_completion_at = self.clock()
+
+    def observe(self, brightness, report_id, reported_at):
+        self.poll()
+        now = self.clock()
+        if report_id == self.report_id:
+            return
+        if (not report_id or type(brightness) is not int or not 0 <= brightness <= 255
+                or not isinstance(reported_at, (int, float)) or not math.isfinite(reported_at)
+                or not 0 <= now - reported_at <= 60):
+            self.reported_brightness = None
+            self.off_since = None
+            return
+        if self.report_at is not None and reported_at <= self.report_at:
+            return
+        self.report_id = report_id
+        self.report_at = reported_at
+        self.reported_brightness = brightness
+        if brightness:
+            self.off_since = None
+            if self.requested_brightness == 0:
+                self.uncertain = True
+        after_send = self.last_send_at is not None and reported_at > self.last_send_at
+        # All outstanding commands need separate qualified completion evidence.
+        # The subsequent report checks the final target, not physical shutdown.
+        completed = self.pending_on.keys() <= self.completed_on
+        after_completion = (self.last_device_completion_at is None
+                            or reported_at > self.last_device_completion_at)
+        if brightness == self.requested_brightness and completed and after_completion and after_send:
+            self.pending_on.clear()
+            self.completed_on.clear()
+            self.oldest_on_at = None
+            if brightness == 0 and self.last_off_at is not None and reported_at > self.last_off_at:
+                if self.off_since is None:
+                    self.off_since = now
+
+    def rearm(self, *, healthy_seconds):
+        self.poll()
+        if (type(healthy_seconds) not in (int, float) or not math.isfinite(healthy_seconds)
+                or healthy_seconds < 60 or self.pending_on or self.off_since is None):
+            return False
+        self.uncertain = False
+        return True
 
 
 class HapsicController(hass.Hass):
@@ -1148,8 +1279,37 @@ class HapsicController(hass.Hass):
         self.boil_status = "UNKNOWN" if self.fsm_state == "FAULT" else "COLD"
 
     def initialize(self):
+        if not hasattr(self, "_output_lock"):
+            self._output_lock = threading.RLock()
+        with self._output_lock:
+            self._initialize_locked()
+
+    def _initialize_locked(self):
+        if not hasattr(self, "output_commands"):
+            self.output_commands = OutputCommandTracker(time.monotonic)
+            self._output_results = queue.SimpleQueue()
+        elif self.output_commands.pending_on:
+            self.output_commands.uncertain = True
+        self._initialization_failed = False
+        self._park_before_starting_control({})
+
+    def _park_before_starting_control(self, kwargs):
+        off = self.request_output_off()
+        parked = self.park_ventilation()
+        if not (off and parked):
+            self.run_in(self._park_before_starting_control, 5)
+            return
+        try:
+            self._initialize_state()
+        except Exception as error:
+            self._initialization_failed = True
+            self.trigger_fault(f"Initialization failed ({type(error).__name__})")
+        finally:
+            self.run_every(self.master_tick, "now", 5)
+
+    def _initialize_state(self):
         """
-        HAPSIC 2.9.0
+        HAPSIC 2.10.0
         Includes:
         1. Absolute Dew Point Setpoint Paradigm.
         2. Real-time Building Physics Mass Balance (1380 CFM50 / 17.0 N-Factor).
@@ -1169,7 +1329,7 @@ class HapsicController(hass.Hass):
         try:
             self.MAX_CAPACITY = float(self.get_state("input_number.humidifier_max_capacity"))
         except (ValueError, TypeError):
-            self.MAX_CAPACITY = 2.7     # Fallback default
+            self.MAX_CAPACITY = 4.61    # Fallback default from learned boiler curve peak
 
         self.MAX_DUCT_DP = 60.0         # °F
         self.MAX_VOLTAGE = 10.0         # V
@@ -1289,7 +1449,7 @@ class HapsicController(hass.Hass):
             record = self.recovery_store.load()
             mode = record["state"]
             # An interrupted trial has no known outcome.
-            self.recovery = DuctRecovery("AIRFLOW_HOLD" if mode == "MINIMUM_FIRE" else mode,
+            self.recovery = DuctRecovery("AIRFLOW_HOLD" if mode in ("MINIMUM_FIRE", "LIMITED_FIRE") else mode,
                                          record["reference"], time.monotonic())
         except FileNotFoundError:
             self.recovery = DuctRecovery()
@@ -1300,33 +1460,62 @@ class HapsicController(hass.Hass):
         self.recovery_reports = {}
         self.shadow_flow_samples = deque(maxlen=13)
         self.recovery_saved = (self.recovery.state, self.recovery.reference)
-        self.recovery_demand = False
+        self.recovery_demand = self.recovery_firing = False
         self._restore_learning()
         self._invalidate_current_diagnostics()
 
-        self.log("Controller restarting. Requesting safety park.", level="WARNING")
-        self._park_before_starting_control({})
+        # --- 3. RESTART HANDLING (Safety Park) ---
+        self.safe_log("HAPSIC 2.10.0 startup park requested. Physical shutdown is unverified.")
 
-    def _park_before_starting_control(self, kwargs):
-        actions = (
-            ("light/turn_off", self.SHELLY_LIGHT_ENTITY),
+    def safe_log(self, message, level="INFO"):
+        try:
+            self.log(message, level=level)
+        except Exception:
+            # Logging must never prevent an actuator shutdown or its next retry.
+            pass
+
+    def dispatch_output(self, brightness):
+        with self._output_lock:
+            self._dispatch_output_locked(brightness)
+
+    def _dispatch_output_locked(self, brightness):
+        # The installed HA light service has no command-correlated device receipt.
+        if brightness:
+            self.call_service("light/turn_on", entity_id=self.SHELLY_LIGHT_ENTITY, brightness=brightness)
+        else:
+            self.call_service("light/turn_off", entity_id=self.SHELLY_LIGHT_ENTITY)
+
+    def reconcile_output(self):
+        """Transport-specific extension point for devices with qualified receipts."""
+
+    def request_output_off(self):
+        with self._output_lock:
+            return self._request_output_off()
+
+    def _request_output_off(self):
+        self.steam_voltage = 0.0
+        try:
+            self.dispatch_output(0)
+        except Exception as error:
+            self._off_dispatch_failed = True
+            self.safe_log(f"OFF dispatch failed ({type(error).__name__}); retry required", level="ERROR")
+            return False
+        self._off_dispatch_failed = False
+        self.last_brightness = 0
+        return True
+
+    def park_ventilation(self):
+        parked = True
+        for service, entity in (
             ("button/press", "button.zehnder_comfoair_q_a4cb9c_boost_off"),
             ("switch/turn_on", "switch.zehnder_comfoair_q_a4cb9c_auto_ventilation"),
-        )
-        failed_services = []
-        for service, entity in actions:
+        ):
             try:
                 self.call_service(service, entity_id=entity)
             except Exception as error:
-                failed_services.append(f"{service}: {error}")
-
-        if failed_services:
-            self.log(f"Startup safety park will retry in 5 seconds: {', '.join(failed_services)}", level="WARNING")
-            self.run_in(self._park_before_starting_control, 5)
-            return
-
-        self.log("Safety park requested. Starting controller in STANDBY.")
-        self.run_every(self.master_tick, "now", 5)
+                parked = False
+                self.safe_log(f"Ventilation park failed ({type(error).__name__})", level="ERROR")
+        return parked
 
     # =========================================================================
     # 2.3 EQUATION 4 (MAGNUS-TETENS) & REVERSE
@@ -1334,19 +1523,30 @@ class HapsicController(hass.Hass):
 
     def calc_psychrometrics(self, temp_f, rh):
         if temp_f is None or rh is None: return None, None
+        if (not all(math.isfinite(value) for value in (temp_f, rh, self.P_ATM))
+                or not 0 <= rh <= 100 or self.P_ATM <= 0):
+            return None, None
 
         temp_c = (temp_f - 32) * (5/9)
+        if temp_c <= -243.04:
+            return None, None
         es = 0.61121 * math.exp((17.625 * temp_c) / (temp_c + 243.04))
         ea = es * (rh / 100.0)
+        if not math.isfinite(ea) or ea >= self.P_ATM:
+            return None, None
 
         if ea <= 0.001:
             dp_f = -40.0
         else:
             alpha = math.log(ea / 0.61121)
+            if 17.625 - alpha == 0:
+                return None, None
             dp_c = (243.04 * alpha) / (17.625 - alpha)
             dp_f = (dp_c * 9/5) + 32
 
         w = 0.62198 * (ea / (self.P_ATM - ea)) * 7000.0
+        if not math.isfinite(dp_f) or not math.isfinite(w) or w < 0:
+            return None, None
         return dp_f, w
 
     def calc_dp_from_w(self, w_grains):
@@ -1392,17 +1592,21 @@ class HapsicController(hass.Hass):
 
     @staticmethod
     def parse_sensor_float(value):
-        if HapsicController.is_invalid_state(value):
+        if isinstance(value, bool) or HapsicController.is_invalid_state(value):
             return None
         try:
             parsed = float(value)
         except (ValueError, TypeError):
             return None
-        return None if math.isnan(parsed) else parsed
+        return parsed if math.isfinite(parsed) else None
 
-    def cached_sensor_float(self, entity_id, now_time):
+    def cached_sensor_float(self, entity_id, now_time, *, humidity=False):
         raw_value = self.get_state(entity_id)
         parsed = self.parse_sensor_float(raw_value)
+        if humidity and parsed is not None and not 0 <= parsed <= 100:
+            # A fresh impossible RH value is not missing data. Never hide it
+            # behind a previous valid sample or admit it to a smoothing filter.
+            raise ValueError("Relative humidity outside 0..100 percent")
         cache = self.sensor_value_cache.setdefault(
             entity_id,
             {"value": None, "last_valid": 0.0, "missing_since": 0.0},
@@ -1428,8 +1632,11 @@ class HapsicController(hass.Hass):
             self.SHELLY_LIGHT_ENTITY: self.get_state(self.SHELLY_LIGHT_ENTITY),
         }
         duct_rh_dependencies = {}
+        self.shelly_high_limit = False
         for entity_id in (self.SHELLY_DUCT_RH_ENTITY, self.HAPSIC_DUCT_RH_ENTITY):
-            value, raw_state, from_cache = self.cached_sensor_float(entity_id, now_time)
+            value, raw_state, from_cache = self.cached_sensor_float(entity_id, now_time, humidity=True)
+            if entity_id == self.SHELLY_DUCT_RH_ENTITY and value is not None and value >= 88:
+                self.shelly_high_limit = True
             if value is None:
                 cache = self.sensor_value_cache[entity_id]
                 loss_age = now_time - cache["missing_since"]
@@ -1502,12 +1709,12 @@ class HapsicController(hass.Hass):
         try:
             now_time = time.time()
 
-            def safe_sensor(entity_id):
-                return self.cached_sensor_float(entity_id, now_time)
+            def safe_sensor(entity_id, *, humidity=False):
+                return self.cached_sensor_float(entity_id, now_time, humidity=humidity)
 
             def safe_parse(t_entity, rh_entity):
                 parsed_t, raw_t, cached_t = safe_sensor(t_entity)
-                parsed_rh, raw_rh, cached_rh = safe_sensor(rh_entity)
+                parsed_rh, raw_rh, cached_rh = safe_sensor(rh_entity, humidity=True)
                 if parsed_t is None or parsed_rh is None:
                     return None, None, raw_t, raw_rh, cached_t or cached_rh
                 return parsed_t, parsed_rh, raw_t, raw_rh, cached_t or cached_rh
@@ -1521,6 +1728,9 @@ class HapsicController(hass.Hass):
             h_rh = self.get_state(h_rh_entity)
             e_t = self.get_state(e_t_entity)
             e_rh = self.get_state(e_rh_entity)
+            fallback_rh = self.parse_sensor_float(e_rh)
+            if fallback_rh is not None and not 0 <= fallback_rh <= 100:
+                return False
             self.log(
                 f"HAL DEBUG: room_avg_t={h_t!r}, room_avg_rh={h_rh!r}, "
                 f"extract_t={e_t!r}, extract_rh={e_rh!r}",
@@ -1535,7 +1745,10 @@ class HapsicController(hass.Hass):
             if effective_room_t is not None and not math.isnan(effective_room_t):
                 if room_cached:
                     self.log("HAL ALERT: Inside sensor loss debounced with cached value.", level="WARNING")
-                self.room_dp, self.room_w = self.calc_psychrometrics(effective_room_t, effective_room_rh)
+                dp, mixing_ratio = self.calc_psychrometrics(effective_room_t, effective_room_rh)
+                if dp is None:
+                    return False
+                self.room_dp, self.room_w = dp, mixing_ratio
                 self.room_temp_avg = effective_room_t
                 self.room_rh_avg = effective_room_rh
                 self.last_valid_room_dp_time = now_time
@@ -1557,25 +1770,16 @@ class HapsicController(hass.Hass):
                     )
                     return False
 
-            # --- Config Inputs (with safe fallback) ---
+            # Configuration must be independently valid before any division.
             target_entity = "input_number.target_dew_point"
             max_cap_entity = "input_number.humidifier_max_capacity"
-            cfg_target, cfg_max_cap, raw_target_dp, raw_max_cap, cfg_cached = safe_parse(
-                target_entity,
-                max_cap_entity,
-            )
-            if cfg_target is None:
-                self.log(
-                    f"HAL ALERT: Config inputs unavailable "
-                    f"(target={raw_target_dp!r}, cap={raw_max_cap!r}). "
-                    f"Using cached.",
-                    level="WARNING",
-                )
-            else:
-                if cfg_cached:
-                    self.log("HAL ALERT: Config input loss debounced with cached value.", level="WARNING")
-                self.target_room_dp = cfg_target
-                self.MAX_CAPACITY = cfg_max_cap
+            cfg_target = self.parse_sensor_float(self.get_state(target_entity))
+            cfg_max_cap = self.parse_sensor_float(self.get_state(max_cap_entity))
+            if cfg_target is None or cfg_target > 104 or cfg_max_cap is None or cfg_max_cap <= 0:
+                self.pending_fault_reason = "Invalid target or nameplate capacity"
+                return False
+            self.target_room_dp = cfg_target
+            self.MAX_CAPACITY = cfg_max_cap
 
             # --- Outdoor Data (with safe fallback + 30m cache) ---
             out_t_entity = "sensor.zehnder_comfoair_q_a4cb9c_outdoor_air_temperature"
@@ -1588,7 +1792,10 @@ class HapsicController(hass.Hass):
             if effective_out_t is not None and not math.isnan(effective_out_t):
                 if out_cached:
                     self.log("HAL ALERT: Outdoor sensor loss debounced with cached value.", level="WARNING")
-                self.outdoor_dp, self.outdoor_w = self.calc_psychrometrics(effective_out_t, effective_out_rh)
+                dp, mixing_ratio = self.calc_psychrometrics(effective_out_t, effective_out_rh)
+                if dp is None:
+                    return False
+                self.outdoor_dp, self.outdoor_w = dp, mixing_ratio
                 self.last_valid_outdoor_time = now_time
             else:
                 cache_age = now_time - self.last_valid_outdoor_time
@@ -1619,7 +1826,10 @@ class HapsicController(hass.Hass):
                     self.log("HAL ALERT: Supply sensor loss debounced with cached value.", level="WARNING")
                 self.supply_t = effective_sup_t
                 self.supply_rh = effective_sup_rh
-                self.supply_dp, self.supply_w = self.calc_psychrometrics(self.supply_t, self.supply_rh)
+                dp, mixing_ratio = self.calc_psychrometrics(self.supply_t, self.supply_rh)
+                if dp is None:
+                    return False
+                self.supply_dp, self.supply_w = dp, mixing_ratio
                 self.last_valid_supply_w_time = now_time
             else:
                 cache_age = now_time - self.last_valid_supply_w_time
@@ -1640,7 +1850,7 @@ class HapsicController(hass.Hass):
 
             # --- Post-Steam (Duct) with EMA Filter (with safe fallback + 30m cache) ---
             effective_duct_t, raw_duct_t_str, duct_t_cached = safe_sensor(self.HAPSIC_DUCT_TEMP_ENTITY)
-            effective_duct_rh, raw_duct_rh_str, duct_rh_cached = safe_sensor(self.HAPSIC_DUCT_RH_ENTITY)
+            effective_duct_rh, raw_duct_rh_str, duct_rh_cached = safe_sensor(self.HAPSIC_DUCT_RH_ENTITY, humidity=True)
 
             if effective_duct_rh is None:
                 self.pending_fault_reason = "Duct RH Sensor Failure"
@@ -1678,6 +1888,8 @@ class HapsicController(hass.Hass):
                     self.log("HAL ALERT: Duct temp sensor loss debounced with cached value.", level="WARNING")
 
             if effective_duct_t is not None and not math.isnan(effective_duct_t):
+                if self.calc_psychrometrics(effective_duct_t, effective_duct_rh)[0] is None:
+                    return False
                 self.raw_duct_rh = effective_duct_rh
 
                 duct_alpha = 0.2
@@ -1698,7 +1910,10 @@ class HapsicController(hass.Hass):
                     self.duct_t = self.duct_ema_t
 
                 self.duct_rh = self.duct_ema_rh
-                self.duct_dp, self.duct_w = self.calc_psychrometrics(self.duct_t, self.duct_rh)
+                dp, mixing_ratio = self.calc_psychrometrics(self.duct_t, self.duct_rh)
+                if dp is None:
+                    return False
+                self.duct_dp, self.duct_w = dp, mixing_ratio
                 self.last_valid_duct_time = now_time
             else:
                 cache_age = now_time - self.last_valid_duct_time
@@ -1718,38 +1933,25 @@ class HapsicController(hass.Hass):
                     )
                     return False
 
-            # --- Flow (with safe fallback + 30m cache) ---
-            supply_flow_entity = "sensor.hapsic_supply_flow"
-            exhaust_flow_entity = "sensor.hapsic_extract_flow"
-            bypass_entity = "sensor.zehnder_comfoair_q_a4cb9c_bypass_state"
-            eff_sf, raw_supply_flow, sf_cached = safe_sensor(supply_flow_entity)
-            eff_ef, raw_exhaust_flow, ef_cached = safe_sensor(exhaust_flow_entity)
-            eff_bp, raw_bypass, bp_cached = safe_sensor(bypass_entity)
-
-            if eff_sf is not None and eff_ef is not None and eff_bp is not None:
-                if sf_cached or ef_cached or bp_cached:
-                    self.log("HAL ALERT: Flow sensor loss debounced with cached value.", level="WARNING")
+            # Each critical value stands alone; no group or 30-minute fallback.
+            eff_sf, _, _ = safe_sensor("sensor.hapsic_supply_flow")
+            eff_ef, _, _ = safe_sensor("sensor.hapsic_extract_flow")
+            eff_bp, _, _ = safe_sensor("sensor.zehnder_comfoair_q_a4cb9c_bypass_state")
+            if eff_sf is not None:
                 self.supply_flow = eff_sf
+            if eff_ef is not None:
                 self.exhaust_flow = eff_ef
+            if eff_bp is not None:
                 self.bypass_state = eff_bp
-                self.last_valid_flow_time = now_time
-            else:
-                cache_age = now_time - self.last_valid_flow_time
-                if self.last_valid_flow_time > 0 and cache_age < 1800:
-                    self.log(
-                        f"HAL ALERT: Flow sensors offline "
-                        f"(sf={raw_supply_flow!r}, ef={raw_exhaust_flow!r}, "
-                        f"bp={raw_bypass!r}). Using cached.",
-                        level="WARNING",
-                    )
-                else:
-                    self.log(
-                        f"HAL CRITICAL: Flow sensors failed "
-                        f"(sf={raw_supply_flow!r}, ef={raw_exhaust_flow!r}, "
-                        f"bp={raw_bypass!r}) and cache expired.",
-                        level="ERROR",
-                    )
-                    return False
+            if eff_sf is not None and eff_sf < 20:
+                self.pending_fault_reason = "Zero Flow"
+                return False
+            if eff_bp is not None and (eff_bp < 0 or eff_bp > 5):
+                self.pending_fault_reason = "Unsafe Economizer Bypass"
+                return False
+            if eff_sf is None or eff_ef is None or eff_bp is None or eff_ef < 0:
+                self.pending_fault_reason = "Flow or bypass sensor unavailable"
+                return False
 
             # --- 2.4 Mass Balance & Feasibility Horizon Engine ---
             cfm_nat = 1380.0 / 17.0
@@ -1824,6 +2026,9 @@ class HapsicController(hass.Hass):
         raw, rh_time = self._recovery_observation(self.SAMPLED_DUCT_RH_ENTITY, now)
         if math.isfinite(raw):
             rh = max(raw, rh) if rh >= 88 else raw
+        # A dry sampled or cleansed reading must never mask the raw hardware trip.
+        if getattr(self, "shelly_high_limit", False):
+            rh = 88.0
         if guard.state != "NORMAL" or rh >= 88:
             live_flow, flow_time = self._recovery_observation("sensor.hapsic_supply_flow", now)
             if math.isfinite(live_flow):
@@ -1842,7 +2047,7 @@ class HapsicController(hass.Hass):
         if key != self.recovery_saved and not self.recovery_error:
             # De-energize before synchronous checkpoint I/O on a trip.
             if guard.cap == 0:
-                self.write_output()
+                self.request_output_off()
             try:
                 self.recovery_store.save(dict(state=key[0], reference=key[1]))
                 self.recovery_saved = key
@@ -1857,6 +2062,26 @@ class HapsicController(hass.Hass):
             guard.reason = "CHECKPOINT_UNREADABLE"
 
     def master_tick(self, kwargs):
+        with self._output_lock:
+            self.reconcile_output()
+            if self._initialization_failed or self._off_dispatch_failed:
+                self.request_output_off()
+                return
+            if self.output_commands.uncertain:
+                self.trigger_fault("Output command delivery uncertain; manual re-arm required")
+                return
+            self._guarded_control_tick(kwargs)
+
+    def _guarded_control_tick(self, kwargs):
+        if self._initialization_failed or self._off_dispatch_failed:
+            self.request_output_off()
+            return
+        try:
+            self._control_tick(kwargs)
+        except Exception as error:
+            self.trigger_fault(f"Control exception ({type(error).__name__})")
+
+    def _control_tick(self, kwargs):
         self.recovery_demand = False
         self.recovery_firing = self.steam_voltage >= 3.5
         self._invalidate_current_diagnostics()
@@ -1884,9 +2109,11 @@ class HapsicController(hass.Hass):
         if not valid_sensors:
             startup_age = now - self.startup_ts
             if startup_age < 90.0:
+                self.request_output_off()
                 self._apply_recovery(False)
-                self.steam_voltage = 0.0
-                self.write_output()
+                self.stasis_active = False
+                if self.fsm_state != "FAULT":
+                    self.fsm_state = "STANDBY"
                 self.log(
                     f"HAL: Sensors not ready ({startup_age:.0f}s "
                     f"since startup). Waiting in STANDBY.",
@@ -1971,7 +2198,7 @@ class HapsicController(hass.Hass):
         # --- HEARTBEAT ---
         if self.tick_counter % 2 == 0:
             self.log(
-                f"[HEARTBEAT] FSM: {self.fsm_state} | "
+                f"[HEARTBEAT] FSM: {self.reported_state()} | Recovery: {self.recovery.reason} | "
                 f"Room DP: {self.room_dp:.1f}F | "
                 f"Target DP: {self.target_room_dp:.1f}F | "
                 f"Duct DP: {self.duct_dp:.1f}F | "
@@ -2097,15 +2324,9 @@ class HapsicController(hass.Hass):
                 self.call_service("switch/turn_on", entity_id="switch.zehnder_comfoair_q_a4cb9c_auto_ventilation")
 
     def trigger_fault(self, reason):
-        self.recovery_firing = self.steam_voltage >= 3.5
-        self._apply_recovery(False)
-        if self.fsm_state != "FAULT":
-            self.log(f"FSM: FAULT TRIGGERED - {reason}", level="ERROR")
-            self.fsm_state = "FAULT"
-            self.fault_reason = reason
-            self.call_service("button/press", entity_id="button.zehnder_comfoair_q_a4cb9c_boost_off")
-            self.call_service("switch/turn_on", entity_id="switch.zehnder_comfoair_q_a4cb9c_auto_ventilation")
-
+        entering_fault = getattr(self, "fsm_state", None) != "FAULT"
+        self.fsm_state = "FAULT"
+        self.fault_reason = reason
         self.steam_voltage = 0.0
         self.integrator_a = 0.0
         self.integrator_b = 0.0
@@ -2115,7 +2336,12 @@ class HapsicController(hass.Hass):
         self.boil_achieved = False
         self.upward_rate_ticks = 0
         self.downward_rate_ticks = 0
-        self.write_output()
+        self.request_output_off()
+        if hasattr(self, "recovery"):
+            self._apply_recovery(False)
+        if entering_fault:
+            self.safe_log(f"FSM: FAULT TRIGGERED - {reason}", level="ERROR")
+            self.park_ventilation()
 
     # =========================================================================
     # 6. PID LOOPS
@@ -2277,10 +2503,19 @@ class HapsicController(hass.Hass):
         self.steam_voltage = next_voltage
 
     def write_output(self):
+        with self._output_lock:
+            self.reconcile_output()
+            if self.output_commands.uncertain:
+                self.request_output_off()
+                return
+            self._write_output()
+
+    def _write_output(self):
         self.steam_voltage = min(self.steam_voltage, self.recovery.cap)
         physical_volts = self.steam_voltage
         if physical_volts < 2.0:
-            physical_volts = 0.0
+            self.request_output_off()
+            return
 
         brightness = int((physical_volts / 10.0) * 255)
         brightness = max(0, min(255, brightness))
@@ -2288,15 +2523,9 @@ class HapsicController(hass.Hass):
         # Closed-loop override logic
         ha_state = self.get_state(self.SHELLY_LIGHT_ENTITY)
 
-        if brightness == 0:
-            if ha_state != "off":
-                self.log(f"SAFETY: Shelly is {ha_state} but requested 0%. Forcing OFF.", level="WARNING")
-                self.turn_off(self.SHELLY_LIGHT_ENTITY)
-                self.last_brightness = 0
-        else:
-            if brightness != self.last_brightness or ha_state == "off":
-                self.turn_on(self.SHELLY_LIGHT_ENTITY, brightness=brightness)
-                self.last_brightness = brightness
+        if brightness != self.last_brightness or ha_state == "off":
+            self.dispatch_output(brightness)
+            self.last_brightness = brightness
 
     # =========================================================================
     # 8 & 9. DIAGNOSTICS & TELEMETRY
@@ -2439,11 +2668,7 @@ class HapsicController(hass.Hass):
             dry_air_lbs_hr * max(0.0, -outdoor_delta_grains) / 7000.0
         )
 
-        active_steam = (
-            self.fsm_state in ["ACTIVE_CRUISE", "ACTIVE_TURBO", "TURBO_PENDING"]
-            or self.steam_voltage > 0.1
-            or self.calc_steam_mass > 0.05
-        )
+        active_steam = self.steam_voltage > 0.1
         room_deficit = self.target_room_dp - self.room_dp
         useful_demand = room_deficit > 0.2
         self.economy_steaming_active = active_steam
@@ -2491,6 +2716,12 @@ class HapsicController(hass.Hass):
             self.economy_advisory_reason = "CLEAR"
             self.economy_advisory_target_delta = 0.0
 
+    def reported_state(self):
+        if self.fsm_state in ("ACTIVE_CRUISE", "TURBO_PENDING", "ACTIVE_TURBO"):
+            if self.recovery.state != "NORMAL" or self.recovery.cap == 0:
+                return "DUCT_LIMITED" if self.steam_voltage > 0 else "DUCT_HOLD"
+        return self.fsm_state
+
     def publish_telemetry(self):
         self.calc_steam_mass = (self.steam_voltage / 10.0) * self.MAX_CAPACITY
         if self.fsm_state == "FAULT":
@@ -2509,7 +2740,8 @@ class HapsicController(hass.Hass):
                              remaining_s=round(self.recovery.remaining), reference_m3h=self.recovery.reference,
                              cap_v=self.recovery.cap),
             "fsm": {
-                "state": self.fsm_state,
+                "state": self.reported_state(),
+                "mode": self.fsm_state,
                 "fault": self.fault_reason,
             },
             "process": {
@@ -2548,7 +2780,7 @@ class HapsicController(hass.Hass):
             "advisory": {
                 "economy_active": self.economy_advisory_active,
                 "economy_severe": self.economy_advisory_severe,
-                "steaming_active": self.economy_steaming_active,
+                "steaming_active": self.steam_voltage > 0.1,
                 "useful_demand": self.economy_useful_demand,
                 "passive_import_candidate": self.economy_passive_import_candidate,
                 "passive_import_lbs_hr": round(self.economy_passive_import_lbs_hr, 3),
@@ -2585,3 +2817,67 @@ class HapsicController(hass.Hass):
             return value
         self.call_service("mqtt/publish", topic="hapsic/telemetry/state",
                           payload=json.dumps(strict(payload), allow_nan=False))
+
+
+class TrackedHapsicController(HapsicController):
+    """Experimental transport. Do not deploy without qualified device completion."""
+
+    def _dispatch_output_locked(self, brightness):
+        """Callbacks enqueue only; the serialized controller owns all bookkeeping."""
+        generation = self.output_commands.sent(brightness)
+        results = self._output_results
+
+        def completed(result):
+            # HA completion is never promoted to qualified device completion.
+            success = isinstance(result, dict) and result.get("success") is True
+            results.put((generation, success))
+
+        service = "light/turn_on" if brightness else "light/turn_off"
+        data = {"brightness": brightness} if brightness else {}
+        try:
+            self.call_service(service, entity_id=self.SHELLY_LIGHT_ENTITY,
+                              callback=completed, hass_timeout=10, **data)
+        except Exception:
+            self.output_commands.uncertain = True
+            raise
+
+    def reconcile_output(self):
+        with self._output_lock:
+            self._reconcile_output_locked()
+
+    def _reconcile_output_locked(self):
+        while True:
+            try:
+                generation, success = self._output_results.get_nowait()
+            except queue.Empty:
+                break
+            self.output_commands.acknowledge(generation, success)
+            if not success:
+                self.output_commands.uncertain = True
+        self.output_commands.poll()
+        try:
+            report = self.get_state(self.SHELLY_LIGHT_ENTITY, attribute="all")
+            if not isinstance(report, dict):
+                raise ValueError("Output report has no provenance")
+            identity = report["last_reported"]
+            stamp = datetime.fromisoformat(identity)
+            if stamp.tzinfo is None:
+                raise ValueError("Output timestamp has no timezone")
+            reported_at = time.monotonic() - (time.time() - stamp.timestamp())
+            if report["state"] == "off":
+                brightness = 0
+            elif report["state"] == "on":
+                # The ON state is a hazard independently of its brightness data.
+                if (self.output_commands.requested_brightness == 0
+                        and 0 <= time.monotonic() - reported_at <= 60):
+                    self.output_commands.uncertain = True
+                brightness = report.get("attributes", {}).get("brightness")
+                if type(brightness) is not int or not 0 < brightness <= 255:
+                    raise ValueError("ON report cannot qualify as OFF")
+            else:
+                raise ValueError("Output state unavailable")
+            self.output_commands.observe(brightness, identity, reported_at)
+        except Exception:
+            # Report failures must not prevent deadline checks or OFF dispatch.
+            self.output_commands.reported_brightness = None
+            self.output_commands.off_since = None

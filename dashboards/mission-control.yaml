@@ -12,6 +12,25 @@ views:
               {{ states('sensor.hapsic_fsm_state') | upper }} • Target {{
               states('input_number.target_dew_point') }} °F DP • {{
               states('sensor.hapsic_fault_reason') }}
+          - type: conditional
+            conditions:
+              - condition: state
+                entity: sensor.hapsic_fsm_state
+                state:
+                  - DUCT_HOLD
+                  - DUCT_LIMITED
+            card:
+              type: markdown
+              title: Duct humidity protection
+              content: |
+                {% set entity = 'sensor.hapsic_duct_recovery' %}
+                {% set time_left = state_attr(entity, 'remaining_s') %}
+                **{{ 'Steam paused' if is_state('sensor.hapsic_fsm_state', 'DUCT_HOLD') else 'Steam limited to 3.5 V' }}**
+
+                {{ state_attr(entity, 'reason') | default('Waiting for recovery data', true) | replace('_', ' ') | lower | capitalize }}
+                {% if time_left is number and time_left > 0 %}
+                · {{ (time_left / 60) | round(0, 'ceil') | int }} min of cooldown remaining
+                {% endif %}
           - type: markdown
             title: Delivery measurement and calibration
             content: |
