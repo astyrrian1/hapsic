@@ -32,6 +32,61 @@ views:
                 · {{ (time_left / 60) | round(0, 'ceil') | int }} min of cooldown remaining
                 {% endif %}
           - type: markdown
+            title: Time to target
+            grid_options:
+              columns: full
+            content: |
+              {% set entity = 'sensor.hapsic_diagnostic_qualification' %}
+              {% set raw = state_attr(entity, 'forecast') %}
+              {% set f = raw if raw is mapping and states(entity) not in ['unavailable', 'unknown', ''] else {} %}
+              {% set status = f.get('status') %}
+              {% set messages = {
+                'reached': 'Target reached',
+                'paused': 'Steam paused or limited',
+                'collecting': 'Collecting five minutes of delivery data',
+                'above_estimate': 'Above the current estimate · no ETA at this rate',
+                'uncertain': 'Within the uncertainty range',
+                'unreachable': 'Unreachable under current conditions',
+                'beyond_horizon': 'Beyond 72 hours'
+              } %}
+              {% macro duration(hours) -%}
+                {%- set minutes = [1, (hours * 60) | round(0, 'ceil') | int] | max -%}
+                {{- '%d h %02d min' | format(minutes // 60, minutes % 60) if minutes >= 60 else '%d min' | format(minutes) -}}
+              {%- endmacro %}
+              {% if status == 'eta' and f.get('eta_h') is number %}
+              **About {{ duration(f.eta_h) }}** · Provisional
+              {% if f.get('earliest_h') is number and f.get('latest_h') is number %}
+              Delivery uncertainty gives {{ duration(f.earliest_h) }} to {{ duration(f.latest_h) }}.
+              {% endif %}
+              {% if f.get('air_only_h') is number and f.get('instant_storage_h') is number and f.air_only_h < f.instant_storage_h %}
+              Air alone would take {{ duration(f.air_only_h) }}. Immediate uptake by materials would take {{ duration(f.instant_storage_h) if f.instant_storage_h <= 72 else 'over 72 h' }}.
+              {% endif %}
+              {% else %}
+              **{{ messages.get(status, 'Forecast unavailable') }}**
+              {% endif %}
+              {% if f.get('limit_c') is number %}
+
+              At this rate the room approaches **{{ '%.1f' | format(32 + 1.8 * f.limit_c) }}°F** dew point.
+              {% if f.get('lower_c') is number and f.get('upper_c') is number %}
+              Delivery range implies {{ '%.1f–%.1f°F' | format(32 + 1.8 * f.lower_c, 32 + 1.8 * f.upper_c) }}.
+              {% elif status == 'above_estimate' %}
+              Maximum sustained output is still unverified.
+              {% endif %}
+              {% endif %}
+              {% if f.get('delivery_kg_h') is number and f.get('loss_kg_h') is number %}
+
+              | Moisture balance | Rate |
+              | --- | ---: |
+              | Delivery · {{ (f.get('seconds', 0) / 60) | int }} min avg | {{ '%.2f' | format(f.delivery_kg_h / 0.45359237) }} lb/h |
+              | Air exchange loss | {{ '%.2f' | format(f.loss_kg_h / 0.45359237) }} lb/h |
+              {% if f.get('required_kg_h') is number -%}
+              | Needed at target | {{ '%.2f' | format(f.required_kg_h / 0.45359237) }} lb/h |
+              {% endif %}
+
+              {{ 'Baseline-corrected delivery' if f.source == 'baseline_corrected' else 'Uncalibrated duct estimate' }}.
+              Assumes steady inlet conditions, air leakage and moisture uptake.
+              {% endif %}
+          - type: markdown
             title: Delivery measurement and calibration
             content: |
               {% set online = states('sensor.hapsic_diagnostics_producer') not in ['unknown', 'unavailable', ''] %}
@@ -224,7 +279,8 @@ views:
                 name: Boiler State
                 icon: >-
                   {% if states('sensor.hapsic_boil_status') == 'BOILING' %}
-                  mdi:fire {% else %} mdi:snowflake {% endif %}
+                  mdi:fire {% elif states('sensor.hapsic_boil_status') == 'COLD' %}
+                  mdi:snowflake {% else %} mdi:help-circle-outline {% endif %}
                 color: >-
                   {% if states('sensor.hapsic_boil_status') == 'BOILING' %}
                   red {% else %} grey {% endif %}
@@ -514,11 +570,11 @@ views:
             content: >
               | Metric | Value | Impact |
               | :--- | :--- | :--- |
-              | **Injection** | `{{ states('sensor.hapsic_steam_mass') }} lbs/hr` |
+              | **Command estimate** | `{{ states('sensor.hapsic_steam_mass') }} lbs/hr` |
               Wetting ⬆️ |
               | **Ventilation** | `{{ states('sensor.hapsic_ventilation_loss') }}
               lbs/hr` | Drying ⬇️ |
-              | **NET FLUX** | **{{ states('sensor.hapsic_net_flux') }} lbs/hr** |
+              | **Modeled net flux** | **{{ states('sensor.hapsic_net_flux') }} lbs/hr** |
               **{{ 'CHARGING' if states('sensor.hapsic_net_flux')|float(0) > 0 else
               'DRAINING' }}** |
           - type: grid

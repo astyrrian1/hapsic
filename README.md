@@ -22,7 +22,7 @@ For AppDaemon duct recovery, copy [hapsic_rh_sampling.yaml](packages/hapsic_rh_s
 
 HAPSIC ships with a generic **Mission Control** dashboard for monitoring the physics engine, duct safety, and moisture balance in real time. It uses only HAPSIC contract entities and intentionally excludes site-specific sensors, locations, rooms, vendors, and personal Home Assistant helpers.
 
-The companion Home Assistant MQTT/package definitions live in [`packages/hapsic_sensors.yaml`](packages/hapsic_sensors.yaml). Copy that file into your Home Assistant `packages/` directory when manually installing or updating the dashboard sensors.
+Mission Control estimates time to the requested dew point from steam delivery, air exchange and moisture uptake. The card explains when it cannot give an ETA. An uncalibrated estimate can show a shortfall without establishing a hard limit. See [forecast assumptions and validation](docs/forecast-validation.md).
 
 **Prerequisites** (install via HACS → Frontend):
 - [Mushroom Cards](https://github.com/piitaya/lovelace-mushroom)
@@ -31,7 +31,7 @@ The companion Home Assistant MQTT/package definitions live in [`packages/hapsic_
 - [card-mod](https://github.com/thomasloven/lovelace-card-mod)
 
 **To install:**
-1. Copy [`packages/hapsic_sensors.yaml`](packages/hapsic_sensors.yaml) into your Home Assistant `packages/` directory and restart Home Assistant Core
+1. Install [controller sensors](packages/hapsic_sensors.yaml) and [diagnostic sensors](packages/hapsic_diagnostics.yaml) in your Home Assistant `packages/` directory and restart Home Assistant Core. The forecast requires the AppDaemon diagnostics app and the `forecast` attribute on `sensor.hapsic_diagnostic_qualification`.
 2. In Home Assistant, go to **Settings → Dashboards → Add Dashboard**
 3. Open the new dashboard, click **⋮** → **Edit Dashboard** → **⋮** → **Raw configuration editor**
 4. Paste the contents of [`dashboards/mission-control.yaml`](dashboards/mission-control.yaml)

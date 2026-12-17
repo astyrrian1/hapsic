@@ -738,6 +738,198 @@ class DiagnosticStore:
             if os.path.exists(name): os.unlink(name)
 
 
+class MoistureForecast:
+    """Read-only elapsed-time forecast. No access to controller or observer state."""
+
+    RHO = 1.041  # Site dry-air approximation in kg/m³, shared with the control model.
+    PRESSURE = 88.6
+    WINDOW = 1800
+    DEFAULTS = dict(volume_m3=1060.5, uptake=12.0, leakage_m3_h=138.0, exchange_h=3.0)
+    ACTIVE = {"ACTIVE_CRUISE", "TURBO_PENDING", "ACTIVE_TURBO"}
+    PAUSED = {"STANDBY", "HYGIENIC_PURGE", "DUCT_HOLD", "DUCT_LIMITED"}
+
+    def __init__(self, settings=None):
+        settings = settings if isinstance(settings, dict) else {}
+        self.building = {k: settings.get(k, v) for k, v in self.DEFAULTS.items()}
+        self.rows = deque(maxlen=512)
+        self.inputs = None
+
+    @staticmethod
+    def _ratio(celsius, rh=1.0):
+        p = rh * 0.61121 * math.exp(17.625 * celsius / (243.04 + celsius))
+        return 0.62198 * p / (MoistureForecast.PRESSURE - p)
+
+    @classmethod
+    def solve(cls, *, room_c, target_c, inlet_c, outside_c, flow_m3_h, delivery_kg_h,
+              lower_kg_h, upper_kg_h, volume_m3, uptake, leakage_m3_h, duct_temp_c, exchange_h=3.0):
+        """Solve the constant-input balance for air and a reversible material store."""
+        invalid = dict(status="unavailable", eta_h=None)
+        bounded = lower_kg_h is not None or upper_kg_h is not None
+        temperatures = (room_c, target_c, inlet_c, outside_c, duct_temp_c)
+        if (not all(DeliveryObserver._finite(t) and -80 <= t <= 70 for t in temperatures)
+                or not all(DeliveryObserver._finite(x) for x in
+                           (flow_m3_h, delivery_kg_h, volume_m3, uptake, leakage_m3_h, exchange_h))
+                or not (20 <= flow_m3_h <= 10000 and 0 < volume_m3 <= 100000 and 1 <= uptake <= 100
+                        and 0 <= leakage_m3_h <= 10000 and abs(delivery_kg_h) <= 100
+                        and (exchange_h == 0 or 0.01 <= exchange_h <= 168))
+                or bounded and not (DeliveryObserver._finite(lower_kg_h) and DeliveryObserver._finite(upper_kg_h)
+                                    and -100 <= lower_kg_h <= delivery_kg_h <= upper_kg_h <= 100)):
+            return invalid
+        room, target, inlet, outside = map(cls._ratio, temperatures[:4])
+        vent, leak = cls.RHO * flow_m3_h, cls.RHO * leakage_m3_h
+        loss = vent * (room - inlet) + leak * (room - outside)
+        needed = vent * (target - inlet) + leak * (target - outside)
+        air_tau = volume_m3 / (flow_m3_h + leakage_m3_h)
+
+        def equilibrium(rate):
+            w = (rate + vent * inlet + leak * outside) / (vent + leak)
+            if w <= 0:
+                return None
+            a = math.log(cls.PRESSURE * w / (0.62198 + w) / 0.61121)
+            return 243.04 * a / (17.625 - a)
+
+        def air_only(rate):
+            return air_tau * math.log1p((needed - loss) / (rate - needed))
+
+        def arrival(rate):
+            # Both stores start at room humidity. The step response has two
+            # decay rates. Bracket the crossing by air-only and instantaneous
+            # uptake, and use the product of the roots to avoid cancellation.
+            left = air_only(rate)
+            right = left * uptake
+            if exchange_h == 0 or uptake == 1:
+                return right
+            a = 1 / air_tau
+            total = a + uptake / exchange_h
+            fast = (total + math.sqrt(max(0.0, total * total - 4 * a / exchange_h))) / 2
+            slow = a / (exchange_h * fast)
+            weight = (a - slow) / (fast - slow)
+            fraction = (needed - loss) / (rate - loss)
+            for _ in range(40):
+                mid = (left + right) / 2
+                rise = -weight * math.expm1(-fast * mid) - (1 - weight) * math.expm1(-slow * mid)
+                if rise < fraction:
+                    left = mid
+                else:
+                    right = mid
+            return right
+
+        result = dict(eta_h=None, limit_c=equilibrium(delivery_kg_h), loss_kg_h=loss,
+                      required_kg_h=needed, net_kg_h=delivery_kg_h - loss,
+                      duct_headroom_kg_h=vent * (cls._ratio(duct_temp_c, 0.82) - inlet) - delivery_kg_h)
+        if bounded:
+            result.update(lower_c=equilibrium(lower_kg_h), upper_c=equilibrium(upper_kg_h))
+        if room_c >= target_c:
+            result.update(status="reached", eta_h=0.0)
+        elif bounded and needed > upper_kg_h + 1e-9:
+            result["status"] = "unreachable"
+        elif bounded and needed >= lower_kg_h - 1e-9:
+            result["status"] = "uncertain"
+        elif delivery_kg_h <= needed + 1e-9:
+            result["status"] = "above_estimate"
+        else:
+            eta = arrival(delivery_kg_h)
+            if eta > 72:
+                return {**result, "status": "beyond_horizon"}
+            air_time = air_only(delivery_kg_h)
+            result.update(status="eta", eta_h=eta, air_only_h=air_time, instant_storage_h=air_time * uptake)
+            if bounded:
+                result.update(earliest_h=arrival(upper_kg_h), latest_h=arrival(lower_kg_h))
+        return result
+
+    def invalidate(self):
+        self.inputs = None
+        self.rows.clear()
+        return dict(status="unavailable", eta_h=None)
+
+    def observe(self, packet, now, *, measurement=None, reference_upper=None, generation=None):
+        """Accumulate completed intervals only. Never bridge a dropout or a change of basis."""
+        self.inputs = None
+        try:
+            return self._observe(packet, now, measurement or {}, reference_upper, generation)
+        except (KeyError, TypeError, ValueError, ArithmeticError, AttributeError):
+            return self.invalidate()
+
+    def _observe(self, packet, now, measurement, reference_upper, generation):
+        finite = DeliveryObserver._finite
+        stamp = packet["published_at"]
+        state, volts = packet["fsm"]["state"], packet["io"]["steam_volts"]
+        air = packet["psychrometrics"]
+        flow = air["supply_flow_m3_h"]
+        if (not finite(stamp) or not 0 <= now - stamp <= 15 or state not in self.ACTIVE | self.PAUSED
+                or not finite(volts) or not 0 <= volts <= 10 or not finite(flow) or not 20 <= flow <= 10000
+                or air["inputs_current"] is not True or air["duct_temp_fallback_active"] is not False
+                or measurement.get("reason") == "MEASUREMENT_MISMATCH"):
+            return self.invalidate()
+
+        def c(value):
+            if not finite(value) or not -112 <= value <= 158:
+                raise ValueError("Invalid dew point")
+            return (value - 32) / 1.8
+
+        context = dict(room_c=c(air["room_dp"]), target_c=c(packet["process"]["user_target"]),
+                       inlet_c=c(air["pre_steam_dp"]), outside_c=c(air["outdoor_dp"]),
+                       duct_temp_c=air["duct_temp_c"], flow_m3_h=flow, **self.building)
+        if not finite(context["duct_temp_c"]) or not -80 <= context["duct_temp_c"] <= 70:
+            return self.invalidate()
+        paused = state in self.PAUSED or volts == 0
+        corrected = (generation is not None and measurement.get("eligible") is True
+                     and measurement.get("reason") == "OK" and measurement.get("status") == "valid"
+                     and finite(measurement.get("flow")) and abs(measurement["flow"] / flow - 1) <= 0.10)
+        if corrected:
+            rate, lo, hi = (measurement[k] for k in ("corrected_kg_h", "lower_kg_h", "upper_kg_h"))
+            if not all(finite(x) for x in (rate, lo, hi)) or not lo <= rate <= hi:
+                return self.invalidate()
+            source = "baseline_corrected"
+        else:
+            rate = self.RHO * flow * (self._ratio(c(air["post_steam_dp"])) - self._ratio(context["inlet_c"]))
+            lo = hi = rate
+            source = "duct_estimate"
+        # A stopped command contributes elapsed time but no assumed ongoing
+        # production. Under power retain negative sensor differences.
+        if volts == 0:
+            rate = lo = hi = 0.0
+        basis = (source, generation if corrected else None)
+        if self.rows:
+            gap = stamp - self.rows[-1][0]
+            if gap < 0 or gap > 15 or self.rows[-1][1] != basis or abs(flow / self.rows[0][2] - 1) > 0.10:
+                self.rows.clear()
+        if not self.rows or stamp > self.rows[-1][0]:
+            self.rows.append((stamp, basis, flow, rate, lo, hi, volts >= 9.5 and not paused))
+        cutoff = stamp - self.WINDOW
+        while len(self.rows) > 1 and self.rows[1][0] <= cutoff:
+            self.rows.popleft()
+        seconds = stamp - max(cutoff, self.rows[0][0])
+        result = dict(source=source, seconds=round(seconds, 1), eta_h=None, status="collecting")
+        if context["room_c"] >= context["target_c"]:
+            return {**result, "status": "reached", "eta_h": 0.0}
+        if paused:
+            return {**result, "status": "paused"}
+        if seconds < 300:
+            return result
+
+        totals = [0.0, 0.0, 0.0]
+        at_max = volts >= 9.5
+        previous = self.rows[0]
+        for row in self.rows:
+            duration = row[0] - max(cutoff, previous[0])
+            for i in range(3):
+                totals[i] += duration * previous[3 + i]
+            at_max = at_max and previous[6]
+            previous = row
+        delivery = totals[0] / seconds
+        lower = upper = None
+        if corrected and at_max and seconds >= self.WINDOW and finite(reference_upper) and reference_upper > 0:
+            lower = totals[1] / seconds
+            upper = max(totals[2] / seconds, reference_upper)
+        inputs = dict(**context, delivery_kg_h=delivery, lower_kg_h=lower, upper_kg_h=upper)
+        solution = self.solve(**inputs)
+        if solution["status"] == "unavailable":
+            return self.invalidate()
+        self.inputs = inputs
+        return {**result, **solution, "delivery_kg_h": delivery, "lower_kg_h": lower, "upper_kg_h": upper}
+
+
 class HapsicDiagnostics(hass.Hass):
     """Separately scheduled AppDaemon observer, with no actuator dependency.
 
@@ -778,6 +970,8 @@ class HapsicDiagnostics(hass.Hass):
         self.pending_acks = deque(maxlen=16)
         self.last_checkpoint = time.monotonic()
         self.control = None
+        self.forecast = MoistureForecast(self.args.get("forecast"))
+        self.forecast_packet = None
         self.storage_error = None
         try:
             state = self.store.load()
@@ -805,6 +999,8 @@ class HapsicDiagnostics(hass.Hass):
         if state not in ("Connected", "Disconnected"): return
         self.mqtt_online = state == "Connected"
         self.control = None
+        self.forecast_packet = None
+        self.forecast.invalidate()
         self.observer.zero_since = self.observer.demand_since = None
         self.observer.interrupt("MQTT_CONNECTION_CHANGED")
         if self.mqtt_online:
@@ -825,7 +1021,7 @@ class HapsicDiagnostics(hass.Hass):
                 voltage = payload["io"]["steam_volts"]
                 state = payload["fsm"]["state"]
                 if state not in {"INITIALIZING", "STANDBY", "ACTIVE_CRUISE", "TURBO_PENDING", "ACTIVE_TURBO",
-                                 "HYGIENIC_PURGE", "FAULT", "MAINTENANCE_LOCKOUT"}:
+                                 "HYGIENIC_PURGE", "FAULT", "MAINTENANCE_LOCKOUT", "DUCT_HOLD", "DUCT_LIMITED"}:
                     raise ValueError("Unknown controller state")
                 fault = state == "FAULT"
                 if not DeliveryObserver._finite(voltage) or not 0 <= voltage <= 10: raise ValueError("Invalid command")
@@ -837,6 +1033,7 @@ class HapsicDiagnostics(hass.Hass):
                 self.control = dict(value=voltage, unit="V", source=self.control_topic, verified=True,
                                     report_id=str(time.monotonic_ns()), reported_at=time.time(), fault=fault,
                                     controller_state=state)
+                self.forecast_packet = payload
             else:
                 if (payload.get("schema_version") != 1 or payload.get("producer_id") != self.producer
                         or not isinstance(payload.get("request_id"), str) or len(payload["request_id"]) > 128):
@@ -853,6 +1050,7 @@ class HapsicDiagnostics(hass.Hass):
         except (ValueError, TypeError, KeyError, queue.Full, RecursionError):
             if data.get("topic") == self.control_topic:
                 self.control = None
+                self.forecast_packet = None
                 self.observer.zero_since = self.observer.demand_since = None
             self.observer.interrupt("MESSAGE_REJECTED")
 
@@ -905,6 +1103,19 @@ class HapsicDiagnostics(hass.Hass):
         except Exception:
             self.pending_acks.append(payload)
 
+    def _forecast(self, payload, now, accepting):
+        if accepting or self.storage_error or not self.control:
+            return self.forecast.invalidate()
+        measurement = payload["measurement"]
+        # A valid sensor reading prior to baseline acceptance is still raw.
+        baseline = self.observer.baseline
+        generation = self.observer.generation if baseline and baseline["uncertainty_known"] else None
+        reference = None
+        if generation and measurement.get("status") == "valid" and payload["qualification"]["stable"]:
+            reference = self.observer._reference_rate(9.5, measurement["flow"])
+        return self.forecast.observe(self.forecast_packet, now, measurement=measurement,
+                                     generation=generation, reference_upper=reference and reference["upper"])
+
     def diagnostic_tick(self, kwargs):
         try:
             self._save_completed()
@@ -928,16 +1139,21 @@ class HapsicDiagnostics(hass.Hass):
             now, mono = time.time(), time.monotonic()
             snapshot = self._snapshot()
             self.sequence += 1
-            self._publish(self.topic + "/inputs", dict(
-                schema_version=1, producer_id=self.producer, boot_id=self.boot_id,
-                sequence=self.sequence, connection_id=f"{self.boot_id}:{self.connection_revision}",
-                published_at=now, samples=snapshot))
             accepting = self.pending_save is not None and self.pending_save[1] is not None
             if accepting:
                 payload = self.observer.telemetry(now)
             else:
                 payload = self.observer.observe(snapshot, mono, now,
                                                 synced=self.args.get("clock_verified", False))
+            try:
+                payload["qualification"]["forecast"] = self._forecast(payload, now, accepting)
+            except Exception as error:
+                payload["qualification"]["forecast"] = self.forecast.invalidate()
+                self.log(f"Forecast unavailable: {type(error).__name__}", level="WARNING")
+            self._publish(self.topic + "/inputs", dict(
+                schema_version=1, producer_id=self.producer, boot_id=self.boot_id,
+                sequence=self.sequence, connection_id=f"{self.boot_id}:{self.connection_revision}",
+                published_at=now, samples=snapshot, forecast_input=self.forecast.inputs))
             if self.pending_save is None and mono - self.last_checkpoint >= 300:
                 state = self.observer.export_state()
                 state["requests"] = list(self.requests)
@@ -1309,7 +1525,7 @@ class HapsicController(hass.Hass):
 
     def _initialize_state(self):
         """
-        HAPSIC 2.10.0
+        HAPSIC 2.11.0
         Includes:
         1. Absolute Dew Point Setpoint Paradigm.
         2. Real-time Building Physics Mass Balance (1380 CFM50 / 17.0 N-Factor).
@@ -1465,7 +1681,7 @@ class HapsicController(hass.Hass):
         self._invalidate_current_diagnostics()
 
         # --- 3. RESTART HANDLING (Safety Park) ---
-        self.safe_log("HAPSIC 2.10.0 startup park requested. Physical shutdown is unverified.")
+        self.safe_log("HAPSIC 2.11.0 startup park requested. Physical shutdown is unverified.")
 
     def safe_log(self, message, level="INFO"):
         try:
@@ -1706,6 +1922,7 @@ class HapsicController(hass.Hass):
         return False
 
     def read_and_validate_sensors(self):
+        self.forecast_inputs_current = False
         try:
             now_time = time.time()
 
@@ -1934,7 +2151,7 @@ class HapsicController(hass.Hass):
                     return False
 
             # Each critical value stands alone; no group or 30-minute fallback.
-            eff_sf, _, _ = safe_sensor("sensor.hapsic_supply_flow")
+            eff_sf, _, flow_cached = safe_sensor("sensor.hapsic_supply_flow")
             eff_ef, _, _ = safe_sensor("sensor.hapsic_extract_flow")
             eff_bp, _, _ = safe_sensor("sensor.zehnder_comfoair_q_a4cb9c_bypass_state")
             if eff_sf is not None:
@@ -1973,6 +2190,13 @@ class HapsicController(hass.Hass):
             elif self.target_room_dp < (self.max_achievable_dp - 0.5):
                 self.is_target_infeasible = False
 
+            # The control loop can debounce missing values. Reusing those
+            # cached readings would invent new intervals of steam delivery.
+            self.forecast_inputs_current = not (
+                room_cached or out_cached or sup_cached or duct_t_cached or duct_rh_cached or flow_cached
+                or effective_room_t is None or effective_out_t is None or effective_sup_t is None
+                or self.duct_temp_fallback_active
+            )
             return True
 
         except (ValueError, TypeError) as e:
@@ -2616,7 +2840,9 @@ class HapsicController(hass.Hass):
         self.calc_flux = self.calc_steam_mass - (self.calc_loss_vent + loss_infil)
 
         self._last_measured_steam = 0.0
-        self.boil_status = "COLD"
+        # Recovery may bypass ignition stasis. Keep this observation separate
+        # from the ignition latch and the eligibility of control-loop learning.
+        self.boil_status = "UNCONFIRMED" if self.steam_voltage > 0 else "COLD"
         if self.boil_achieved and self.steam_voltage > 1.0:
             self.boil_status = "BOILING"
 
@@ -2733,6 +2959,7 @@ class HapsicController(hass.Hass):
             struct_vel = (self.room_dp - self.room_dp_buffer[0]) * 4
 
         payload = {
+            "published_at": time.time(),
             "airflow_shadow_v": airflow_shadow(self.shadow_flow_samples, time.monotonic(),
                                               getattr(self, "supply_flow", math.nan),
                                               getattr(self, "raw_duct_rh", math.nan), self.steam_voltage),
@@ -2765,6 +2992,10 @@ class HapsicController(hass.Hass):
                 "room_avg_temp": round(self.room_temp_avg, 1) if hasattr(self, 'room_temp_avg') else 0.0,
                 "pre_steam_dp": round(self.supply_dp, 2) if hasattr(self, 'supply_dp') else 0.0,
                 "post_steam_dp": round(self.duct_dp, 2) if hasattr(self, 'duct_dp') else 0.0,
+                "supply_flow_m3_h": getattr(self, "supply_flow", None),
+                "inputs_current": getattr(self, "forecast_inputs_current", False),
+                "duct_temp_c": ((self.duct_t - 32) / 1.8
+                                if DeliveryObserver._finite(getattr(self, "duct_t", None)) else None),
                 "outdoor_dp": round(self.outdoor_dp, 2),
                 "bypass_state": self.bypass_state,
                 "duct_temp_fallback_active": self.duct_temp_fallback_active,

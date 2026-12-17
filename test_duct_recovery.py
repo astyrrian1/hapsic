@@ -259,6 +259,16 @@ def test_scheduler_commands_shelly_and_restores_failed_trial(monkeypatch, tmp_pa
         tick(70)
     assert app.recovery.state == "NORMAL"
     assert app.steam_voltage == 3.5
+    # The guarded handoff bypasses ignition stasis. Never label an energized,
+    # unconfirmed boiler as cold, or infer physical boil from a timer alone.
+    assert app.packets[-1]["health"]["boil_status"] == "UNCONFIRMED"
+    assert not app.packets[-1]["health"]["chi_eligible"]
+    assert not app.boil_achieved
+    for _ in range(60):
+        tick(70)
+    assert app.steam_voltage > 0
+    assert app.packets[-1]["health"]["boil_status"] == "UNCONFIRMED"
+    assert not app.packets[-1]["health"]["chi_eligible"]
 
 
 

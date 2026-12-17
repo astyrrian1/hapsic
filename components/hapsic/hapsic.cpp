@@ -1177,7 +1177,7 @@ void HapsicController::run_diagnostics() {
   last_measured_steam_ = 0.0f;
   chi_eligible_ = false;
   chi_instant_ = 0;
-  boil_status_ = "COLD";
+  boil_status_ = steam_voltage_ > 0 ? "UNCONFIRMED" : "COLD";
   if (boil_achieved_ && steam_voltage_ > BOILING_MIN_VOLTAGE) {
     boil_status_ = "BOILING";
 
