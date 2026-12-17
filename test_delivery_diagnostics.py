@@ -47,6 +47,25 @@ def test_psychrolib_known_point_and_signed_delivery():
     assert measured["uncertainty_kg_h"] is None
 
 
+def test_recovery_commands_reach_observer_without_qualifying_a_hold():
+    import json
+
+    app = controller.HapsicDiagnostics()
+    app.observer = engine()
+    app.control_topic = "hapsic/telemetry/state"
+    app.control = None
+    for state, volts in [("ACTIVE_CRUISE", 9.5), ("DUCT_HOLD", 0), ("DUCT_LIMITED", 3.5)]:
+        frame = dict(fsm=dict(state=state), io=dict(steam_volts=volts))
+        app.diagnostic_message(None, dict(topic=app.control_topic, payload=json.dumps(frame)), {})
+        assert app.control and app.control["controller_state"] == state
+        assert app.control["value"] == volts
+        assert not app.observer.delivery_window
+    frame["fsm"]["state"] = "BAD_STATE"
+    app.diagnostic_message(None, dict(topic=app.control_topic, payload=json.dumps(frame)), {})
+    assert app.control is None
+    assert app.observer.reason == "MESSAGE_REJECTED"
+
+
 @pytest.mark.parametrize("unit,value", [("Pa", 101325), ("kPa", 101.325), ("hPa", 1013.25),
                                         ("inHg", 29.9212524)])
 def test_pressure_and_temperature_conversion(unit, value):

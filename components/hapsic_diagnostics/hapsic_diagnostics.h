@@ -1,6 +1,7 @@
 #pragma once
 
 #include "observer.h"
+#include "forecast.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "esp_heap_caps.h"
@@ -180,6 +181,11 @@ class DiagnosticComponent : public PollingComponent {
     }
     std::string payload = observer_.json(utc);
     payload.pop_back();
+    // Only compare the forecast for a recent production frame. The local
+    // simulation can have different demand and must not borrow its result.
+    if (remote_command_ && !frame_.fault && !frame_.command_uncertain && std::isfinite(utc) && utc >= forecast_time_ &&
+        utc - forecast_time_ <= 15)
+      payload += ",\"forecast\":" + forecast_json(forecast_input_);
     payload += ",\"producer_id\":\"" + producer_ + "\",\"boot_id\":\"" + boot_ +
                "\",\"sequence\":" + std::to_string(++sequence_) +
                ",\"published_at\":" + (std::isfinite(utc) ? std::to_string(utc) : "null") +
@@ -201,6 +207,8 @@ class DiagnosticComponent : public PollingComponent {
   };
   Observer observer_;
   Frame frame_;
+  ForecastInput forecast_input_{};
+  double forecast_time_{NAN};
   const hapsic::HapsicController *controller_{nullptr};
   time::RealTimeClock *clock_{nullptr};
   std::array<std::string, 6> identities_{};
@@ -387,9 +395,9 @@ class DiagnosticComponent : public PollingComponent {
         next.command_uncertain =
             !item["uncertain"].isNull() && (!item["uncertain"].is<bool>() || item["uncertain"].as<bool>());
         const std::string state = item["controller_state"].as<std::string>();
-        const std::array<std::string, 8> known_states{
-            "INITIALIZING", "STANDBY",        "ACTIVE_CRUISE", "TURBO_PENDING",
-            "ACTIVE_TURBO", "HYGIENIC_PURGE", "FAULT",         "MAINTENANCE_LOCKOUT"};
+        const std::array<std::string, 10> known_states{
+            "INITIALIZING",   "STANDBY", "ACTIVE_CRUISE",       "TURBO_PENDING", "ACTIVE_TURBO",
+            "HYGIENIC_PURGE", "FAULT",   "MAINTENANCE_LOCKOUT", "DUCT_HOLD",     "DUCT_LIMITED"};
         remote_fault_ = !item["fault"].is<bool>() || item["fault"].as<bool>() ||
                         std::find(known_states.begin(), known_states.end(), state) == known_states.end();
         command_event(sample.value, remote_fault_);
@@ -397,6 +405,18 @@ class DiagnosticComponent : public PollingComponent {
     }
     if (!remote_command_)
       next.samples[6] = frame_.samples[6];
+    forecast_time_ = NAN;
+    JsonObject forecast = root["forecast_input"];
+    if (remote_command_ && !forecast.isNull()) {
+      auto numeric = [&](const char *key) -> double {
+        return forecast[key].is<double>() ? forecast[key].as<double>() : NAN;
+      };
+      forecast_input_ = {numeric("room_c"),     numeric("target_c"),     numeric("inlet_c"),
+                         numeric("outside_c"),  numeric("flow_m3_h"),    numeric("delivery_kg_h"),
+                         numeric("lower_kg_h"), numeric("upper_kg_h"),   numeric("volume_m3"),
+                         numeric("uptake"),     numeric("leakage_m3_h"), numeric("duct_temp_c")};
+      forecast_time_ = published;
+    }
     if (!input_boot_.empty() &&
         (boot != input_boot_ || connection != input_connection_ || sequence != input_sequence_ + 1))
       observer_.break_continuity("RELAY_CONTINUITY_LOST");

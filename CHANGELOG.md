@@ -3,6 +3,20 @@
 All notable changes to the HAPSIC Controller are documented here.
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## [v2.11.0] — 2026-12-17
+
+### Mission Control
+
+- Restore time to the requested dew point. The new card shows recent steam delivery, current air exchange loss, delivery needed at target and the modeled equilibrium. It labels uncalibrated estimates and withholds the countdown during recovery or data loss.
+- Include elapsed downtime in the delivery average. Reserve “unreachable under current conditions” for a target beyond the supported upper bound at sustained maximum command. See [assumptions and validation](docs/forecast-validation.md).
+- Accept the two recovery states in delivery diagnostics. Report `UNCONFIRMED` when a guarded restart leaves steam commanded without an ignition indication. This status cannot qualify boiler learning.
+
+### AppDaemon upgrade
+
+- This release includes the same-airflow guarded retry and safety fixes described under v2.10.0 below. The forecast is advisory. Existing ventilation commands, startup behavior and duct humidity limits are unchanged by the forecast.
+- Back up the installed app, settings and checkpoints. Verify the [live RH sampler](README.md#installation), update the module and restart AppDaemon. Preserve local calibration settings. Install the [diagnostic sensors](packages/hapsic_diagnostics.yaml) and [dashboard](dashboards/mission-control.yaml) separately where needed.
+- Release scope is AppDaemon. The native calculation is for comparison. No physical firmware qualification is claimed. Keep PLC steam output disabled pending the required hardware tests.
+
 ## [v2.10.0] — 2026-12-16
 
 ### Autonomous duct recovery
