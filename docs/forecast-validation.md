@@ -45,19 +45,26 @@ power or steam. Check actual input power through full refill cycles and verify t
 installed electrical configuration independently before attributing low
 delivery to the equipment.
 
-Let `w` be the indoor humidity ratio, `G` delivered water in kg/h and `m`
-dry-air mass flow in kg/h. The forecast solves
+Let `w` be the indoor humidity ratio, `b` the humidity ratio in equilibrium
+with a material store, `G` delivered water in kg/h and `m` dry-air mass flow
+in kg/h. Air and materials exchange moisture gradually.
 
 ```text
+M = dry_air_density × volume
+db/dt = (w - b) / exchange_h
 M dw/dt = G - m_supply (w - w_inlet) - m_leak (w - w_outdoor)
-M = dry_air_density × volume × uptake
-tau = M / (m_supply + m_leak)
-w(t) = w_equilibrium + (w_start - w_equilibrium) exp(-t / tau)
+           - M (uptake - 1) db/dt
 ```
 
+The solver starts both stores at current room humidity. It finds the target
+crossing on the two-exponential response. Storage can delay arrival without
+changing equilibrium. Mission Control compares the air-only and instant-uptake
+scenarios to show sensitivity. They give no statistical guarantee. The model
+uses one effective material store, a simplification of the air and material
+exchange described in the [EnergyPlus moisture buffering reference](https://bigladdersoftware.com/epx/docs/26-2/engineering-reference/effective-moisture-penetration-depth-empd.html).
+
 Pre-steam inlet moisture already includes recovery. Wetter incoming air adds
-water. Moisture uptake increases the time constant without imposing a sink at
-equilibrium. Optional settings in the AppDaemon entry have these defaults.
+water. Optional settings in the AppDaemon entry have these defaults.
 
 ```yaml
 hapsic_diagnostics:
@@ -65,10 +72,12 @@ hapsic_diagnostics:
   forecast:
     volume_m3: 1060.5
     uptake: 12.0
+    exchange_h: 3.0
     leakage_m3_h: 138.0
 ```
 
-These are site assumptions. Fit leakage and effective storage against independent
+These are site assumptions. Set `exchange_h` to zero for instantaneous uptake
+or `uptake` to one for air alone. Fit leakage and storage against independent
 decay and recovery runs before treating them as calibrated. Bounds cover delivery
 under fixed inputs. Weather, changes in recovery efficiency, occupancy, storage
 and future cycling can move the result outside those bounds. The diagnostic
@@ -83,12 +92,26 @@ transients, guard transitions, missing data, card rendering and the C++ solver
 against the same SI inputs. The optional native comparison consumes the
 AppDaemon relay's normalized window. It does not qualify a physical sensor.
 
-In an initial observational replay of 90 one-hour intervals at unchanged
-maximum demand, a forecast using the preceding 30 minutes had a 0.21°F mean
-absolute error one hour ahead. A constant room dew point also had 0.21°F
-error. The two airflow groups contributed 85 and 5 intervals. Adjacent hours
-are correlated. No target crossings occurred, so this sample cannot validate
-arrival times, upper bounds or false unreachable rates. Keep predictions advisory.
+### What the historical replay showed
+
+At 90 one-hour intervals of steady maximum demand, the target stayed above
+the estimate. One-hour mean absolute dew point error was 0.26°F with gradual
+uptake and 0.21°F with instantaneous uptake or an unchanged room dew point.
+The two airflow groups contributed 85 and 5 intervals. No target crossings
+occurred in this subset. These errors cannot establish equilibrium accuracy.
+
+A longer replay found nine crossings following active steam demand. The
+first six informed the three-hour exchange scenario. The remaining three
+occurred on later days. Reconstructed five-second inputs used recorded state
+changes, without verified offsets or source reporting times.
+
+On those later days, 13 quarter-hourly forecasts predicted arrival within the
+hour. Only four were followed by a crossing within that hour. Of ten snapshots
+followed by a crossing within an hour, five had a numeric ETA in both models.
+Across those five the mean absolute timing error fell from 115 to 18 minutes.
+These predictions overlap, the sample is small and unmodeled moisture can
+dominate a short run. **Treat the ETA as a provisional scenario.** There was
+no qualified maximum-output reference to validate an unreachable decision.
 
 For commissioning, hold out entire runs by day, airflow and inlet condition.
 Score one-hour error and bias against persistence, then compare the first

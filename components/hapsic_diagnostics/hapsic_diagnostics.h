@@ -414,7 +414,8 @@ class DiagnosticComponent : public PollingComponent {
       forecast_input_ = {numeric("room_c"),     numeric("target_c"),     numeric("inlet_c"),
                          numeric("outside_c"),  numeric("flow_m3_h"),    numeric("delivery_kg_h"),
                          numeric("lower_kg_h"), numeric("upper_kg_h"),   numeric("volume_m3"),
-                         numeric("uptake"),     numeric("leakage_m3_h"), numeric("duct_temp_c")};
+                         numeric("uptake"),     numeric("leakage_m3_h"), numeric("duct_temp_c"),
+                         numeric("exchange_h")};
       forecast_time_ = published;
     }
     if (!input_boot_.empty() &&

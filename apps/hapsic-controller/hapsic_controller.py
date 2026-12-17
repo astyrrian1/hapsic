@@ -744,7 +744,7 @@ class MoistureForecast:
     RHO = 1.041  # Site dry-air approximation in kg/m³, shared with the control model.
     PRESSURE = 88.6
     WINDOW = 1800
-    DEFAULTS = dict(volume_m3=1060.5, uptake=12.0, leakage_m3_h=138.0)
+    DEFAULTS = dict(volume_m3=1060.5, uptake=12.0, leakage_m3_h=138.0, exchange_h=3.0)
     ACTIVE = {"ACTIVE_CRUISE", "TURBO_PENDING", "ACTIVE_TURBO"}
     PAUSED = {"STANDBY", "HYGIENIC_PURGE", "DUCT_HOLD", "DUCT_LIMITED"}
 
@@ -761,16 +761,17 @@ class MoistureForecast:
 
     @classmethod
     def solve(cls, *, room_c, target_c, inlet_c, outside_c, flow_m3_h, delivery_kg_h,
-              lower_kg_h, upper_kg_h, volume_m3, uptake, leakage_m3_h, duct_temp_c):
-        """Exact fixed-input solution of M dw/dt = delivery - sum(m_i * (w - w_i))."""
+              lower_kg_h, upper_kg_h, volume_m3, uptake, leakage_m3_h, duct_temp_c, exchange_h=3.0):
+        """Solve the constant-input balance for air and a reversible material store."""
         invalid = dict(status="unavailable", eta_h=None)
         bounded = lower_kg_h is not None or upper_kg_h is not None
         temperatures = (room_c, target_c, inlet_c, outside_c, duct_temp_c)
         if (not all(DeliveryObserver._finite(t) and -80 <= t <= 70 for t in temperatures)
                 or not all(DeliveryObserver._finite(x) for x in
-                           (flow_m3_h, delivery_kg_h, volume_m3, uptake, leakage_m3_h))
+                           (flow_m3_h, delivery_kg_h, volume_m3, uptake, leakage_m3_h, exchange_h))
                 or not (20 <= flow_m3_h <= 10000 and 0 < volume_m3 <= 100000 and 1 <= uptake <= 100
-                        and 0 <= leakage_m3_h <= 10000 and abs(delivery_kg_h) <= 100)
+                        and 0 <= leakage_m3_h <= 10000 and abs(delivery_kg_h) <= 100
+                        and (exchange_h == 0 or 0.01 <= exchange_h <= 168))
                 or bounded and not (DeliveryObserver._finite(lower_kg_h) and DeliveryObserver._finite(upper_kg_h)
                                     and -100 <= lower_kg_h <= delivery_kg_h <= upper_kg_h <= 100)):
             return invalid
@@ -778,7 +779,7 @@ class MoistureForecast:
         vent, leak = cls.RHO * flow_m3_h, cls.RHO * leakage_m3_h
         loss = vent * (room - inlet) + leak * (room - outside)
         needed = vent * (target - inlet) + leak * (target - outside)
-        tau = volume_m3 * uptake / (flow_m3_h + leakage_m3_h)
+        air_tau = volume_m3 / (flow_m3_h + leakage_m3_h)
 
         def equilibrium(rate):
             w = (rate + vent * inlet + leak * outside) / (vent + leak)
@@ -787,8 +788,31 @@ class MoistureForecast:
             a = math.log(cls.PRESSURE * w / (0.62198 + w) / 0.61121)
             return 243.04 * a / (17.625 - a)
 
+        def air_only(rate):
+            return air_tau * math.log1p((needed - loss) / (rate - needed))
+
         def arrival(rate):
-            return tau * math.log1p((needed - loss) / (rate - needed))
+            # Both stores start at room humidity. The step response has two
+            # decay rates. Bracket the crossing by air-only and instantaneous
+            # uptake, and use the product of the roots to avoid cancellation.
+            left = air_only(rate)
+            right = left * uptake
+            if exchange_h == 0 or uptake == 1:
+                return right
+            a = 1 / air_tau
+            total = a + uptake / exchange_h
+            fast = (total + math.sqrt(max(0.0, total * total - 4 * a / exchange_h))) / 2
+            slow = a / (exchange_h * fast)
+            weight = (a - slow) / (fast - slow)
+            fraction = (needed - loss) / (rate - loss)
+            for _ in range(40):
+                mid = (left + right) / 2
+                rise = -weight * math.expm1(-fast * mid) - (1 - weight) * math.expm1(-slow * mid)
+                if rise < fraction:
+                    left = mid
+                else:
+                    right = mid
+            return right
 
         result = dict(eta_h=None, limit_c=equilibrium(delivery_kg_h), loss_kg_h=loss,
                       required_kg_h=needed, net_kg_h=delivery_kg_h - loss,
@@ -803,10 +827,12 @@ class MoistureForecast:
             result["status"] = "uncertain"
         elif delivery_kg_h <= needed + 1e-9:
             result["status"] = "above_estimate"
-        elif arrival(delivery_kg_h) > 72:
-            result["status"] = "beyond_horizon"
         else:
-            result.update(status="eta", eta_h=arrival(delivery_kg_h))
+            eta = arrival(delivery_kg_h)
+            if eta > 72:
+                return {**result, "status": "beyond_horizon"}
+            air_time = air_only(delivery_kg_h)
+            result.update(status="eta", eta_h=eta, air_only_h=air_time, instant_storage_h=air_time * uptake)
             if bounded:
                 result.update(earliest_h=arrival(upper_kg_h), latest_h=arrival(lower_kg_h))
         return result

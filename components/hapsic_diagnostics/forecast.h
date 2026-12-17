@@ -11,7 +11,7 @@ namespace hapsic_diagnostics {
 // The relay supplies one time-weighted SI observation. No access to actuators.
 struct ForecastInput {
   double room_c, target_c, inlet_c, outside_c, flow_m3_h, delivery_kg_h, lower_kg_h, upper_kg_h;
-  double volume_m3, uptake, leakage_m3_h, duct_temp_c;
+  double volume_m3, uptake, leakage_m3_h, duct_temp_c, exchange_h;
 };
 
 inline std::string forecast_json(const ForecastInput &x) {
@@ -22,7 +22,8 @@ inline std::string forecast_json(const ForecastInput &x) {
     if (!(t >= -80 && t <= 70))
       return invalid;
   if (!(x.flow_m3_h >= 20 && x.flow_m3_h <= 10000 && x.volume_m3 > 0 && x.volume_m3 <= 100000 && x.uptake >= 1 &&
-        x.uptake <= 100 && x.leakage_m3_h >= 0 && x.leakage_m3_h <= 10000 && std::abs(x.delivery_kg_h) <= 100) ||
+        x.uptake <= 100 && x.leakage_m3_h >= 0 && x.leakage_m3_h <= 10000 && std::abs(x.delivery_kg_h) <= 100 &&
+        (x.exchange_h == 0 || (x.exchange_h >= 0.01 && x.exchange_h <= 168))) ||
       (bounded && !(x.lower_kg_h >= -100 && x.lower_kg_h <= x.delivery_kg_h && x.delivery_kg_h <= x.upper_kg_h &&
                     x.upper_kg_h <= 100)))
     return invalid;
@@ -34,7 +35,7 @@ inline std::string forecast_json(const ForecastInput &x) {
                outside = ratio(x.outside_c), vent = rho * x.flow_m3_h, leak = rho * x.leakage_m3_h;
   const double loss = vent * (room - inlet) + leak * (room - outside);
   const double needed = vent * (target - inlet) + leak * (target - outside);
-  const double tau = x.volume_m3 * x.uptake / (x.flow_m3_h + x.leakage_m3_h);
+  const double air_tau = x.volume_m3 / (x.flow_m3_h + x.leakage_m3_h);
   const auto equilibrium = [&](double rate) -> double {
     const double w = (rate + vent * inlet + leak * outside) / (vent + leak);
     if (w <= 0)
@@ -42,7 +43,25 @@ inline std::string forecast_json(const ForecastInput &x) {
     const double a = std::log(pressure * w / (0.62198 + w) / 0.61121);
     return 243.04 * a / (17.625 - a);
   };
-  const auto arrival = [&](double rate) { return tau * std::log1p((needed - loss) / (rate - needed)); };
+  const auto air_only = [&](double rate) { return air_tau * std::log1p((needed - loss) / (rate - needed)); };
+  const auto arrival = [&](double rate) {
+    double left = air_only(rate), right = left * x.uptake;
+    if (x.exchange_h == 0 || x.uptake == 1)
+      return right;
+    const double a = 1 / air_tau, total = a + x.uptake / x.exchange_h;
+    const double fast = (total + std::sqrt(std::fmax(0.0, total * total - 4 * a / x.exchange_h))) / 2;
+    const double slow = a / (x.exchange_h * fast), weight = (a - slow) / (fast - slow);
+    const double fraction = (needed - loss) / (rate - loss);
+    for (int i = 0; i < 40; ++i) {
+      const double mid = (left + right) / 2;
+      const double rise = -weight * std::expm1(-fast * mid) - (1 - weight) * std::expm1(-slow * mid);
+      if (rise < fraction)
+        left = mid;
+      else
+        right = mid;
+    }
+    return right;
+  };
   const char *status;
   double eta = NAN;
   std::ostringstream s;
@@ -78,6 +97,8 @@ inline std::string forecast_json(const ForecastInput &x) {
   else {
     status = "eta";
     eta = arrival(x.delivery_kg_h);
+    field("air_only_h", air_only(x.delivery_kg_h));
+    field("instant_storage_h", air_only(x.delivery_kg_h) * x.uptake);
     if (bounded) {
       field("earliest_h", arrival(x.upper_kg_h));
       field("latest_h", arrival(x.lower_kg_h));

@@ -7,7 +7,7 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ### Mission Control
 
-- Restore time to the requested dew point. The new card shows recent steam delivery, current air exchange loss, delivery needed at target and the modeled equilibrium. It labels uncalibrated estimates and withholds the countdown during recovery or data loss.
+- Restore time to the requested dew point. The new card shows recent steam delivery, current air exchange loss, delivery needed at target and the modeled equilibrium. It shows how gradual moisture uptake affects the provisional ETA and withholds the countdown during recovery or data loss.
 - Include elapsed downtime in the delivery average. Reserve “unreachable under current conditions” for a target beyond the supported upper bound at sustained maximum command. See [assumptions and validation](docs/forecast-validation.md).
 - Accept the two recovery states in delivery diagnostics. Report `UNCONFIRMED` when a guarded restart leaves steam commanded without an ignition indication. This status cannot qualify boiler learning.
 

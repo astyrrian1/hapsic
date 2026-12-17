@@ -54,9 +54,12 @@ views:
                 {{- '%d h %02d min' | format(minutes // 60, minutes % 60) if minutes >= 60 else '%d min' | format(minutes) -}}
               {%- endmacro %}
               {% if status == 'eta' and f.get('eta_h') is number %}
-              **About {{ duration(f.eta_h) }}**
+              **About {{ duration(f.eta_h) }}** · Provisional
               {% if f.get('earliest_h') is number and f.get('latest_h') is number %}
-              · {{ duration(f.earliest_h) }} to {{ duration(f.latest_h) }}
+              Delivery uncertainty gives {{ duration(f.earliest_h) }} to {{ duration(f.latest_h) }}.
+              {% endif %}
+              {% if f.get('air_only_h') is number and f.get('instant_storage_h') is number and f.air_only_h < f.instant_storage_h %}
+              Air alone would take {{ duration(f.air_only_h) }}. Immediate uptake by materials would take {{ duration(f.instant_storage_h) if f.instant_storage_h <= 72 else 'over 72 h' }}.
               {% endif %}
               {% else %}
               **{{ messages.get(status, 'Forecast unavailable') }}**

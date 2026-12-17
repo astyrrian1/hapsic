@@ -15,7 +15,7 @@ from safety_test_support import ControllerRig
 def scenario(**changes):
     inputs = dict(room_c=6.1, target_c=6.8, inlet_c=0.3, outside_c=-7.2, flow_m3_h=385,
                   delivery_kg_h=1.82, lower_kg_h=None, upper_kg_h=None,
-                  volume_m3=1060.5, uptake=12, leakage_m3_h=138, duct_temp_c=15)
+                  volume_m3=1060.5, uptake=12, leakage_m3_h=138, duct_temp_c=15, exchange_h=3)
     return {**inputs, **changes}
 
 
@@ -29,14 +29,40 @@ def test_fixed_point_loss_and_analytic_transient():
     assert result["limit_c"] == pytest.approx(7.3, abs=0.12)
     assert result["loss_kg_h"] == pytest.approx(1.51, abs=0.02)
     assert result["eta_h"] > 0
-    assert solve(uptake=6)["eta_h"] == pytest.approx(result["eta_h"] / 2)
+    assert solve(uptake=6, exchange_h=0)["eta_h"] == pytest.approx(solve(exchange_h=0)["eta_h"] / 2)
+    assert solve(uptake=6)["eta_h"] < result["eta_h"]
     assert solve(uptake=6)["limit_c"] == result["limit_c"]
-    assert solve(volume_m3=530.25)["eta_h"] == pytest.approx(result["eta_h"] / 2)
+    assert solve(volume_m3=530.25, exchange_h=1.5)["eta_h"] == pytest.approx(result["eta_h"] / 2)
     assert solve(flow_m3_h=557)["limit_c"] < result["limit_c"]
     assert solve(flow_m3_h=557)["duct_headroom_kg_h"] > result["duct_headroom_kg_h"]
     assert solve(inlet_c=9, outside_c=8)["loss_kg_h"] < 0
     assert solve(target_c=6.1)["eta_h"] == 0
     assert solve(uptake=100)["status"] == "beyond_horizon"
+
+
+def test_materials_exchange_gradually_and_conserve_mass():
+    # Independent one-second Euler integration of the two moisture stores.
+    x = scenario(target_c=6.28, delivery_kg_h=2.2)
+    result = hp.MoistureForecast.solve(**x)
+    ratio = hp.MoistureForecast._ratio
+    w = material = ratio(x["room_c"])
+    target = ratio(x["target_c"])
+    inlet, outdoor = ratio(x["inlet_c"]), ratio(x["outside_c"])
+    for second in range(1, 3601):
+        change = (w - material) / (3600 * x["exchange_h"])
+        net = (x["delivery_kg_h"] / 1.041 - x["flow_m3_h"] * (w - inlet)
+               - x["leakage_m3_h"] * (w - outdoor))
+        w += net / (3600 * x["volume_m3"]) - (x["uptake"] - 1) * change
+        material += change
+        if w >= target:
+            break
+    assert w >= target
+    assert result["eta_h"] * 3600 == pytest.approx(second, abs=1)
+    assert result["air_only_h"] < result["eta_h"] < result["instant_storage_h"]
+    assert solve(**{**x, "exchange_h": 0})["eta_h"] == pytest.approx(result["instant_storage_h"])
+    assert solve(**{**x, "uptake": 1})["eta_h"] == pytest.approx(result["air_only_h"])
+    assert solve(**{**x, "exchange_h": 24})["limit_c"] == result["limit_c"]
+    assert solve(exchange_h=-1)["status"] == "unavailable"
 
 
 def test_distinguish_a_provisional_steady_state_from_a_supported_upper_limit():
@@ -170,7 +196,9 @@ def test_native_solver_matches_analytical_results(tmp_path):
     examples = [scenario(), scenario(target_c=11), scenario(lower_kg_h=1.7, upper_kg_h=2.1),
                 scenario(target_c=11, lower_kg_h=1.6, upper_kg_h=2.1), scenario(target_c=6.1),
                 scenario(delivery_kg_h=0), scenario(flow_m3_h=0), scenario(uptake=100),
-                scenario(inlet_c=10, outside_c=8), scenario(duct_temp_c=5.0)]
+                scenario(inlet_c=10, outside_c=8), scenario(duct_temp_c=5.0),
+                scenario(target_c=6.28, delivery_kg_h=2.2), scenario(exchange_h=0),
+                scenario(uptake=1), scenario(exchange_h=-1), scenario(target_c=6.10001)]
     raw = "".join(" ".join(str(v if v is not None else math.nan) for v in e.values()) + "\n" for e in examples)
     rows = subprocess.check_output([str(binary)], input=raw, text=True).splitlines()
     for example, row in zip(examples, rows, strict=True):
