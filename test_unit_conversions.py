@@ -84,6 +84,7 @@ def assert_close(actual, expected, tol, label):
     else:
         fail_count += 1
         results.append(f"  ❌ {label}: got {actual:.6f}, expected {expected:.6f}, Δ={diff:.6f}, tol={tol}")
+        raise AssertionError(results[-1])
 
 def assert_true(condition, label):
     global pass_count, fail_count
@@ -92,6 +93,7 @@ def assert_true(condition, label):
     else:
         fail_count += 1
         results.append(f"  ❌ {label}")
+        raise AssertionError(results[-1])
 
 
 # -------------------------------------------------------------------------
@@ -145,10 +147,10 @@ def test_max_voltage_parity():
 
 
 def test_capacity_conversion():
-    """2.7 lbs/hr → kg/h via YAML lambda must be correct."""
-    lbs_hr = 2.7
+    """4.61 lbs/hr -> kg/h via YAML lambda must be correct."""
+    lbs_hr = 4.61
     kg_h = lbs_to_kg(lbs_hr)
-    assert_close(kg_h, 1.2247, 0.001, f"capacity_2.7lbs→{kg_h:.4f}kg")
+    assert_close(kg_h, 2.0911, 0.001, f"capacity_4.61lbs->{kg_h:.4f}kg")
 
 
 def test_flow_conversion():
@@ -184,7 +186,7 @@ def test_yaml_lambda_constants():
     assert_close((50.0 - 32.0) * (5.0 / 9.0), 10.0, 0.001, "yaml_dp_50F→10C")
 
     # Max capacity: x * 0.453592 — standard lbs→kg
-    assert_close(2.7 * 0.453592, 1.2247, 0.001, "yaml_capacity_lambda")
+    assert_close(4.61 * 0.453592, 2.0911, 0.001, "yaml_capacity_lambda")
 
     # Duct RH: (x / 10.0) * 100.0 — CAN raw to %
     assert_close((5.5 / 10.0) * 100.0, 55.0, 0.001, "yaml_duct_rh_scaling")

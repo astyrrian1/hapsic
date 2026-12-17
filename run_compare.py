@@ -60,7 +60,7 @@ def run_comparison():
 
     # Initialize states matching tests.yaml
     controller.states = {
-        "input_number.humidifier_max_capacity": 2.7,
+        "input_number.humidifier_max_capacity": 4.61,
         "input_number.target_dew_point": 50.0,
 
         # Mapped from CSV

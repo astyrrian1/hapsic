@@ -83,6 +83,19 @@ def verify(binary):
     assert rows[229]["io"]["volts_out"] == 3.5
     assert rows[-1]["recovery"]["state"] == "NORMAL"
 
+    # Repeat without an airflow increase. Verify actual DAC commands and reported state.
+    frames = []
+    for t in range(0, 1640, 5):
+        rh = 88 if t in (400, 715) else 70
+        frames.append(f"F {1000+t} 18 {rh} 385 385 20 25 16 40 8 35 12 2 0 0 0 0")
+    result = subprocess.check_output([str(binary), "frames"], input="\n".join(frames) + "\n", text=True)
+    rows = [json.loads(line) for line in result.splitlines()]
+    assert all(row["io"]["volts_out"] == 0 and row["fsm"]["state"] == "DUCT_HOLD"
+               and not row["advisory"]["steaming_active"] for row in rows[143:263])
+    assert rows[263]["fsm"]["state"] == "DUCT_LIMITED"
+    assert all(row["io"]["volts_out"] == 3.5 for row in rows[263:325])
+    assert rows[-1]["recovery"]["state"] == "NORMAL"
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

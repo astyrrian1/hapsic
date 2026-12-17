@@ -49,15 +49,14 @@ inline uint64_t esp_timer_get_time() {
 PsychResult MagnusTetens::calculate(float temp_c, float rh_percent, float pressure_kpa) {
   PsychResult result = {-40.0f, 0.0f, false};
 
-  if (std::isnan(temp_c) || std::isnan(rh_percent))
+  if (!std::isfinite(temp_c) || !std::isfinite(rh_percent) || !std::isfinite(pressure_kpa) || temp_c <= -B ||
+      rh_percent < 0.0f || rh_percent > 100.0f || pressure_kpa <= 0.0f)
     return result;
-  if (rh_percent < 0.0f)
-    rh_percent = 0.0f;
-  if (rh_percent > 100.0f)
-    rh_percent = 100.0f;
 
   float es = 0.61121f * expf((A * temp_c) / (temp_c + B));
   float ea = es * (rh_percent / 100.0f);
+  if (!std::isfinite(ea) || ea >= pressure_kpa)
+    return result;
 
   if (ea <= 0.001f) {
     result.dew_point_c = -40.0f;
@@ -68,13 +67,11 @@ PsychResult MagnusTetens::calculate(float temp_c, float rh_percent, float pressu
 
   float alpha = logf(ea / 0.61121f);
   float dp_c = (B * alpha) / (A - alpha);
+  float mixing_ratio = 0.62198f * (ea / (pressure_kpa - ea)) * 1000.0f;
+  if (!std::isfinite(dp_c) || !std::isfinite(mixing_ratio) || mixing_ratio < 0.0f)
+    return result;
   result.dew_point_c = dp_c;
-
-  if (pressure_kpa - ea > 0.01f) {
-    result.mixing_ratio_g_kg = 0.62198f * (ea / (pressure_kpa - ea)) * 1000.0f;
-  } else {
-    result.mixing_ratio_g_kg = 0.0f;
-  }
+  result.mixing_ratio_g_kg = mixing_ratio;
 
   result.is_valid = true;
   return result;
@@ -105,6 +102,7 @@ float MagnusTetens::target_dp_from_w(float w_g_kg, float pressure_kpa) {
 // =============================================================================
 
 void HapsicController::setup() {
+  force_safe_outputs();
   ESP_LOGI("hapsic", "HAPSIC 2.2 Gold Master — Safety Park Boot");
 
   // Allow hardware to settle before probing M5 internal buses
@@ -126,11 +124,6 @@ void HapsicController::setup() {
   esp_task_wdt_init(&wdt_config);
   esp_task_wdt_add(NULL);  // Add current task (main loop)
 #endif
-
-  if (steam_dac_)
-    steam_dac_->set_level(0.0f);
-  if (fan_dac_)
-    fan_dac_->set_level(0.0f);
 
   fsm_state_ = INITIALIZING;
   fault_reason_ = "NONE";
@@ -218,7 +211,7 @@ void HapsicController::update() {
   update_buttons();
   update_display();
 
-  ESP_LOGI("hapsic", "HAPSIC Heartbeat - State: %s", state_name(fsm_state_));
+  ESP_LOGI("hapsic", "HAPSIC Heartbeat - State: %s", reported_state());
 
   uint32_t now = esp_timer_get_time() / 1000;
   dt_ = (now - last_tick_ms_) / 1000.0f;
@@ -262,6 +255,7 @@ void HapsicController::update() {
   recovery_demand_ = false;
   bool sensors_ok = read_sensors();
   if (!sensors_ok) {
+    steam_voltage_ = 0.0f;
     if (fsm_state_ != INITIALIZING) {
       trigger_fault(pending_sensor_fault_reason_);
     }
@@ -317,7 +311,7 @@ float HapsicController::cached_sensor_value(sensor::Sensor *s, SensorLossCache &
   uint32_t now_ms = esp_timer_get_time() / 1000;
   float raw_value = sensor_value(s);
 
-  if (!std::isnan(raw_value)) {
+  if (std::isfinite(raw_value)) {
     cache.value = raw_value;
     cache.last_valid_ms = now_ms;
     cache.missing_since_ms = 0;
@@ -364,10 +358,28 @@ const char *HapsicController::state_name(State s) {
 
 bool HapsicController::read_sensors() {
   pending_sensor_fault_reason_ = "Sensor Failure";
+  for (auto *gain : {kp_a_number_, ki_a_number_, kp_b_number_, ki_b_number_}) {
+    if (gain != nullptr && (!std::isfinite(gain->state) || gain->state < 0.0f)) {
+      pending_sensor_fault_reason_ = "Invalid configured control gain";
+      return false;
+    }
+  }
+
+  // Fresh impossible RH is an input fault, not a missing report eligible for
+  // cache/EMA substitution. Check before updating any valid-sample timestamps.
+  for (auto *s : {house_rh_sensor_, extract_can_rh_sensor_, extract_ha_rh_sensor_, supply_can_rh_sensor_,
+                  supply_ha_rh_sensor_, duct_rh_sensor_, outdoor_rh_sensor_}) {
+    float rh = sensor_value(s);
+    if (std::isfinite(rh) && (rh < 0.0f || rh > 100.0f)) {
+      pending_sensor_fault_reason_ = "Relative humidity outside 0..100 percent";
+      return false;
+    }
+  }
 
   // --- Supply flow & bypass (CAN) ---
   float raw_flow = cached_sensor_value(supply_flow_sensor_, supply_flow_cache_);
-  if (std::isnan(raw_flow)) {
+  if (std::isnan(raw_flow) || raw_flow < 20.0f) {
+    pending_sensor_fault_reason_ = "Supply flow unavailable or unsafe";
     ESP_LOGW("hapsic", "CRITICAL: Supply flow sensor NaN");
     return false;
   }
@@ -388,6 +400,14 @@ bool HapsicController::read_sensors() {
 
   if (!std::isnan(raw_bypass)) {
     bypass_pct_ = raw_bypass;
+  }
+  if (!std::isnan(raw_bypass) && (raw_bypass < 0.0f || raw_bypass > 5.0f)) {
+    pending_sensor_fault_reason_ = "Unsafe Economizer Bypass";
+    return false;
+  }
+  if (std::isnan(raw_extract) || raw_extract < 0.0f || std::isnan(raw_bypass)) {
+    pending_sensor_fault_reason_ = "Extract flow or bypass unavailable";
+    return false;
   }
 
   // --- Inside Conditions (Primary: House HA, Fallback 1: Extract CAN, Fallback
@@ -421,6 +441,8 @@ bool HapsicController::read_sensors() {
 
   if (!std::isnan(effective_room_temp) && !std::isnan(effective_room_rh)) {
     auto room_psych = MagnusTetens::calculate(effective_room_temp, effective_room_rh, P_ATM);
+    if (!room_psych.is_valid)
+      return false;
     if (room_psych.is_valid) {
       room_dp_ = room_psych.dew_point_c;
       room_w_ = room_psych.mixing_ratio_g_kg;
@@ -460,6 +482,8 @@ bool HapsicController::read_sensors() {
 
   if (!std::isnan(effective_supply_temp) && !std::isnan(effective_supply_rh)) {
     auto sup_psych = MagnusTetens::calculate(effective_supply_temp, effective_supply_rh, P_ATM);
+    if (!sup_psych.is_valid)
+      return false;
     if (sup_psych.is_valid) {
       supply_dp_ = sup_psych.dew_point_c;
       supply_w_ = sup_psych.mixing_ratio_g_kg;
@@ -490,6 +514,8 @@ bool HapsicController::read_sensors() {
     ESP_LOGE("hapsic", "CRITICAL: Duct RH sensor NaN — temp=%.1f rh=%.1f", raw_duct_temp, raw_duct_rh);
     return false;
   }
+  if (std::isfinite(raw_duct_temp) && !MagnusTetens::calculate(raw_duct_temp, raw_duct_rh, P_ATM).is_valid)
+    return false;
 
   raw_duct_rh_ = raw_duct_rh;
   ema_duct_rh_ = ema(raw_duct_rh, ema_duct_rh_, ema_duct_initialized_);
@@ -516,6 +542,8 @@ bool HapsicController::read_sensors() {
   ema_duct_initialized_ = true;
 
   auto duct_psych = MagnusTetens::calculate(duct_temp_, duct_rh_, P_ATM);
+  if (!duct_psych.is_valid)
+    return false;
   if (duct_psych.is_valid) {
     duct_dp_ = duct_psych.dew_point_c;
     duct_w_ = duct_psych.mixing_ratio_g_kg;
@@ -532,24 +560,29 @@ bool HapsicController::read_sensors() {
   }
 
   auto od_psych = MagnusTetens::calculate(od_temp_c, od_rh, P_ATM);
+  if (!od_psych.is_valid)
+    return false;
   if (od_psych.is_valid) {
     outdoor_dp_ = od_psych.dew_point_c;
     outdoor_w_ = od_psych.mixing_ratio_g_kg;
   }
 
   // --- Target setpoint (from HA, absolute DEW POINT format) ---
-  float target_dp = cached_sensor_value(target_dew_point_sensor, target_dew_point_cache_);
-  if (!std::isnan(target_dp) && target_dp > -40.0f && target_dp <= 40.0f) {
-    cached_target_dp_ = target_dp;
+  float target_dp = sensor_value(target_dew_point_sensor);
+  if (!std::isfinite(target_dp) || target_dp > 40.0f) {
+    pending_sensor_fault_reason_ = "Invalid target dew point";
+    return false;
   }
-
+  cached_target_dp_ = target_dp;
   target_room_dp_ = cached_target_dp_;
 
   // --- Max capacity (from HA sensor) ---
-  float mc = cached_sensor_value(max_capacity_sensor_, max_capacity_cache_);
-  if (!std::isnan(mc) && mc > 0.1f) {
-    max_capacity_ = mc;
+  float mc = sensor_value(max_capacity_sensor_);
+  if (!std::isfinite(mc) || mc <= 0.0f) {
+    pending_sensor_fault_reason_ = "Invalid nameplate capacity";
+    return false;
   }
+  max_capacity_ = mc;
 
   // --- Mass Balance & Feasibility Horizon ---
   total_loss_cfm_ = 1380.0f / 17.0f;  // CFM_nat -> approximately 81.18 CFM
@@ -637,12 +670,12 @@ bool HapsicController::execute_interlocks() {
 }
 
 void HapsicController::trigger_fault(const std::string &reason) {
+  force_safe_outputs();
   if (fsm_state_ != FAULT && fsm_state_ != MAINTENANCE_LOCKOUT) {
     ESP_LOGW("hapsic", "FAULT: %s", reason.c_str());
     fsm_state_ = FAULT;
     fault_reason_ = reason;
     fault_clear_ticks_ = FAULT_CLEAR_TICKS;
-    force_safe_outputs();
   }
 }
 
@@ -651,6 +684,7 @@ void HapsicController::force_safe_outputs() {
   fan_voltage_ = 0.0f;
   integrator_a_ = 0.0f;
   integrator_b_ = 0.0f;
+  write_output();
 }
 
 void HapsicController::reset_control_state() {
@@ -1020,7 +1054,7 @@ void HapsicController::setup_recovery() {
   recovery_pref_ = global_preferences->make_preference<RecoveryCheckpoint>(fnv1_hash("hapsic_recovery_v1"));
   if (recovery_pref_.load(&saved_recovery_)) {
     auto mode = saved_recovery_.mode;
-    recovery_error_ = mode > RecoveryMode::AIRFLOW_HOLD || !std::isfinite(saved_recovery_.reference) ||
+    recovery_error_ = mode > RecoveryMode::RETRY_BACKOFF || !std::isfinite(saved_recovery_.reference) ||
                       saved_recovery_.reference < 0 ||
                       (mode >= RecoveryMode::MINIMUM_FIRE && !saved_recovery_.reference);
     if (recovery_error_) {
@@ -1028,11 +1062,11 @@ void HapsicController::setup_recovery() {
       return;
     }
     recovery_.record = saved_recovery_;
-    if (mode == RecoveryMode::MINIMUM_FIRE)
+    if (mode == RecoveryMode::MINIMUM_FIRE || mode == RecoveryMode::LIMITED_FIRE)
       recovery_.record.mode = RecoveryMode::AIRFLOW_HOLD;
     if (mode != RecoveryMode::NORMAL) {
       recovery_.cap = 0;
-      recovery_.deadline = esp_timer_get_time() / 1e6 + 300;
+      recovery_.deadline = esp_timer_get_time() / 1e6 + (mode == RecoveryMode::RETRY_BACKOFF ? 1800 : 300);
       recovery_.reason = "RESTART_HOLD";
     }
   }
@@ -1192,8 +1226,7 @@ void HapsicController::update_economy_advisory() {
   economy_passive_import_lbs_hr_ = passive_import_kg_hr * 2.20462f;
   economy_passive_export_lbs_hr_ = passive_export_kg_hr * 2.20462f;
 
-  bool active_steam = fsm_state_ == ACTIVE_CRUISE || fsm_state_ == ACTIVE_TURBO || fsm_state_ == TURBO_PENDING ||
-                      steam_voltage_ > 0.1f || steam_mass_kg_hr_ / 0.453592f > 0.05f;
+  bool active_steam = steam_voltage_ > 0.1f;
   float room_deficit = target_room_dp_ - room_dp_;
   bool useful_demand = room_deficit > 0.2f;
   economy_steaming_active_ = active_steam;
@@ -1333,6 +1366,13 @@ void HapsicController::update_airflow_shadow() {
   airflow_shadow_v_ = rh >= 82 && flow <= .9f * peak ? 0 : steam_voltage_;
 }
 
+const char *HapsicController::reported_state() {
+  if ((fsm_state_ == ACTIVE_CRUISE || fsm_state_ == ACTIVE_TURBO || fsm_state_ == TURBO_PENDING) &&
+      (recovery_.record.mode != RecoveryMode::NORMAL || recovery_.cap == 0))
+    return steam_voltage_ > 0 ? "DUCT_LIMITED" : "DUCT_HOLD";
+  return state_name(fsm_state_);
+}
+
 void HapsicController::publish_telemetry() {
   update_airflow_shadow();
   steam_mass_kg_hr_ = steam_voltage_ / 10.0f * max_capacity_;
@@ -1341,7 +1381,7 @@ void HapsicController::publish_telemetry() {
   else if (steam_voltage_ <= 0)
     boil_status_ = "COLD";
   if (fsm_text_)
-    fsm_text_->publish_state(state_name(fsm_state_));
+    fsm_text_->publish_state(reported_state());
   if (fault_text_)
     fault_text_->publish_state(fault_reason_);
 
@@ -1496,7 +1536,7 @@ std::string HapsicController::legacy_telemetry_json() {
   int length = snprintf(
       json, sizeof(json),
       "{"
-      "\"fsm\":{\"state\":\"%s\",\"fault_reason\":\"%s\"},"
+      "\"fsm\":{\"state\":\"%s\",\"mode\":\"%s\",\"fault_reason\":\"%s\"},"
       "\"airflow_shadow_v\":%.2f,"
       "\"recovery\":{\"state\":\"%s\",\"reason\":\"%s\",\"remaining_s\":%.0f,\"reference_m3h\":%.3f,\"cap_v\":%.1f},"
       "\"feasibility\":{\"max_achievable_dp\":%.2f,\"is_infeasible\":%s,"
@@ -1527,8 +1567,8 @@ std::string HapsicController::legacy_telemetry_json() {
       "\"boiler_curve\":[%.3f,%.3f,%.3f,%.3f],"
       "\"boiler_curve_samples\":[%u,%u,%u,%u]}"
       "}",
-      state_name(fsm_state_), fault_reason_.c_str(), airflow_shadow_v_, recovery_.name(), recovery_.reason,
-      recovery_.remaining, recovery_.record.reference, recovery_.cap, max_achievable_dp_,
+      reported_state(), state_name(fsm_state_), fault_reason_.c_str(), airflow_shadow_v_, recovery_.name(),
+      recovery_.reason, recovery_.remaining, recovery_.record.reference, recovery_.cap, max_achievable_dp_,
       is_target_infeasible_ ? "true" : "false", total_loss_cfm_, target_room_dp_, room_dp_, loop_a_error, loop_a_p_term,
       loop_a_i_term, integrator_a_, "false", target_duct_dp_, target_duct_dp_, duct_dp_, loop_b_error, v_ff_,
       loop_b_p_term, loop_b_i_term, integrator_b_, "false", ideal_voltage_, boil_achieved_ ? "true" : "false",
@@ -1536,7 +1576,7 @@ std::string HapsicController::legacy_telemetry_json() {
       loss.c_str(), flux.c_str(), duct_derivative_, structure_velocity_, supply_dp_, outdoor_dp_, duct_rh_,
       duct_temp_fallback_active_ ? "true" : "false", steam_voltage_, steam_mass_kg_hr_ / 0.453592f,
       economy_advisory_active_ ? "true" : "false", economy_advisory_severe_ ? "true" : "false",
-      economy_steaming_active_ ? "true" : "false", economy_useful_demand_ ? "true" : "false",
+      steam_voltage_ > 0.1f ? "true" : "false", economy_useful_demand_ ? "true" : "false",
       economy_passive_import_candidate_ ? "true" : "false", economy_passive_import_lbs_hr_,
       economy_passive_export_lbs_hr_, economy_advisory_reason_.c_str(), economy_negative_streak_sec_ / 60.0f,
       economy_severe_streak_sec_ / 60.0f, economy_recovery_streak_sec_ / 60.0f, economy_advisory_target_delta_,
@@ -1570,9 +1610,9 @@ void HapsicController::publish_terminal_heartbeat() {
            "[HEARTBEAT] %s [Boil:%s|Stasis:%ds] | R_DP: %.1fC (SP:%.1fC, "
            "IntA:%.1f) | D_DP: %.1fC (SP:%.1fC, IntB:%.1f) | dDP/dt: %.1fC/m | "
            "Lim: %s | Out: %.1fV [FF:%.1f|P:%.1f|I:%.1f] | EcoAdv: %s neg=%.0fm severe=%.0fm delta=%.1fF",
-           state_name(fsm_state_), boil_achieved_ ? "1" : "0", stasis_timer_sec_, room_dp_, target_room_dp_,
-           integrator_a_, duct_dp_, target_duct_dp_, integrator_b_, duct_derivative_, active_limit_.c_str(),
-           steam_voltage_, v_ff_, loop_b_p_term, (ki_b_number_ ? ki_b_number_->state : 0.02f) * integrator_b_,
+           reported_state(), boil_achieved_ ? "1" : "0", stasis_timer_sec_, room_dp_, target_room_dp_, integrator_a_,
+           duct_dp_, target_duct_dp_, integrator_b_, duct_derivative_, active_limit_.c_str(), steam_voltage_, v_ff_,
+           loop_b_p_term, (ki_b_number_ ? ki_b_number_->state : 0.02f) * integrator_b_,
            economy_advisory_reason_.c_str(), economy_negative_streak_sec_ / 60.0f, economy_severe_streak_sec_ / 60.0f,
            economy_advisory_target_delta_);
 }
@@ -1604,15 +1644,15 @@ void HapsicController::update_display() {
 
   if (fsm_state_ == FAULT || fsm_state_ == MAINTENANCE_LOCKOUT) {
     M5StamPLC.Display.setTextColor(TFT_RED, TFT_BLACK);
-    M5StamPLC.Display.printf("STATE: %s", state_name(fsm_state_));
+    M5StamPLC.Display.printf("STATE: %s", reported_state());
     M5StamPLC.Display.setCursor(5, 20);
     M5StamPLC.Display.printf("REASON: %s", fault_reason_.c_str());
   } else if (fsm_state_ == HYGIENIC_PURGE || fsm_state_ == ACTIVE_TURBO) {
     M5StamPLC.Display.setTextColor(TFT_ORANGE, TFT_BLACK);
-    M5StamPLC.Display.printf("STATE: %s", state_name(fsm_state_));
+    M5StamPLC.Display.printf("STATE: %s", reported_state());
   } else {
     M5StamPLC.Display.setTextColor(TFT_GREEN, TFT_BLACK);
-    M5StamPLC.Display.printf("STATE: %s", state_name(fsm_state_));
+    M5StamPLC.Display.printf("STATE: %s", reported_state());
   }
 
   // Telemetry (Temps and DP)

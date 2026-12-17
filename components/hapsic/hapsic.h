@@ -290,7 +290,7 @@ class HapsicController : public PollingComponent {
   static constexpr int BOILING_MIN_TICKS = 120;
   static constexpr float BOILING_MIN_VOLTAGE = 1.0f;
   static constexpr float DEFAULT_TARGET_DP = 4.4f;        // 40F in C default
-  static constexpr float DEFAULT_MAX_CAPACITY = 1.2247f;  // 2.7 lbs/hr in kg/hr
+  static constexpr float DEFAULT_MAX_CAPACITY = 2.0911f;  // 4.61 lbs/hr in kg/hr
   static constexpr int NVS_PERSIST_TICKS = 60;
 
   // =========================================================================
@@ -592,6 +592,7 @@ class HapsicController : public PollingComponent {
   void update_buttons();
   void publish_terminal_heartbeat();
   const char *state_name(State s);
+  const char *reported_state();
 
   // Boiler characterization
   int boiler_curve_bin_idx(float voltage);

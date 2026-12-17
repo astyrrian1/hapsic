@@ -199,6 +199,14 @@ template:
 # --- HAPSIC MQTT Sensors (not in humid.yaml) ---
 mqtt:
   sensor:
+    - name: "HAPSIC Duct Recovery"
+      unique_id: hapsic_duct_recovery
+      state_topic: "hapsic/telemetry/state"
+      value_template: "{{ (value_json.recovery | default({})).state | default('unknown') }}"
+      json_attributes_topic: "hapsic/telemetry/state"
+      json_attributes_template: "{{ value_json.recovery | default({}) | to_json }}"
+      expire_after: 60
+      icon: mdi:water-sync
     - name: "HAPSIC Is Target Infeasible"
       unique_id: hapsic_is_target_infeasible
       state_topic: "hapsic/telemetry/state"

@@ -57,7 +57,7 @@ int main() {
   using namespace esphome;
   host::setup_preferences();
   hapsic::HapsicController plain, observed;
-  sensor::Sensor temp, rh, flow, outdoor_temp, outdoor_rh, target, capacity;
+  sensor::Sensor temp, rh, flow, outdoor_temp, outdoor_rh, target, capacity, bypass;
   temp.state = 20;
   rh.state = 30;
   flow.state = 400;
@@ -65,6 +65,7 @@ int main() {
   outdoor_rh.state = 40;
   target.state = 10;
   capacity.state = 2.27;
+  bypass.state = 0;
   Output steam_plain, steam_observed, fan_plain, fan_observed;
   for (auto *c : {&plain, &observed}) {
     c->set_duct_temp_sensor(&temp);
@@ -77,6 +78,7 @@ int main() {
     c->set_extract_sensors_can(&temp, &rh);
     c->set_target_dew_point_sensor(&target);
     c->set_max_capacity_sensor(&capacity);
+    c->set_bypass_sensor(&bypass);
     c->setup();
   }
   plain.set_steam_dac(&steam_plain);

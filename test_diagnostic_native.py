@@ -13,8 +13,9 @@ ROOT = Path(__file__).parent
 
 def test_firmware_uses_pinned_m5gfx_release_source_when_registry_version_is_missing():
     commit = "53a7184601f3667b030ba141c58b87ce2acfaa2a"  # upstream 0.2.19 tag
-    for name in ("stamplc.yaml", "stamplc_desk.yaml", "components/hapsic/__init__.py"):
-        assert commit in (ROOT / name).read_text(), "Unavailable registry pin needs its exact upstream release source"
+    assert "M5GFX.git#" + commit in (ROOT / "components/hapsic/__init__.py").read_text()
+    for name in ("stamplc.yaml", "stamplc_desk.yaml"):
+        assert "M5GFX" not in (ROOT / name).read_text(), "Do not override the shared codegen pin"
 
 
 def test_diagnostic_partition_preserves_factory_image_and_control_nvs_offsets():

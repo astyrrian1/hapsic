@@ -129,10 +129,10 @@ number:
   - platform: template
     name: "Max Capacity"
     id: sim_max_capacity
-    initial_value: 5.0
+    initial_value: 4.61
     min_value: 0.0
     max_value: 15.0
-    step: 0.5
+    step: 0.01
     optimistic: true
 
 button:
