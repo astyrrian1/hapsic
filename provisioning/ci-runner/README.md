@@ -1,11 +1,37 @@
-# HAPSIC on the existing Halo CI VM
+# HAPSIC build runners
 
-HAPSIC uses a separate repository-scoped registration on the existing Ubuntu
-24.04 x64 Halo CI guest (the VM hosting `proxmox-halo-ci-110`). The routing labels
-are `self-hosted`, `Linux`, `X64`, `halo-ci`, and `hapsic`. This does not install
-anything on the Halo inference host or change another repository's runner.
+Three repository-scoped registrations run the full offline gate. The existing
+Proxmox VM runs lint, Python, the native simulator and control replays. Two
+independent rootless workers on Halo compile desk and production images at the
+same time. Each board builds both its standard and diagnostic configuration.
+The required `esphome-validation` status checks the matrix result even if a job
+fails or is cancelled. A single surviving Halo worker can run both jobs.
 
-## Register or recover
+## Routing and recovery
+
+- Set the Actions variable `HAPSIC_HALO_BUILDS=true` only after both Halo
+  registrations pass the [installation checks](halo/README.md). They have
+  the labels `self-hosted`, `Linux`, `X64`, `hapsic` and `hapsic-build`.
+- If Halo is offline, set `HAPSIC_HALO_BUILDS=false` and start a fresh run.
+  This restores single-worker compilation on the Proxmox VM. A queued job
+  retains its original labels. Inspect any interrupted run and rerun it.
+- External pull requests require maintainer approval and run on GitHub-hosted
+  Ubuntu. Review workflow changes before approval, including changes to job
+  routing. Labels alone cannot prevent a modified workflow from requesting a
+  self-hosted machine.
+- The runner account owns its own Python wheels, PlatformIO downloads and
+  bounded compiler cache. A fresh environment installs wheels offline after
+  their checksums pass. Python version, OS, architecture and requirements
+  determine the cache key. To refresh transitive dependencies, rotate the
+  `wheels-v1` directory on an idle runner or advance the key version.
+- Firmware builds always clean the target, relink and package. Only compilation
+  goes through ccache. CI logs report per-job hit rates. No firmware binaries
+  or credentials are copied between workers.
+
+## Register or recover the Proxmox VM
+
+The original Ubuntu 24.04 guest hosts the separate `proxmox-halo-ci-110`
+registration. Keep its account, limits and other services unchanged.
 
 1. Inspect guest capacity and existing runner services. Run `bootstrap.sh` as the
    guest administrator. It creates the unprivileged `hapsic-ci` account, installs
@@ -27,7 +53,7 @@ anything on the Halo inference host or change another repository's runner.
 
 The service has no sudo, Docker socket, GPU, production credentials, or private
 network access. Its writable directories are its own runner, home, and Python
-cache. It is capped at 2 GiB and 150% CPU; firmware compilation uses one worker.
+cache. It is capped at 2 GiB and 150% CPU. Firmware fallback uses one worker.
 Stop only the HAPSIC runner service to pause it. Preserve unrelated services and
 registrations during recovery. Keep the VM and runner security updates current.
 
@@ -38,7 +64,7 @@ Pushes to `main` and `codex/**`, PRs to `main`, and manual runs execute
 actual-source Python/C++ and sanitizers), standalone suites, scenarios, native
 simulation, and fresh production/desk builds. New `test_*.py` regression files
 are automatically collected. Both historical required check names remain.
-Fork PRs run the identical gate on hosted Ubuntu; checkout credentials are not
+Fork PRs run the same gate on hosted Ubuntu. Checkout credentials are never
 persisted. Presubmit and scenario logs are uploaded even after failure.
 
 CI uses synthetic firmware build secrets and never flashes or controls hardware.
