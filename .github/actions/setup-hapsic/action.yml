@@ -1,0 +1,31 @@
+name: Prepare HAPSIC validation
+description: Install the pinned test and firmware tools and synthetic build inputs
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
+      with:
+        python-version: |
+          3.13.1
+          3.14.3
+    - name: Install isolated validation toolchains
+      shell: bash
+      run: |
+        python3.14 -m venv .venv
+        bash scripts/install_ci_requirements.sh .venv/bin/python requirements-dev.txt
+        python3.13 -m venv .venv-firmware
+        bash scripts/install_ci_requirements.sh .venv-firmware/bin/python requirements-firmware.txt
+        git config core.hooksPath .githooks
+    - name: Create non-production build secrets
+      shell: bash
+      run: |
+        .venv/bin/python - <<'PY'
+        import base64
+        import pathlib
+        import yaml
+        values = dict(wifi_ssid="ci-only", wifi_password="ci-only-password",
+                      mqtt_broker="127.0.0.1", mqtt_username="ci", mqtt_password="ci",
+                      ota_password="ci-only-password",
+                      api_encryption_key=base64.b64encode(bytes(32)).decode())
+        pathlib.Path("secrets.yaml").write_text(yaml.safe_dump(values))
+        PY

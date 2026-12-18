@@ -1,0 +1,31 @@
+[Unit]
+Description=Isolated CPU-only HAPSIC firmware builder
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Container]
+Image=localhost/hapsic-build:2.338.2-3
+Pull=never
+ContainerName=hapsic-build
+Network=slirp4netns:allow_host_loopback=false,enable_ipv6=false,mtu=1500
+DropCapability=all
+AddCapability=NET_ADMIN SETUID SETGID SETPCAP
+NoNewPrivileges=true
+ReadOnly=true
+Volume=hapsic-build-state:/home/runner
+PodmanArgs=--memory=3g --memory-swap=3g --cpus=4 --pids-limit=384 --dns=10.0.2.3 --dns-search=.
+LogDriver=journald
+
+[Service]
+Restart=always
+RestartSec=10
+TimeoutStopSec=120
+CPUWeight=10
+CPUQuota=400%
+MemoryMax=3G
+MemorySwapMax=0
+Nice=15
+TasksMax=432
+
+[Install]
+WantedBy=default.target

@@ -16,8 +16,13 @@ fi
 source "$VENV_DIR/bin/activate"
 export PATH="$SCRIPT_DIR/scripts:$PATH"
 
-echo "=== 1. Starting Production ESPHome Configuration Verification ==="
-bash verify.sh
+# The full presubmit already runs pytest and owns all four firmware builds.
+# Direct invocation still verifies production and discovers every regression.
+case "${1:-}" in
+  "") bash verify.sh; python3 -m pytest -q ;;
+  --scenarios) ;;
+  *) exit 2 ;;
+esac
 
 echo "=== 2. Generating Deterministic Test CSV Database ==="
 python3 scenario_builder.py
@@ -85,7 +90,6 @@ python3 test_telemetry_integrity.py
 echo "✓ Telemetry reporting layer validated."
 
 echo "=== 15. Independent diagnostics, native serialized replay, and consumer contracts ==="
-python3 -m pytest -q
 python3 verify_diagnostic_control.py
 python3 verify_legacy_control.py
 

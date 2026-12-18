@@ -16,50 +16,27 @@ concurrency:
 
 jobs:
   python-tests:
+    # Fork PRs always use hosted Ubuntu. The original VM remains a fallback.
+    runs-on: ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && '["ubuntu-24.04"]' || '["self-hosted","Linux","X64","halo-ci","hapsic"]') }}
+    timeout-minutes: 45
     env:
       ESPHOME_DEFAULT_COMPILE_PROCESS_LIMIT: "1"
       PLATFORMIO_RUN_JOBS: "1"
-    # Fork contributions run the same complete gate on hosted Linux.
-    runs-on: ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && '["ubuntu-24.04"]' || '["self-hosted", "Linux", "X64", "halo-ci", "hapsic"]') }}
-    timeout-minutes: 120  # Four firmware builds on the single-worker runner.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
           persist-credentials: false
-          fetch-depth: 0  # The native replay reads the tagged legacy controller.
-      - uses: actions/setup-python@v5
-        with:
-          python-version: |
-            3.13.1
-            3.14.3
-      - name: Install isolated validation toolchains
-        run: |
-          python3.14 -m venv .venv
-          .venv/bin/python -m pip install -r requirements-dev.txt
-          python3.13 -m venv .venv-firmware
-          .venv-firmware/bin/python -m pip install -r requirements-firmware.txt
-          git config core.hooksPath .githooks
-      - name: Create non-production build secrets
-        run: |
-          .venv/bin/python - <<'PY'
-          import base64
-          import pathlib
-          import yaml
-          values = dict(wifi_ssid="ci-only", wifi_password="ci-only-password",
-                        mqtt_broker="127.0.0.1", mqtt_username="ci", mqtt_password="ci",
-                        ota_password="ci-only-password",
-                        api_encryption_key=base64.b64encode(bytes(32)).decode())
-          pathlib.Path("secrets.yaml").write_text(yaml.safe_dump(values))
-          PY
-      - name: Complete offline presubmit
+          fetch-depth: 0  # Native replay reads the tagged legacy controller.
+      - uses: ./.github/actions/setup-hapsic
+      - name: Lint, run regressions and verify the native controller
         run: |
           set -o pipefail
-          bash run_presubmit.sh 2>&1 | tee presubmit.log
+          bash run_presubmit.sh --native 2>&1 | tee presubmit.log
       - name: Preserve validation evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
-          name: presubmit-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
           retention-days: 14
           path: |
             presubmit.log
@@ -67,12 +44,44 @@ jobs:
             python_sim_output.txt
             cpp_scenarios.txt
 
-  # Preserve the existing required check name; the dependency runs actual
-  # production, desk, and native builds, not YAML-only syntax checks.
-  esphome-validation:
-    needs: python-tests
-    # Fork contributions run the same complete gate on hosted Linux.
-    runs-on: ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && '["ubuntu-24.04"]' || '["self-hosted", "Linux", "X64", "halo-ci", "hapsic"]') }}
-    timeout-minutes: 60
+  firmware:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [desk, production]
+    # Fork PRs always use hosted Ubuntu. The original VM remains a fallback.
+    runs-on: ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && '["ubuntu-24.04"]' || vars.HAPSIC_HALO_BUILDS == 'true' && '["self-hosted","Linux","X64","hapsic","hapsic-build"]' || '["self-hosted","Linux","X64","halo-ci","hapsic"]') }}
+    timeout-minutes: 90
+    env:
+      CCACHE_MAXSIZE: 3G
+      ESPHOME_DEFAULT_COMPILE_PROCESS_LIMIT: "${{ vars.HAPSIC_HALO_BUILDS == 'true' && github.event.pull_request.head.repo.fork != true && '4' || '1' }}"
+      PLATFORMIO_RUN_JOBS: "${{ vars.HAPSIC_HALO_BUILDS == 'true' && github.event.pull_request.head.repo.fork != true && '4' || '1' }}"
     steps:
-      - run: echo "Firmware compilation passed in the shared presubmit gate."
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: ./.github/actions/setup-hapsic
+      - name: Build standard and diagnostic images
+        run: |
+          set -o pipefail
+          bash run_presubmit.sh --${{ matrix.target }} 2>&1 | tee presubmit.log
+      - name: Preserve validation evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: firmware-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 14
+          path: presubmit.log
+
+  esphome-validation:
+    # A stable required status for the complete matrix, including cancellations.
+    needs: firmware
+    if: always()
+    runs-on: ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && '["ubuntu-24.04"]' || vars.HAPSIC_HALO_BUILDS == 'true' && '["self-hosted","Linux","X64","hapsic"]' || '["self-hosted","Linux","X64","halo-ci","hapsic"]') }}
+    timeout-minutes: 5
+    steps:
+      - name: Require both standard and diagnostic builds on each board
+        env:
+          RESULT: ${{ needs.firmware.result }}
+        run: test "$RESULT" = success

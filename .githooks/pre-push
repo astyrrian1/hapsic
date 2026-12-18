@@ -11,22 +11,13 @@
 #
 # Install: git config core.hooksPath .githooks
 
-set -e
+set -euo pipefail
 
-echo ""
-echo "🔒 HAPSIC Pre-Push Gate: Running presubmit validation..."
-echo "========================================="
-
-# Run the full offline presubmit (lint + config + compile + 12-step CI)
-bash run_presubmit.sh
-
-if [ $? -ne 0 ]; then
-    echo ""
-    echo "❌ PRESUBMIT FAILED — push blocked."
-    echo "   Fix the failures above and try again."
-    exit 1
-fi
-
-echo ""
-echo "✅ Presubmit passed. Push proceeding."
-exit 0
+# PlatformIO fetches and checks out Git dependencies. In a linked worktree
+# their Git commands must never inherit the caller's repository or index.
+local_vars=$(git rev-parse --local-env-vars)
+while IFS= read -r name; do
+    unset "$name"
+done <<< "$local_vars"
+echo "Running the complete HAPSIC presubmit before push..."
+exec bash run_presubmit.sh

@@ -91,12 +91,22 @@ simulation, and the standalone suites. Production and desk builds start with
 `esphome clean`, so the gate requires dependency downloads and recompilation.
 M5GFX 0.2.19 is pinned to its official Git commit in component code generation;
 do not add duplicate library versions in the device YAML files.
+Presubmit fetches only that commit (120-second timeout) and verifies the
+shallow repository under `~/.cache/hapsic/m5gfx-v1` before each reuse.
+The Git URL override lasts only for the build. If verification fails, move
+the affected revision directory aside and retry with network access.
 Presence-only simulation checks are smoke coverage, not proof of mathematical
 or physical safety equivalence.
 
 ## 6. GitHub CI runner
 
-The full offline presubmit also runs on the existing Halo CI VM with a dedicated
-HAPSIC registration. See [runner setup](provisioning/ci-runner/README.md) for
-provisioning, isolation, labels, and recovery. CI runs for work branches and PRs,
-retains failure logs, and never deploys firmware or accesses live steam controls.
+Run `bash run_presubmit.sh` for the full offline gate. The pre-push hook
+always runs this gate. Install ccache on PATH to reuse C/C++ object files
+locally. Its default HAPSIC directory is `~/.cache/hapsic/ccache` with a 2 GiB
+limit. For a cold check, run `CCACHE_DISABLE=1 bash run_presubmit.sh`.
+
+GitHub runs the native tests and both board builds in parallel across a VM
+and two Halo workers. Every firmware variant is cleaned and rebuilt. See
+[runner setup](provisioning/ci-runner/README.md) for provisioning, isolation,
+routing and recovery. CI retains failure logs and never deploys firmware or
+accesses steam controls.
