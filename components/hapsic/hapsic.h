@@ -470,7 +470,9 @@ class HapsicController : public PollingComponent {
   int anti_cycle_run_ticks_ = 0;
   bool anti_cycle_braked_ = false;
   float startup_pulse_lb_h_ = 4.0f;
+  bool startup_screen_blocked_ = false;
   float baseline_startup_pulse() const;
+  bool startup_plume_saturates_at(float flow_m3h) const;
   bool startup_plume_saturates() const;
   void update_anti_cycle_state(bool was_firing);
 

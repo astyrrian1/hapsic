@@ -157,10 +157,55 @@ def test_downshift_medium_to_low_caps_voltage_if_duct_already_warm_wet(tmp_path)
     app.duct_ema_t = 68.0
     _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
     app.steam_voltage = 7.5
-    app.duct_rh = 77.5
+    app.duct_rh = 70.0
     app._run_fan_optimizer()
     assert [kw["option"] for svc, kw in app.calls if svc == "select/select_option"] == ["Low"]
     assert app.steam_voltage == pytest.approx(3.5)
+
+
+def test_escalates_low_to_medium_immediately_on_early_brake_or_startup_block(tmp_path):
+    """Prevents live Low(290) deadlock where startup screen blocks steam at 0V while fan stays on Low."""
+    app = make_app(tmp_path, states_override={"sensor.zehnder_comfoair_q_a4cb9c_fan_level": "Low"})
+    app.supply_flow = 290.0
+    app.supply_t = 61.0
+    app.supply_rh = 43.0
+    app.duct_ema_t = 63.5
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+    # Even within the 15-min dwell window, an early brake on Low must immediately step to Medium.
+    app.fan_optimizer_last_switch_ticks = 190
+    app.tick_counter = 200
+    app.anti_cycle_braked = True
+    app._run_fan_optimizer()
+    assert [kw["option"] for svc, kw in app.calls if svc == "select/select_option"] == ["Medium"]
+    assert app.fan_optimizer_reason == "LOW_EARLY_BRAKE"
+
+    # Reproduces Dec 23 15:31 live deadlock: Low startup plume (5.0 lb/h) saturates -> must step to Medium.
+    app2 = make_app(tmp_path, states_override={"sensor.zehnder_comfoair_q_a4cb9c_fan_level": "Low"})
+    app2.supply_flow = 290.0
+    app2.supply_t = 61.0
+    app2.supply_rh = 43.0
+    app2.duct_ema_t = 63.5
+    _, app2.supply_w = app2.calc_psychrometrics(app2.supply_t, app2.supply_rh)
+    app2.steam_voltage = 0.0
+    app2.startup_pulse_lb_h = 5.0
+    app2.fan_optimizer_last_switch_ticks = 190
+    app2.tick_counter = 200
+    app2._run_fan_optimizer()
+    assert [kw["option"] for svc, kw in app2.calls if svc == "select/select_option"] == ["Medium"]
+    assert app2.fan_optimizer_reason == "LOW_STARTUP_BLOCKED"
+
+    # While OFF on Medium and Low startup would saturate, hold Medium instead of dropping into a block.
+    app3 = make_app(tmp_path, states_override={"sensor.zehnder_comfoair_q_a4cb9c_fan_level": "Medium"})
+    app3.supply_flow = 355.0
+    app3.supply_t = 61.0
+    app3.supply_rh = 43.0
+    app3.duct_ema_t = 63.5
+    _, app3.supply_w = app3.calc_psychrometrics(app3.supply_t, app3.supply_rh)
+    app3.steam_voltage = 0.0
+    app3.startup_pulse_lb_h = 5.0
+    app3._run_fan_optimizer()
+    assert not [kw for svc, kw in app3.calls if svc == "select/select_option"]
+    assert app3.fan_optimizer_reason == "HOLD_MED_FOR_START"
 
 
 def test_can_be_disabled_via_config(tmp_path):

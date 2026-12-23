@@ -3,6 +3,14 @@
 All notable changes to the HAPSIC Controller are documented here.
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## [v2.13.2] — 2026-12-23
+
+### Fan optimizer & startup-plume coordination (Python + ESPHome parity)
+
+- Prevent Low (`290 m³/h`) startup deadlock when the adaptive startup plume screen or 80% early brake stops a restart: `_run_fan_optimizer()` now immediately escalates `Low → Medium (355 m³/h)` (bypassing the 15-minute dwell) and holds `Medium` while OFF whenever `Low` would saturate on strike.
+- Lower the `Medium → Low` downshift voltage pre-cap threshold from `76%` to `68%` duct RH (`3.5 V`) so an already-boiled, warmed duct transitions cleanly onto `Low (290 m³/h)` without triggering an early brake.
+- Keep the `3.5 V` minimum firing floor after live 151-second hardware qualification at `2.51 V` (`brightness=64/255`) confirmed zero steam delivery (`+0.00%` RH) on the installed Aprilaire 801.
+
 ## [v2.13.1] — 2026-12-23
 
 ### Bug fix

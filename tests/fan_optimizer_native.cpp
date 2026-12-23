@@ -42,6 +42,23 @@ int main() {
   assert(c.fan_net_medium_lb_h_ > c.fan_net_low_lb_h_ + 0.15f);
   assert(rec2 == "Medium");
 
+  // Case 3: Low startup plume saturation rescues to Medium immediately (even inside dwell)
+  std::string actuated;
+  c.set_fan_speed_callback([&](const char *speed) { actuated = speed; });
+  c.supply_flow_ = 290.0f;
+  c.extract_flow_ = 290.0f;
+  c.bypass_pct_ = 0.0f;
+  c.supply_t_ = (61.0f - 32.0f) * 5.0f / 9.0f;
+  c.supply_rh_ = 43.0f;
+  c.ema_duct_temp_ = (63.5f - 32.0f) * 5.0f / 9.0f;
+  c.supply_w_ = MagnusTetens::calculate(c.supply_t_, c.supply_rh_, c.P_ATM).mixing_ratio_g_kg;
+  c.steam_voltage_ = 0.0f;
+  c.startup_pulse_lb_h_ = 5.0f;
+  c.tick_counter_ = 200;
+  c.fan_optimizer_last_switch_ticks_ = 190;
+  c.run_fan_optimizer();
+  assert(actuated == "Medium");
+
   std::cout << "FAN_OPTIMIZER_PARITY_OK\n";
   return 0;
 }
