@@ -3,7 +3,7 @@
 All notable changes to the HAPSIC Controller are documented here.
 Versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [v2.12.0] — 2026-12-23
 
 ### Adaptive anti-cycling & duct recovery (Python + ESPHome parity)
 
@@ -13,6 +13,13 @@ Versions follow [Semantic Versioning](https://semver.org/).
 - Anchor the first learned boiler curve band at 3.5 V across Python, C++ firmware, and Mission Control (`3.5-4V` label for v2 records, with mapping guards).
 - Fix a rapid-restart bug in `MINIMUM_FIRE` across both Python and C++ firmware: when a firing minimum-fire trial stops due to demand loss, interlock, stale input, or an invalid ceiling, recovery now re-enters `DRYING` (300 s cooldown plus fresh 60 s < 80% RH qualification) instead of leaving `MINIMUM_FIRE` open for an immediate next-tick restart.
 - Move the ESPHome fallback AP password from tracked YAML literals to `!secret fallback_ap_password` and ignore private local `.codex-attachments/` and `tasks/` directories in `.gitignore`.
+
+### AppDaemon upgrade
+
+- Back up the installed app (`/homeassistant/appdaemon/apps/hapsic/hapsic_controller.py`), settings, and checkpoints before updating.
+- If the standalone `hapsic_reported_cycles` observer is installed in `/homeassistant/appdaemon/apps/`, detach its YAML before upgrading (or expect its v2.11.0 `dispatch_timing` hook to report `unsupported`).
+- Copy `apps/hapsic-controller/hapsic_controller.py` into the active AppDaemon app path, update `dashboards/mission-control.yaml` if desired, and restart AppDaemon.
+- Release scope is AppDaemon. Keep physical PLC steam output disabled pending hardware qualification.
 
 ## [v2.11.0] — 2026-12-17
 
