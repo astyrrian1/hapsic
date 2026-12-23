@@ -24,24 +24,26 @@ def test_incident_restarts_are_inhibited():
     assert restarts == 6
 
 
-def test_legacy_modulation_reproduces_the_recorded_restarts():
-    """Exercise the modulation loop against the incident independently of the new guard."""
+def test_repaired_modulation_inhibits_the_recorded_short_cycle_restarts():
+    """Verify Loop B's universal ASCT + predictive taper suppress the Dec 14 short-cycle restarts."""
     import hapsic_controller as module
 
     controller = module.HapsicController()
     controller.P_ATM, controller.RHO = 88.6, 0.065
     controller.BOILER_CURVE_MIN_SAMPLES = 50
     controller.BOILER_CURVE_BINS = 4
-    controller.BOILER_CURVE_V_MIN, controller.BOILER_CURVE_V_STEP = 2, 2
     controller.boiler_curve = [1.844, 4.243, 4.280, 3.845]
     controller.boiler_curve_counts = [9618, 77782, 80319, 100277]
+    controller.supply_t, controller.supply_rh = 61.34, 52.0
     controller.supply_w = controller.calc_psychrometrics(61.34, 52)[1]
     controller.dt, controller.target_duct_dp = 5, 60
     controller.integrator_b = controller.stasis_timer = controller.zero_volt_ticks = 0
     controller.upward_rate_ticks = controller.downward_rate_ticks = 0
     controller.stasis_active = controller.boil_achieved = False
+    controller.ever_fired = True
     controller.recovery = DuctRecovery()
     history = {}
+    restart_times = []
     with TRACE.open() as stream:
         for row in csv.DictReader(stream):
             t, raw = int(row["seconds"]), float(row["raw_rh"])
@@ -49,6 +51,7 @@ def test_legacy_modulation_reproduces_the_recorded_restarts():
             if t == -180:
                 controller.duct_rh = raw
             controller.duct_rh = 0.2 * raw + 0.8 * controller.duct_rh
+            controller.raw_duct_rh = raw
             if t < -25:
                 controller.steam_voltage = float(row["command"])
                 continue
@@ -61,10 +64,11 @@ def test_legacy_modulation_reproduces_the_recorded_restarts():
             if raw >= 88:
                 controller.steam_voltage = 0
                 controller.stasis_active = False
-            if t >= 0:
-                assert bool(controller.steam_voltage) == (row["shelly"] == "on")
-                if not previous and controller.steam_voltage:
-                    assert abs(controller.steam_voltage - float(row["command"])) < 0.011
+            if t >= 0 and not previous and controller.steam_voltage > 0:
+                restart_times.append(t)
+    # Early brake shuts off 10s before t=0 and ASCT holds for a full 300s (single restart at t=290),
+    # eliminating all six short-cycle restarts from the Dec 14 incident.
+    assert restart_times == [290], f"Unexpected restart sequence: {restart_times}"
 
 
 def test_closed_loop_minimum_fire():
@@ -437,3 +441,70 @@ def test_limited_retry_hard_trip_backoff_survives_restart():
         assert restored.cap == 0
     restored.step(3800, 30, 560, 3800, True, True, 9.5, False)
     assert restored.cap == 3.5 and restored.state == "LIMITED_FIRE"
+
+
+def test_minimum_fire_stop_reenters_drying_and_blocks_rapid_restart():
+    guard = DuctRecovery()
+    # Trip at t=0, wait 300s drying with >60s dry RH, enter MINIMUM_FIRE at t=300.
+    guard.step(0, 88, 320, 0, True, True, 9.5, True)
+    for t in range(5, 300, 5):
+        guard.step(t, 70, 320, t, True, True, 9.5, False)
+        assert guard.cap == 0
+    guard.step(300, 70, 320, 300, True, True, 9.5, False)
+    assert guard.state == "MINIMUM_FIRE" and guard.cap == 3.5
+
+    # One tick of firing, then demand drops to False at t=310.
+    guard.step(305, 70, 320, 305, True, True, 9.5, True)
+    assert guard.state == "MINIMUM_FIRE" and guard.cap == 3.5
+    guard.step(310, 70, 320, 310, True, False, 9.5, True)
+    assert guard.state == "DRYING" and guard.cap == 0 and guard.remaining == 300 and guard.reference == 0
+
+    # Immediate demand return 5 seconds later must stay off for full 300s cooldown.
+    for t in range(315, 610, 5):
+        # Interrupt dryness near the end to verify fresh 60s dry qualification is required.
+        rh = 81 if t == 560 else 70
+        guard.step(t, rh, 320, t, True, True, 9.5, False)
+        assert guard.cap == 0
+    # At t=610 timer reaches 0, but dry_since restarted at t=565 (only 45s dry so far).
+    guard.step(610, 70, 320, 610, True, True, 9.5, False)
+    assert guard.state == "DRYING" and guard.reason == "DRY_RH_REQUIRED" and guard.cap == 0
+    for t in range(615, 625, 5):
+        guard.step(t, 70, 320, t, True, True, 9.5, False)
+        assert guard.cap == 0
+    guard.step(625, 70, 320, 625, True, True, 9.5, False)
+    assert guard.state == "MINIMUM_FIRE" and guard.cap == 3.5
+
+
+def test_minimum_fire_interruption_paths_match_native(tmp_path):
+    import subprocess
+
+    root = TRACE.parents[1]
+    binary = tmp_path / "duct-recovery-minfire"
+    subprocess.run(
+        ["c++", "-std=c++17", "-I", str(root), str(root / "tests/duct_recovery_native.cpp"), "-o", str(binary)],
+        check=True,
+    )
+    # Four interruption causes while firing in MINIMUM_FIRE: demand loss, interlock, stale input, NaN ceiling.
+    cases = [
+        ("demand", (310, 70, 320, 310, 1, 0, 9.5, 1), "DRYING_TIMER"),
+        ("interlock", (310, 70, 320, 310, 0, 1, 9.5, 1), "INTERLOCK"),
+        ("stale", (310, 70, 320, float("nan"), 1, 1, 9.5, 1), "STALE_INPUT"),
+        ("nan_ceiling", (310, 70, 320, 310, 1, 1, float("nan"), 1), "DRYING_TIMER"),
+    ]
+    for _, interrupt_row, expected_reason in cases:
+        inputs = [(0, 88, 320, 0, 1, 1, 9.5, 1)]
+        inputs.extend((t, 70, 320, t, 1, 1, 9.5, 0) for t in range(5, 305, 5))
+        inputs.append((305, 70, 320, 305, 1, 1, 9.5, 1))
+        inputs.append(interrupt_row)
+        inputs.append((315, 70, 320, 315, 1, 1, 9.5, 0))
+        data = "".join(" ".join(map(str, row)) + "\n" for row in inputs)
+        rows = subprocess.check_output([str(binary)], text=True, input=data).splitlines()
+        guard = DuctRecovery()
+        for values, output in zip(inputs, rows, strict=True):
+            guard.step(*values)
+            state, reason, cap, remaining, reference = output.split()
+            assert (state, reason) == (guard.state, guard.reason)
+            assert (float(cap), float(remaining), float(reference)) == (guard.cap, guard.remaining, guard.reference)
+        # Check interruption tick and recovery tick.
+        assert rows[-2].split()[:4] == ["DRYING", expected_reason, "0", "300"]
+        assert rows[-1].split()[:4] == ["DRYING", "DRYING_TIMER", "0", "295"]

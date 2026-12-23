@@ -6,7 +6,7 @@ The Python and ESPHome controllers apply a steam-output guard alongside the room
 | --- | --- |
 | NORMAL | Existing controller output. Raw duct RH at or above 88% immediately selects DRYING. |
 | DRYING | Zero volts. Wait 300 seconds from the latest high reading and require 60 seconds of raw RH strictly below 80%. With active demand, valid airflow, clear interlocks, and a humidity ceiling of at least 3.5 V, begin MINIMUM_FIRE. |
-| MINIMUM_FIRE | Command at most 3.5 V. A repeat trip or a ceiling below 3.5 V while firing records the failed airflow and starts AIRFLOW_HOLD. |
+| MINIMUM_FIRE | Command at most 3.5 V. A repeat trip or a ceiling below 3.5 V while firing records the failed airflow and starts AIRFLOW_HOLD. Stopping while firing for lost demand, an interlock, stale input or an invalid ceiling re-enters DRYING for 300 seconds with fresh dry qualification. |
 | AIRFLOW_HOLD | Zero volts. After ten minutes at unchanged flow, try LIMITED_FIRE. A sustained 15% increase above the reference for 60 seconds permits MINIMUM_FIRE after five minutes. |
 | LIMITED_FIRE | Command at most 3.5 V. At 80% RH, loss of demand, an interlock, stale input or insufficient voltage headroom, return to AIRFLOW_HOLD. |
 | RETRY_BACKOFF | A hard trip during limited fire or a new high excursion during cooldown requires 30 minutes from the latest high reading before another limited trial. |

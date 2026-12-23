@@ -444,14 +444,33 @@ class HapsicController : public PollingComponent {
   float economy_advisory_target_delta_ = 0.0f;
   std::string economy_advisory_reason_ = "CLEAR";
 
-  // Boiler characterization curve (4 bins: [2-4V), [4-6V), [6-8V), [8-10V])
+  // Persisted order. Minimum fire is the only normal half-volt step below 4 V.
   static constexpr int BOILER_CURVE_BINS = 4;
+#ifdef LEGACY_BASELINE
+  // The offline comparison compiles the archived controller against this header.
   static constexpr float BOILER_CURVE_V_MIN = 2.0f;
   static constexpr float BOILER_CURVE_V_STEP = 2.0f;
+#endif
+  struct BoilerCurveBand {
+    float lower_v;
+    float anchor_v;
+  };
+  static constexpr BoilerCurveBand BOILER_CURVE_BANDS[BOILER_CURVE_BINS] = {
+      {SOLENOID_MIN, SOLENOID_MIN}, {4.0f, 5.0f}, {6.0f, 7.0f}, {8.0f, 9.0f}};
   static constexpr int BOILER_CURVE_MIN_SAMPLES = 50;
   static constexpr float BOILER_CURVE_ALPHA = 0.002f;
   float boiler_curve_[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   uint32_t boiler_curve_counts_[4] = {0, 0, 0, 0};
+
+  // Adaptive anti-cycling state (matches Python Digital Twin)
+  bool ever_fired_ = false;
+  float last_raw_duct_rh_ = NAN;
+  int anti_cycle_run_ticks_ = 0;
+  bool anti_cycle_braked_ = false;
+  float startup_pulse_lb_h_ = 4.0f;
+  float baseline_startup_pulse() const;
+  bool startup_plume_saturates() const;
+  void update_anti_cycle_state(bool was_firing);
 
   // NVS persistence
   ESPPreferenceObject pref_, recovery_pref_;

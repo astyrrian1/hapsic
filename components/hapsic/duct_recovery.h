@@ -66,6 +66,13 @@ struct DuctRecovery {
       if (std::isfinite(flow) && flow >= 20)
         record.reference = flow;
       deadline = now + 300;
+    } else if (mode == RecoveryMode::MINIMUM_FIRE && was_firing && interrupted) {
+      // A firing minimum-fire trial that stops must re-enter DRYING rather than leaving
+      // MINIMUM_FIRE open for an immediate next-tick restart without cooldown or dry RH.
+      mode = RecoveryMode::DRYING;
+      record.reference = 0;
+      deadline = std::max(deadline, now + 300);
+      dry_since = run_since = lifted_run_since = NAN;
     }
 
     auto since = [now](double start, bool condition) { return condition ? (std::isnan(start) ? now : start) : NAN; };

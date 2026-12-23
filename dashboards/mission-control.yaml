@@ -346,20 +346,22 @@ views:
             content: |
               {% set curve = states('input_text.hapsic_boiler_curve') %}
               {% set record = curve | from_json(none) %}
+              {% set first_band = '3.5-4V' %}
               {% if record is mapping and record.get('v') == 2 %}
               {% set bins = record.get('curve', [0,0,0,0]) %}
               {% set counts = record.get('counts') %}
-              {% elif record is sequence and record is not string %}
+              {% elif record is sequence and record is not string and record is not mapping %}
+              {% set first_band = '2-4V' %}
               {% set bins = record %}
               {% set counts = none %}
               {% else %}
               {% set bins = [0,0,0,0] %}
               {% set counts = none %}
               {% endif %}
-              {% if bins is not sequence or bins is string or bins|length != 4 %}
+              {% if bins is not sequence or bins is string or bins is mapping or bins|length != 4 %}
               {% set bins = [0,0,0,0] %}
               {% endif %}
-              {% if counts is not sequence or counts is string or counts|length != 4 %}
+              {% if counts is not sequence or counts is string or counts is mapping or counts|length != 4 %}
               {% set counts = none %}
               {% endif %}
               {% set b0 = bins[0] if bins[0] is number else 0 %}
@@ -372,7 +374,7 @@ views:
               {% set c3 = counts[3] if counts is not none and counts[3] is number else '—' %}
               | Command band | Capacity (lb/hr) | Samples |
               | :--- | ---: | ---: |
-              | 2-4V | {{ '%.2f'|format(b0) }} | {{ c0 }} |
+              | {{ first_band }} | {{ '%.2f'|format(b0) }} | {{ c0 }} |
               | 4-6V | {{ '%.2f'|format(b1) }} | {{ c1 }} |
               | 6-8V | {{ '%.2f'|format(b2) }} | {{ c2 }} |
               | 8-10V | {{ '%.2f'|format(b3) }} | {{ c3 }} |
