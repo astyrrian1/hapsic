@@ -3,6 +3,15 @@
 All notable changes to the HAPSIC Controller are documented here.
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## [v2.15.0] — 2026-12-23
+
+### Dynamic self-calibrating envelope leakage & unified moisture balance
+
+- Add a self-calibrating 2-hour mass-balance envelope leakage estimator (`[20, 120] m³/h`, 48-hour weighted numerator/denominator EMA initialized from the `51 m³/h` / `30 CFM` winter prior, gated to indoor–outdoor moisture gradients `≥ 8.4 gr/lb`) in both Python (`HapsicController`, persisted via `DiagnosticStore`) and ESPHome C++ firmware (`components/hapsic/hapsic.cpp`). Manual `natural_infiltration_cfm` overrides remain respected.
+- Wire `MoistureForecast.observe()` to dynamically adopt live `physics.leakage_m3_h` and `physics.leakage_source` from control telemetry (unless pinned in config), and expose exact additive `erv_loss_kg_h` + `leak_loss_kg_h` breakdowns (including live air-exchange demand during the 5-minute post-shift collection window).
+- Publish 5-minute rolling smoothed physics telemetry (`flux_net_avg`, `loss_vent_avg`, `loss_infil_avg`, `effective_steam_avg`, `leakage_m3_h`, `leakage_source`, `leakage_windows`) alongside instantaneous parity fields.
+- Upgrade Mission Control **Time to target** and **Mass Balance Tracker** cards so both display the exact same rolling measured delivery, ERV exhaust loss, dynamic envelope leakage (`XX m³/h · adaptive/prior`), net moisture rate, and target margin — with a live countdown during 5-minute collection windows and zero refill-dip flicker.
+
 ## [v2.14.0] — 2026-12-23
 
 ### Calibrated ETA forecast, net moisture flux, and dashboard clarity

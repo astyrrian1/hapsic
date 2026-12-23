@@ -208,3 +208,80 @@ def test_native_solver_matches_analytical_results(tmp_path):
                 assert native[k] == pytest.approx(v, rel=1e-6, abs=1e-6)
             else:
                 assert native[k] == v
+
+
+def test_dynamic_leakage_from_control_telemetry_and_breakdown():
+    f = hp.MoistureForecast()
+    pkt = control(0)
+    pkt["physics"] = {"leakage_m3_h": 82.5, "leakage_source": "adaptive"}
+    collecting = f.observe(pkt, 0)
+    assert collecting["status"] == "collecting"
+    assert collecting["leakage_m3_h"] == pytest.approx(82.5)
+    assert collecting["leakage_source"] == "adaptive"
+    assert collecting["erv_loss_kg_h"] + collecting["leak_loss_kg_h"] == pytest.approx(collecting["loss_kg_h"])
+
+    for t in range(5, 306, 5):
+        p = control(t)
+        p["physics"] = {"leakage_m3_h": 82.5, "leakage_source": "adaptive"}
+        res = f.observe(p, t)
+    assert res["status"] == "eta"
+    assert res["leakage_m3_h"] == pytest.approx(82.5)
+    assert res["leakage_source"] == "adaptive"
+    assert res["erv_loss_kg_h"] + res["leak_loss_kg_h"] == pytest.approx(res["loss_kg_h"])
+
+    pinned = hp.MoistureForecast({"leakage_m3_h": 65.0})
+    for t in range(0, 306, 5):
+        p = control(t)
+        p["physics"] = {"leakage_m3_h": 110.0, "leakage_source": "adaptive"}
+        p_res = pinned.observe(p, t)
+    assert p_res["leakage_m3_h"] == pytest.approx(65.0)
+    assert p_res["leakage_source"] == "configured"
+
+
+def test_adaptive_envelope_leakage_converges_and_persists(monkeypatch, tmp_path):
+    leak_path = tmp_path / "envelope-leakage.json"
+    rig = ControllerRig(monkeypatch, args={"leakage_path": str(leak_path)})
+    c = rig.controller
+    assert c.adaptive_leakage_enabled is True
+    assert c.leakage_m3_h == pytest.approx(30.0 / 0.5886, abs=0.1)
+
+    # Steady-state synthetic house with true envelope leakage = 90 m³/h
+    c.fsm_state = "ACTIVE_CRUISE"
+    c.dt = 60.0  # 120 ticks = 2.0h window (valid <= 120s)
+    c.supply_flow = 300.0
+    c.bypass_state = 0.0
+    c.room_w = 56.0     # 0.008 kg/kg
+    c.supply_w = 35.0   # 0.005 kg/kg
+    c.outdoor_w = 21.0  # 0.003 kg/kg -> gradient = 0.005 kg/kg (>> 0.0012 gate)
+    rho = c.ADAPTIVE_LEAKAGE_RHO_SI
+    vent_kg_h = rho * 300.0 * (56.0 - 35.0) / 7000.0
+    true_leak_kg_h = rho * 90.0 * (56.0 - 21.0) / 7000.0
+    c.calc_effective_steam = (vent_kg_h + true_leak_kg_h) / 0.45359237
+
+    for _ in range(120 * 24):  # 48 hours -> 24 windows
+        c._update_adaptive_leakage()
+
+    assert c.adaptive_leakage_windows == 24
+    assert 68.0 < c.leakage_m3_h < 92.0
+    assert leak_path.exists()
+
+    # Low-gradient summer window must NOT perturb learned leakage
+    saved_leak = c.leakage_m3_h
+    saved_windows = c.adaptive_leakage_windows
+    c.outdoor_w = 54.0  # gradient = 2 gr/lb << 8.4 gr/lb gate
+    c.calc_effective_steam = 0.0
+    for _ in range(120):
+        c._update_adaptive_leakage()
+    assert c.leakage_m3_h == pytest.approx(saved_leak)
+    assert c.adaptive_leakage_windows == saved_windows
+
+    # Fresh restart restores learned adaptive leakage
+    rig2 = ControllerRig(monkeypatch, args={"leakage_path": str(leak_path)})
+    assert rig2.controller.leakage_m3_h == pytest.approx(saved_leak, abs=0.01)
+    assert rig2.controller.adaptive_leakage_windows == saved_windows
+    rig2.controller.publish_telemetry()
+    payload = json.loads(rig2.commands[-1]["payload"])
+    assert payload["physics"]["leakage_source"] == "adaptive"
+    assert payload["physics"]["leakage_windows"] == saved_windows
+    assert payload["physics"]["leakage_m3_h"] == pytest.approx(saved_leak, abs=0.1)
+

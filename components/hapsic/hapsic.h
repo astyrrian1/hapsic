@@ -294,6 +294,15 @@ class HapsicController : public PollingComponent {
   static constexpr float DEFAULT_TARGET_DP = 4.4f;        // 40F in C default
   static constexpr float DEFAULT_MAX_CAPACITY = 2.0911f;  // 4.61 lbs/hr in kg/hr
   static constexpr int NVS_PERSIST_TICKS = 60;
+  static constexpr float ADAPTIVE_LEAKAGE_DEFAULT_CFM = 30.0f;
+  static constexpr float ADAPTIVE_LEAKAGE_MIN_M3H = 20.0f;
+  static constexpr float ADAPTIVE_LEAKAGE_MAX_M3H = 120.0f;
+  static constexpr float ADAPTIVE_LEAKAGE_WINDOW_H = 2.0f;
+  static constexpr float ADAPTIVE_LEAKAGE_TAU_H = 48.0f;
+  static constexpr float ADAPTIVE_LEAKAGE_VOLUME_M3 = 1060.5f;
+  static constexpr float ADAPTIVE_LEAKAGE_U_EFF = 6.351412f;  // 1 + 11 * (1 - exp(-2/3))
+  static constexpr float ADAPTIVE_LEAKAGE_MIN_GRAD = 1.041f * 0.0012f;
+  static constexpr float ADAPTIVE_LEAKAGE_PRIOR_GRAD = 0.004f;
 
   // =========================================================================
   // STATE VARIABLES
@@ -431,6 +440,15 @@ class HapsicController : public PollingComponent {
   float vent_loss_ = 0.0f;
   float v_ff_ = 0.0f;
   float last_measured_steam_ = 0.0f;
+  float natural_infiltration_cfm_ = ADAPTIVE_LEAKAGE_DEFAULT_CFM;
+  float ema_leak_grad_ = ADAPTIVE_LEAKAGE_PRIOR_GRAD;
+  float ema_leak_num_ = (ADAPTIVE_LEAKAGE_DEFAULT_CFM / 0.5886f) * ADAPTIVE_LEAKAGE_PRIOR_GRAD;
+  uint32_t adaptive_leakage_windows_ = 0;
+  float leak_window_h_ = 0.0f;
+  float leak_w_start_ = NAN;
+  float leak_int_steam_kg_ = 0.0f;
+  float leak_int_vent_kg_ = 0.0f;
+  float leak_int_grad_ = 0.0f;
 
   // Economy advisory (observe-only; never changes target)
   float economy_negative_streak_sec_ = 0.0f;
@@ -620,6 +638,8 @@ class HapsicController : public PollingComponent {
   void execute_loop_b();
   void write_output();
   void run_diagnostics();
+  void reset_adaptive_leakage_window();
+  void update_adaptive_leakage(float effective_steam_lbs_hr);
   void restore_learning();
   void checkpoint_learning();
   std::string legacy_telemetry_json();
