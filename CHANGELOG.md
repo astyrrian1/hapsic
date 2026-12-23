@@ -3,6 +3,27 @@
 All notable changes to the HAPSIC Controller are documented here.
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## [v2.13.0] — 2026-12-23
+
+### Built-in Low / Medium mass-balance fan optimizer (Python + ESPHome parity)
+
+- Add a built-in Low (`290 m³/h`) ↔ Medium (`355 m³/h`) mass-balance fan optimizer directly inside `HapsicController` (replacing the removed log-only shadow apps).
+- Evaluates net house moisture (`absorbable 78%-RH steam − ERV exhaust moisture loss`) using live pre-steam air, room/outdoor moisture, and learned boiler capacity; drops to `Low` when incoming air is warm/dry enough to avoid unnecessary exhaust loss, and steps to `Medium` when `Low` is duct-choked (with `0.15 lb/h` hysteresis and a 15-minute minimum dwell).
+- Never escalates to `High` (`555 m³/h`) for humidification; stands down immediately during Boost, Bathroom Switch, Away, High, Auto, unbalanced flow, open bypass, occupancy boosts, non-cruise states, or active duct recovery. Caps steam to `3.5 V` on a Medium → Low downshift when duct RH is already `≥ 76%`.
+- Native C++ firmware implements identical mass-balance math directly from local CAN-bus Zehnder PDOs (zero Home Assistant dependency) with a `set_fan_speed_callback(...)` hook for standalone CAN actuation.
+- Publishes additive `fan_optimizer` fields (`enabled`, `recommended`, `net_low_lb_h`, `net_medium_lb_h`, `reason`) in `hapsic/telemetry/state`.
+
+### Developer tooling & CI
+
+- Accelerate local presubmit (`run_presubmit.sh` / pre-push hook) from ~7–9 min to ~45 s by running independent validation groups (`pytest`, `scenarios`, `desk`, `production`) in parallel, reusing incremental ESPHome build trees locally while still discarding stale `firmware.*` binaries before every compile, and caching the native ASAN/UBSAN adapter binary once per `pytest` session (`CI=true` and `--clean` preserve full `esphome clean` rebuilds).
+
+### AppDaemon upgrade
+
+- Ensure your Zehnder ComfoAir Q `Medium` fan preset is tuned to ~`355 m³/h` (with `Low` at ~`290 m³/h`).
+- Copy `apps/hapsic-controller/hapsic_controller.py` to `/homeassistant/appdaemon/apps/hapsic/hapsic_controller.py` and restart AppDaemon.
+- Set `fan_optimizer: false` in `apps.yaml` at any time to revert to manual fan speed without changing steam control.
+- Release scope is AppDaemon. Keep physical PLC steam output disabled pending hardware qualification.
+
 ## [v2.12.0] — 2026-12-23
 
 ### Adaptive anti-cycling & duct recovery (Python + ESPHome parity)
