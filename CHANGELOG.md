@@ -3,6 +3,13 @@
 All notable changes to the HAPSIC Controller are documented here.
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Duct recovery & hygiene
+
+- Fix a rapid-restart bug in `MINIMUM_FIRE` across both Python and C++ firmware: when a firing minimum-fire trial stops due to demand loss, interlock, stale input, or an invalid ceiling, recovery now re-enters `DRYING` (300 s cooldown plus fresh 60 s < 80% RH qualification) instead of leaving `MINIMUM_FIRE` open for an immediate next-tick restart.
+- Move the ESPHome fallback AP password from tracked YAML literals to `!secret fallback_ap_password` and ignore private local `.codex-attachments/` and `tasks/` directories in `.gitignore`.
+
 ## [v2.11.0] — 2026-12-17
 
 ### Mission Control

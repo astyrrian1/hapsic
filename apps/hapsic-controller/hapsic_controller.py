@@ -1227,6 +1227,13 @@ class DuctRecovery:
             if math.isfinite(flow) and flow >= 20:
                 self.reference = flow
             self.deadline = now + 300
+        elif self.state == "MINIMUM_FIRE" and was_firing and interrupted:
+            # A firing minimum-fire trial that stops must re-enter DRYING rather than leaving
+            # MINIMUM_FIRE open for an immediate next-tick restart without cooldown or dry RH.
+            self.state = "DRYING"
+            self.reference = 0.0
+            self.deadline = max(self.deadline, now + 300)
+            self.dry_since = self.run_since = self.lifted_run_since = None
 
         def since(start, condition):
             if not condition:

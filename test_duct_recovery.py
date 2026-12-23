@@ -437,3 +437,70 @@ def test_limited_retry_hard_trip_backoff_survives_restart():
         assert restored.cap == 0
     restored.step(3800, 30, 560, 3800, True, True, 9.5, False)
     assert restored.cap == 3.5 and restored.state == "LIMITED_FIRE"
+
+
+def test_minimum_fire_stop_reenters_drying_and_blocks_rapid_restart():
+    guard = DuctRecovery()
+    # Trip at t=0, wait 300s drying with >60s dry RH, enter MINIMUM_FIRE at t=300.
+    guard.step(0, 88, 320, 0, True, True, 9.5, True)
+    for t in range(5, 300, 5):
+        guard.step(t, 70, 320, t, True, True, 9.5, False)
+        assert guard.cap == 0
+    guard.step(300, 70, 320, 300, True, True, 9.5, False)
+    assert guard.state == "MINIMUM_FIRE" and guard.cap == 3.5
+
+    # One tick of firing, then demand drops to False at t=310.
+    guard.step(305, 70, 320, 305, True, True, 9.5, True)
+    assert guard.state == "MINIMUM_FIRE" and guard.cap == 3.5
+    guard.step(310, 70, 320, 310, True, False, 9.5, True)
+    assert guard.state == "DRYING" and guard.cap == 0 and guard.remaining == 300 and guard.reference == 0
+
+    # Immediate demand return 5 seconds later must stay off for full 300s cooldown.
+    for t in range(315, 610, 5):
+        # Interrupt dryness near the end to verify fresh 60s dry qualification is required.
+        rh = 81 if t == 560 else 70
+        guard.step(t, rh, 320, t, True, True, 9.5, False)
+        assert guard.cap == 0
+    # At t=610 timer reaches 0, but dry_since restarted at t=565 (only 45s dry so far).
+    guard.step(610, 70, 320, 610, True, True, 9.5, False)
+    assert guard.state == "DRYING" and guard.reason == "DRY_RH_REQUIRED" and guard.cap == 0
+    for t in range(615, 625, 5):
+        guard.step(t, 70, 320, t, True, True, 9.5, False)
+        assert guard.cap == 0
+    guard.step(625, 70, 320, 625, True, True, 9.5, False)
+    assert guard.state == "MINIMUM_FIRE" and guard.cap == 3.5
+
+
+def test_minimum_fire_interruption_paths_match_native(tmp_path):
+    import subprocess
+
+    root = TRACE.parents[1]
+    binary = tmp_path / "duct-recovery-minfire"
+    subprocess.run(
+        ["c++", "-std=c++17", "-I", str(root), str(root / "tests/duct_recovery_native.cpp"), "-o", str(binary)],
+        check=True,
+    )
+    # Four interruption causes while firing in MINIMUM_FIRE: demand loss, interlock, stale input, NaN ceiling.
+    cases = [
+        ("demand", (310, 70, 320, 310, 1, 0, 9.5, 1), "DRYING_TIMER"),
+        ("interlock", (310, 70, 320, 310, 0, 1, 9.5, 1), "INTERLOCK"),
+        ("stale", (310, 70, 320, float("nan"), 1, 1, 9.5, 1), "STALE_INPUT"),
+        ("nan_ceiling", (310, 70, 320, 310, 1, 1, float("nan"), 1), "DRYING_TIMER"),
+    ]
+    for _, interrupt_row, expected_reason in cases:
+        inputs = [(0, 88, 320, 0, 1, 1, 9.5, 1)]
+        inputs.extend((t, 70, 320, t, 1, 1, 9.5, 0) for t in range(5, 305, 5))
+        inputs.append((305, 70, 320, 305, 1, 1, 9.5, 1))
+        inputs.append(interrupt_row)
+        inputs.append((315, 70, 320, 315, 1, 1, 9.5, 0))
+        data = "".join(" ".join(map(str, row)) + "\n" for row in inputs)
+        rows = subprocess.check_output([str(binary)], text=True, input=data).splitlines()
+        guard = DuctRecovery()
+        for values, output in zip(inputs, rows, strict=True):
+            guard.step(*values)
+            state, reason, cap, remaining, reference = output.split()
+            assert (state, reason) == (guard.state, guard.reason)
+            assert (float(cap), float(remaining), float(reference)) == (guard.cap, guard.remaining, guard.reference)
+        # Check interruption tick and recovery tick.
+        assert rows[-2].split()[:4] == ["DRYING", expected_reason, "0", "300"]
+        assert rows[-1].split()[:4] == ["DRYING", "DRYING_TIMER", "0", "295"]
