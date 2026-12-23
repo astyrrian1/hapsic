@@ -136,6 +136,9 @@ enable_ccache() {
     export CCACHE_DIR="${CCACHE_DIR:-$HOME/.cache/hapsic/ccache}"
     export CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-2G}"
     export CCACHE_COMPILERCHECK=content
+    if [[ "$mode" == --native && -d /usr/lib/ccache ]]; then
+      export PATH="/usr/lib/ccache:$PATH"
+    fi
     if [[ -n ${RUNNER_TEMP:-} ]]; then
       export CCACHE_STATSLOG="$RUNNER_TEMP/hapsic-ccache.log"
       CCACHE_LOG_ENABLED=1
@@ -170,55 +173,14 @@ prepare_firmware_env() {
   fi
 }
 
-run_two_targets() {
-  local name1=$1 fn1=$2 name2=$3 fn2=$4
-  local pio_jobs="${PLATFORMIO_RUN_JOBS:-1}"
-  if [[ -z "${HAPSIC_PRESUBMIT_SERIAL:-}" && -z "${HAPSIC_INNER_SERIAL:-}" && "$pio_jobs" =~ ^[0-9]+$ && "$pio_jobs" -ge 2 ]]; then
-    local half=$(( pio_jobs / 2 ))
-    (( half < 1 )) && half=1
-    local inner_tmp
-    inner_tmp="$(mktemp -d)"
-    echo "=== Building $name1 and $name2 in parallel (jobs=$half each) ==="
-    (
-      export PLATFORMIO_RUN_JOBS="$half"
-      export ESPHOME_DEFAULT_COMPILE_PROCESS_LIMIT="$half"
-      export PLATFORMIO_CACHE_DIR="$inner_tmp/pio-$name1"
-      "$fn1"
-    ) >"$inner_tmp/$name1.log" 2>&1 &
-    local pid1=$!
-    (
-      export PLATFORMIO_RUN_JOBS="$half"
-      export ESPHOME_DEFAULT_COMPILE_PROCESS_LIMIT="$half"
-      export PLATFORMIO_CACHE_DIR="$inner_tmp/pio-$name2"
-      "$fn2"
-    ) >"$inner_tmp/$name2.log" 2>&1 &
-    local pid2=$!
-    local rc1=0 rc2=0
-    wait "$pid1" || rc1=$?
-    wait "$pid2" || rc2=$?
-    echo "--- Firmware target: $name1 (exit $rc1) ---"
-    cat "$inner_tmp/$name1.log"
-    echo "--- Firmware target: $name2 (exit $rc2) ---"
-    cat "$inner_tmp/$name2.log"
-    rm -rf "$inner_tmp"
-    [[ "$rc1" -eq 0 ]] || return "$rc1"
-    [[ "$rc2" -eq 0 ]] || return "$rc2"
-  else
-    "$fn1"
-    "$fn2"
-  fi
-}
-
-build_desk_standard() {
+run_desk_firmware() {
   if [[ "$clean_firmware" -eq 1 ]]; then
     esphome clean stamplc_desk.yaml
   else
     discard_firmware_binaries ".esphome/build/hapsic-desk"
   fi
   esphome compile stamplc_desk.yaml
-}
 
-build_desk_diagnostics() {
   if [[ "$clean_firmware" -eq 1 ]]; then
     esphome clean stamplc_desk_diagnostics.yaml
   else
@@ -227,25 +189,14 @@ build_desk_diagnostics() {
   esphome compile stamplc_desk_diagnostics.yaml
 }
 
-build_prod_diagnostics() {
+run_production_firmware() {
   if [[ "$clean_firmware" -eq 1 ]]; then
     esphome clean stamplc_diagnostics.yaml
   else
     discard_firmware_binaries ".esphome/.esphome/build/hapsic-production-diagnostics" ".esphome/build/hapsic-production-diagnostics"
   fi
   esphome compile stamplc_diagnostics.yaml
-}
-
-build_prod_standard() {
   bash verify.sh
-}
-
-run_desk_firmware() {
-  run_two_targets "desk" build_desk_standard "desk-diagnostics" build_desk_diagnostics
-}
-
-run_production_firmware() {
-  run_two_targets "production-diagnostics" build_prod_diagnostics "production" build_prod_standard
 }
 
 # Run fast lint synchronously so syntax/format errors fail immediately.
@@ -299,7 +250,6 @@ if [[ "$use_parallel" -eq 1 && ${#jobs[@]} -gt 1 ]]; then
         ;;
       desk)
         (
-          export HAPSIC_INNER_SERIAL=1
           if [[ "$clean_firmware" -eq 1 ]]; then
             export PLATFORMIO_CACHE_DIR="$JOB_TMP/pio-cache-desk"
           fi
@@ -308,7 +258,6 @@ if [[ "$use_parallel" -eq 1 && ${#jobs[@]} -gt 1 ]]; then
         ;;
       production)
         (
-          export HAPSIC_INNER_SERIAL=1
           if [[ "$clean_firmware" -eq 1 ]]; then
             export PLATFORMIO_CACHE_DIR="$JOB_TMP/pio-cache-production"
           fi

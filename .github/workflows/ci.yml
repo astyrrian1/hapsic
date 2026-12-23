@@ -52,7 +52,7 @@ jobs:
         target: [desk, production]
     # Fork PRs always use hosted Ubuntu. The original VM remains a fallback.
     runs-on: ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && '["ubuntu-24.04"]' || vars.HAPSIC_HALO_BUILDS == 'true' && '["self-hosted","Linux","X64","hapsic","hapsic-build"]' || '["self-hosted","Linux","X64","halo-ci","hapsic"]') }}
-    timeout-minutes: 25
+    timeout-minutes: 15
     env:
       CCACHE_MAXSIZE: 3G
       ESPHOME_DEFAULT_COMPILE_PROCESS_LIMIT: "${{ vars.HAPSIC_HALO_BUILDS == 'true' && github.event.pull_request.head.repo.fork != true && '4' || '1' }}"

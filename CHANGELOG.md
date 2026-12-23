@@ -11,7 +11,7 @@ Versions follow [Semantic Versioning](https://semver.org/).
 - Wire `MoistureForecast.observe()` to dynamically adopt live `physics.leakage_m3_h` and `physics.leakage_source` from control telemetry (unless pinned in config), and expose exact additive `erv_loss_kg_h` + `leak_loss_kg_h` breakdowns (including live air-exchange demand during the 5-minute post-shift collection window).
 - Publish 5-minute rolling smoothed physics telemetry (`flux_net_avg`, `loss_vent_avg`, `loss_infil_avg`, `effective_steam_avg`, `leakage_m3_h`, `leakage_source`, `leakage_windows`) alongside instantaneous parity fields (and matching `loss_infil`, `effective_steam_lbs_hr`, `leakage_m3_h`, `leakage_windows` in C++).
 - Upgrade Mission Control **Time to target** and **Mass Balance Tracker** cards so both display the exact same rolling measured delivery, ERV exhaust loss, dynamic envelope leakage (`XX m³/h · adaptive/prior`), net moisture rate, and target margin — with a live countdown during 5-minute collection windows and zero refill-dip flicker.
-- Optimize GitHub CI speed & reliability: enable `ccache` for `--native` (`tests_scenarios.yaml` and native pytest adapter), run each firmware job's two ESP32 images in parallel on multi-core Halo workers (`2 + 2` jobs with isolated PlatformIO caches), and tighten firmware job timeout from 90 min to 25 min.
+- Optimize GitHub CI speed & reliability: enable `ccache` (including `/usr/lib/ccache` PATH wrapper) for `--native` (`tests_scenarios.yaml` and native pytest compiles), keep single-image serial builds inside each 3 GB / 384-PID Halo container to prevent `cmake` deadlocks, and tighten firmware job timeout from 90 min to 15 min.
 
 ## [v2.14.0] — 2026-12-23
 
