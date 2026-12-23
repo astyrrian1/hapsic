@@ -185,7 +185,8 @@ def test_learning_helper_has_capacity_and_restores_previous_state(name, director
 )
 def test_mission_control_renders_legacy_and_counted_learning_records(record, expected_rates, expected_counts):
     rendered_card = render_boiler_curve(record)
-    for index, band in enumerate(("2-4V", "4-6V", "6-8V", "8-10V")):
+    first_band = "2-4V" if expected_counts is None else "3.5-4V"
+    for index, band in enumerate((first_band, "4-6V", "6-8V", "8-10V")):
         count = "—" if expected_counts is None else str(expected_counts[index])
         assert f"| {band} | {expected_rates[index]:.2f} | {count} |" in rendered_card
     assert "Capacity (lb/hr)" in rendered_card
@@ -198,14 +199,14 @@ def test_mission_control_renders_legacy_and_counted_learning_records(record, exp
 )
 def test_mission_control_falls_back_safely_for_malformed_learning_records(record):
     rendered_card = render_boiler_curve(record)
-    for band in ("2-4V", "4-6V", "6-8V", "8-10V"):
+    for band in ("3.5-4V", "4-6V", "6-8V", "8-10V"):
         assert f"| {band} | 0.00 |" in rendered_card
 
 
 def test_mission_control_handles_malformed_bins_without_template_errors():
     record = '{"v":2,"curve":[null,2,"bad",4],"counts":[1,2,"bad",4]}'
     rendered_card = render_boiler_curve(record)
-    for band, value, count in (("2-4V", "0.00", "1"), ("4-6V", "2.00", "2"),
+    for band, value, count in (("3.5-4V", "0.00", "1"), ("4-6V", "2.00", "2"),
                                ("6-8V", "0.00", "—"), ("8-10V", "4.00", "4")):
         assert f"| {band} | {value} | {count} |" in rendered_card
 

@@ -5,8 +5,12 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-### Duct recovery & hygiene
+### Adaptive anti-cycling & duct recovery (Python + ESPHome parity)
 
+- Fix a live 10-second short-cycling bug in Loop B where Phase 1 cold-start strikes bypassed the 5-minute anti-short-cycle lockout whenever `boil_achieved` remained false after humidity-ceiling curtailment; enforce the 5-minute lockout on all restarts after prior firing and mark `boil_achieved` when an active strike is curtailed at or above 3.5 V.
+- Add a 78% warmed-duct RH target cap during normal boiled cruise, 15-second predictive RH voltage taper with `integrator_b` rebasing, and an 80% early brake at minimum fire when risk reaches 88%.
+- Add an adaptive startup plume saturation screen anchored to learned bin-0 boiler capacity (starting at `max(4.0, 1.4 × bin0)` lb/h instead of a hardcoded `5.25 lb/h` constant), stepping up `+0.5 lb/h` (to 5.25) on early wet aborts and relaxing `-0.25 lb/h` after 5-minute clean runs.
+- Anchor the first learned boiler curve band at 3.5 V across Python, C++ firmware, and Mission Control (`3.5-4V` label for v2 records, with mapping guards).
 - Fix a rapid-restart bug in `MINIMUM_FIRE` across both Python and C++ firmware: when a firing minimum-fire trial stops due to demand loss, interlock, stale input, or an invalid ceiling, recovery now re-enters `DRYING` (300 s cooldown plus fresh 60 s < 80% RH qualification) instead of leaving `MINIMUM_FIRE` open for an immediate next-tick restart.
 - Move the ESPHome fallback AP password from tracked YAML literals to `!secret fallback_ap_password` and ignore private local `.codex-attachments/` and `tasks/` directories in `.gitignore`.
 

@@ -282,9 +282,11 @@ void HapsicController::update() {
     execute_loop_b();
   } else {
     steam_voltage_ = 0.0f;
+    last_raw_duct_rh_ = NAN;
   }
 
   apply_recovery(fsm_state_ == ACTIVE_CRUISE || fsm_state_ == ACTIVE_TURBO || fsm_state_ == TURBO_PENDING);
+  update_anti_cycle_state(recovery_firing_);
   write_output();
   run_diagnostics();
   update_economy_advisory();
@@ -866,6 +868,50 @@ void HapsicController::execute_loop_a() {
 // LOOP B — TACTICIAN (every tick)
 // =============================================================================
 
+float HapsicController::baseline_startup_pulse() const {
+  if (boiler_curve_counts_[0] >= BOILER_CURVE_MIN_SAMPLES && boiler_curve_[0] > 0.0f) {
+    return std::min(4.6f, std::max(4.0f, boiler_curve_[0] * 1.4f));
+  }
+  return 4.0f;
+}
+
+bool HapsicController::startup_plume_saturates() const {
+  if (!std::isfinite(supply_flow_) || supply_flow_ < 20.0f || !std::isfinite(supply_t_) || !std::isfinite(supply_w_))
+    return false;
+  const double pulse = std::max(baseline_startup_pulse(), startup_pulse_lb_h_);
+  const double temp_c = static_cast<double>(supply_t_) - 0.25;
+  const double sat_vp = 0.61121 * std::exp(17.625 * temp_c / (temp_c + 243.04));
+  if (sat_vp <= 0.0)
+    return false;
+  const double w_kg_kg =
+      static_cast<double>(supply_w_) / 1000.0 + pulse * 0.45359237 / (1.041 * static_cast<double>(supply_flow_));
+  const double vapor_p = static_cast<double>(P_ATM) * w_kg_kg / (0.62198 + w_kg_kg);
+  return (100.0 * vapor_p / sat_vp) >= 100.0;
+}
+
+void HapsicController::update_anti_cycle_state(bool was_firing) {
+  const float baseline = baseline_startup_pulse();
+  float pulse = std::max(baseline, startup_pulse_lb_h_);
+  if (steam_voltage_ >= SOLENOID_MIN) {
+    ever_fired_ = true;
+    anti_cycle_run_ticks_++;
+    if (anti_cycle_run_ticks_ == 60) {
+      pulse = std::max(baseline, pulse - 0.25f);
+    }
+  } else {
+    if (was_firing) {
+      const float raw_rh = std::isfinite(raw_duct_rh_) ? raw_duct_rh_ : duct_rh_;
+      const bool early_wet_stop =
+          anti_cycle_braked_ || (anti_cycle_run_ticks_ < 36 && std::isfinite(raw_rh) && raw_rh >= 80.0f);
+      if (early_wet_stop) {
+        pulse = std::min(5.25f, pulse + 0.50f);
+      }
+    }
+    anti_cycle_run_ticks_ = 0;
+  }
+  startup_pulse_lb_h_ = pulse;
+}
+
 void HapsicController::execute_loop_b() {
   float KP_B = 0.1f;
   float KI_B = 0.02f;
@@ -880,8 +926,22 @@ void HapsicController::execute_loop_b() {
     boil_achieved_ = false;
   }
 
+  const float prev_voltage = steam_voltage_;
+  const float pre_integrator_b = integrator_b_;
+  const bool pre_stasis = stasis_active_;
+
+  // Warmed-duct 78% RH cap while boiled and steaming in normal cruise
+  float effective_target_dp = target_duct_dp_;
+  if (fsm_state_ == ACTIVE_CRUISE && recovery_.record.mode == RecoveryMode::NORMAL && boil_achieved_ &&
+      !stasis_active_ && prev_voltage >= SOLENOID_MIN && std::isfinite(ema_duct_temp_)) {
+    auto cap_psych = MagnusTetens::calculate(ema_duct_temp_, 78.0f, P_ATM);
+    if (cap_psych.is_valid) {
+      effective_target_dp = std::min(effective_target_dp, cap_psych.dew_point_c);
+    }
+  }
+
   // Feed-Forward — compute moisture demand then invert learned boiler curve
-  float target_w = MagnusTetens::target_w_from_dp(target_duct_dp_, P_ATM);
+  float target_w = MagnusTetens::target_w_from_dp(effective_target_dp, P_ATM);
   float w_req = std::max(0.0f, target_w - supply_w_);
   // Imperial path (parity with Python): CFM * 60 * RHO_IMP = lbs/hr dry air
   float cfm = supply_flow_ * 0.5886f;
@@ -892,7 +952,7 @@ void HapsicController::execute_loop_b() {
   v_ff_ = voltage_for_steam_rate(lbs_hr_req);
 
   // Error & Deadband
-  float error = target_duct_dp_ - duct_dp_;
+  float error = effective_target_dp - duct_dp_;
   if (std::abs(error) < DEADBAND)
     error = 0.0f;
 
@@ -917,19 +977,37 @@ void HapsicController::execute_loop_b() {
 
   float quantized_target = roundf(ideal_voltage_ * 2.0f) / 2.0f;
   recovery_demand_ = ideal_voltage_ >= 3.5f;
-  if (recovery_.record.mode != RecoveryMode::NORMAL)
+  if (recovery_.record.mode != RecoveryMode::NORMAL) {
+    anti_cycle_braked_ = false;
     return;
+  }
 
-  float next_voltage = 0.0f;
+  float next_voltage = prev_voltage;
+  bool shattered_this_tick = false;
+  bool anti_short_cycle_active = false;
   active_limit_ = "NONE";
 
-  // 3. Phase 1 (Cold Start Strike)
-  if (!boil_achieved_ && steam_voltage_ == 0.0f && quantized_target >= 3.5f) {
-    next_voltage = 9.5f;
-    stasis_active_ = true;
-    stasis_timer_sec_ = 180;
-    upward_rate_ticks_ = 0;
-    downward_rate_ticks_ = 0;
+  // 3. Universal 5-minute ASCT lockout after any prior firing + Phase 1/2/3 sequencer
+  if (prev_voltage == 0.0f && quantized_target >= 3.5f) {
+    if (ever_fired_ && zero_volt_ticks_ < 60) {
+      anti_short_cycle_active = true;
+      next_voltage = 0.0f;
+      active_limit_ = "ASCT_LOCKOUT";
+    } else if (!boil_achieved_) {
+      next_voltage = 9.5f;
+      stasis_active_ = true;
+      stasis_timer_sec_ = 180;
+      upward_rate_ticks_ = 0;
+      downward_rate_ticks_ = 0;
+    } else if (zero_volt_ticks_ >= 60) {
+      next_voltage = 3.5f;  // Min-Fire Bypass
+      upward_rate_ticks_ = 0;
+      downward_rate_ticks_ = 0;
+    } else {
+      anti_short_cycle_active = true;
+      next_voltage = 0.0f;
+      active_limit_ = "ASCT_LOCKOUT";
+    }
   }
   // 4. Phase 2 (Dynamic Shatter)
   else if (stasis_active_) {
@@ -942,96 +1020,123 @@ void HapsicController::execute_loop_b() {
       integrator_b_ = std::max(0.0f, (9.5f - v_ff_ - p_term) / KI_B);
       stasis_active_ = false;
       boil_achieved_ = true;
-      next_voltage = ideal_voltage_;
+      shattered_this_tick = true;
+      next_voltage = 9.5f;
       active_limit_ = "STASIS_SHATTER";
     } else {
       active_limit_ = "STASIS_LOCK";
     }
   }
-  // 5. Phase 3 (Glide-Path Modulation)
-  else {
-    if (steam_voltage_ == 0.0f && quantized_target >= 3.5f) {
-      next_voltage = 3.5f;  // Min-Fire Bypass
-    } else {
-      next_voltage = ideal_voltage_;
-    }
-  }
-
-  // Safety Ceiling & Limits
-  ceiling_volts_ = 9.5f - ((duct_rh_ - 82.0f) * 1.6f);
-  if (ceiling_volts_ > 9.5f)
-    ceiling_volts_ = 9.5f;
-  if (ceiling_volts_ < 0.0f)
-    ceiling_volts_ = 0.0f;
-
-  // Apply clamps on Next_Voltage
-  if (!stasis_active_) {
-    if (next_voltage > ceiling_volts_) {
-      next_voltage = ceiling_volts_;
-      active_limit_ = "SAFETY_CEILING";
-    }
-    if (next_voltage < SOLENOID_MIN && next_voltage > 0.0f) {
-      next_voltage = 0.0f;
-      active_limit_ = "MIN_FIRE_DEADZONE";
-    }
-    if (next_voltage > 9.5f) {
-      next_voltage = 9.5f;
-      active_limit_ = "MAX_HW_CLAMP";
-    }
-
-    // Asymmetric Slew Limits (tick-counter approach matching Python)
-    // +0.5V per 60s (12 ticks), -0.5V per 30s (6 ticks)
-    if (quantized_target > steam_voltage_) {
+  // 5. Phase 3 (Glide-Path Asymmetric Slew)
+  else if (quantized_target != prev_voltage) {
+    if (quantized_target > prev_voltage) {
       downward_rate_ticks_ = 0;
       upward_rate_ticks_++;
       if (upward_rate_ticks_ >= 12) {
-        next_voltage = steam_voltage_ + 0.5f;
+        next_voltage = prev_voltage + 0.5f;
         upward_rate_ticks_ = 0;
-        active_limit_ = "UP_SLEW";
-      } else {
-        next_voltage = steam_voltage_;
-        active_limit_ = "UP_SLEW";
       }
-    } else if (quantized_target < steam_voltage_) {
+      active_limit_ = "UP_SLEW";
+    } else {
       upward_rate_ticks_ = 0;
       downward_rate_ticks_++;
       if (downward_rate_ticks_ >= 6) {
-        next_voltage = steam_voltage_ - 0.5f;
+        next_voltage = prev_voltage - 0.5f;
         downward_rate_ticks_ = 0;
-        active_limit_ = "DOWN_SLEW";
-      } else {
-        next_voltage = steam_voltage_;
-        active_limit_ = "DOWN_SLEW";
       }
-    } else {
-      upward_rate_ticks_ = 0;
-      downward_rate_ticks_ = 0;
+      active_limit_ = "DOWN_SLEW";
     }
-  }
-
-  // Slew steps can cross the limits applied above. Enforce the existing
-  // actuator envelope after the last voltage modification (as in the twin).
-  float before_final_limits = next_voltage;
-  next_voltage = std::clamp(next_voltage, 0.0f, 9.5f);
-  if (!stasis_active_) {
-    next_voltage = std::min(next_voltage, ceiling_volts_);
-    if (next_voltage > 0 && next_voltage < SOLENOID_MIN)
-      next_voltage = 0;
-  }
-  if (next_voltage != before_final_limits)
-    active_limit_ = "FINAL_SAFETY_CLAMP";
-
-  // Universal Directional Freezing Rule
-  if (next_voltage < ideal_voltage_ && error > 0) {
-    if (next_voltage == 0.0f) {
-      integrator_b_ += error;  // Escape min-fire
-    } else {
-      // Freeze
-    }
-  } else if (next_voltage > ideal_voltage_ && error < 0) {
-    // Freeze
   } else {
-    integrator_b_ += error;
+    upward_rate_ticks_ = 0;
+    downward_rate_ticks_ = 0;
+  }
+
+  // Safety Ceiling & Minimum-Fire Clamps (parity with Python, including stasis curtailment)
+  ceiling_volts_ = std::clamp(9.5f - ((duct_rh_ - 82.0f) * 1.6f), 0.0f, 9.5f);
+  if (next_voltage > ceiling_volts_) {
+    next_voltage = ceiling_volts_;
+    active_limit_ = "SAFETY_CEILING";
+    if (stasis_active_) {
+      stasis_active_ = false;
+      stasis_timer_sec_ = 0;
+      if (next_voltage >= SOLENOID_MIN)
+        boil_achieved_ = true;
+    }
+  }
+  if (next_voltage > 0.0f && next_voltage < SOLENOID_MIN) {
+    next_voltage = 0.0f;
+    stasis_active_ = false;
+    stasis_timer_sec_ = 0;
+    active_limit_ = "MIN_FIRE_DEADZONE";
+  }
+  next_voltage = std::clamp(next_voltage, 0.0f, 9.5f);
+
+  // 15-second predictive RH taper and 80% early brake at minimum fire
+  const float raw_rh = std::isfinite(raw_duct_rh_) ? raw_duct_rh_ : duct_rh_;
+  float projected_rh = raw_rh;
+  if (std::isfinite(last_raw_duct_rh_) && dt_ > 0.0f && dt_ <= 10.0f) {
+    projected_rh = std::min(100.0f, raw_rh + 15.0f * std::max(0.0f, raw_rh - last_raw_duct_rh_) / dt_);
+  }
+  last_raw_duct_rh_ = raw_rh;
+
+  bool taper_clamped = false;
+  anti_cycle_braked_ = false;
+  if (prev_voltage >= SOLENOID_MIN && next_voltage > 0.0f) {
+    const float risk = std::max(duct_rh_, projected_rh);
+    float taper_limit = std::max(SOLENOID_MIN, 9.5f - std::max(0.0f, risk - 76.0f));
+    if (risk >= 78.0f)
+      taper_limit = std::min(taper_limit, prev_voltage);
+    if (raw_rh >= 80.0f && risk >= 88.0f && prev_voltage <= SOLENOID_MIN) {
+      taper_limit = 0.0f;
+      anti_cycle_braked_ = true;
+    }
+    if (next_voltage > taper_limit) {
+      next_voltage = taper_limit;
+      upward_rate_ticks_ = 0;
+      taper_clamped = true;
+      active_limit_ = anti_cycle_braked_ ? "EARLY_BRAKE" : "RH_TAPER";
+      if (stasis_active_ || pre_stasis) {
+        stasis_active_ = false;
+        stasis_timer_sec_ = 0;
+        if (taper_limit >= SOLENOID_MIN)
+          boil_achieved_ = true;
+      }
+    }
+  }
+
+  // Adaptive startup plume screen on restarts after any prior firing
+  bool startup_screen_blocked = false;
+  if (ever_fired_ && prev_voltage < SOLENOID_MIN && next_voltage >= SOLENOID_MIN) {
+    if (startup_plume_saturates()) {
+      next_voltage = 0.0f;
+      stasis_active_ = false;
+      stasis_timer_sec_ = 0;
+      startup_screen_blocked = true;
+      active_limit_ = "STARTUP_SCREEN";
+    }
+  }
+
+  // Universal Directional Freezing Rule & Taper Integrator Rebasing
+  if (anti_short_cycle_active || startup_screen_blocked) {
+    integrator_b_ = pre_integrator_b;
+  } else if (!stasis_active_ && !shattered_this_tick) {
+    if (next_voltage < ideal_voltage_ && error > 0) {
+      if (next_voltage == 0.0f) {
+        integrator_b_ += error;  // Escape min-fire
+      }
+    } else if (next_voltage > ideal_voltage_ && error < 0) {
+      // Freeze
+    } else {
+      integrator_b_ += error;
+    }
+  }
+
+  if (taper_clamped) {
+    integrator_b_ = std::min(integrator_b_, pre_integrator_b);
+    if (next_voltage >= SOLENOID_MIN) {
+      const float max_i = std::max(0.0f, (next_voltage - v_ff_ - p_term) / KI_B);
+      integrator_b_ = std::min(integrator_b_, max_i);
+    }
   }
 
   steam_voltage_ = next_voltage;
@@ -1078,12 +1183,19 @@ void HapsicController::apply_recovery(bool enabled) {
   auto rh = sensor_value(duct_rh_sensor_);
   auto flow = sensor_value(supply_flow_sensor_);
   double report = std::isfinite(rh_report_) && std::isfinite(flow_report_) ? std::min(rh_report_, flow_report_) : NAN;
-  recovery_.step(esp_timer_get_time() / 1e6, rh, flow, report, enabled, recovery_demand_, 9.5f - (duct_rh_ - 82) * 1.6f,
+  bool recovery_demand = recovery_demand_;
+  if (ever_fired_ && !recovery_firing_ && recovery_demand &&
+      (recovery_.record.mode == RecoveryMode::DRYING || recovery_.record.mode == RecoveryMode::AIRFLOW_HOLD ||
+       recovery_.record.mode == RecoveryMode::RETRY_BACKOFF) &&
+      recovery_.remaining <= 0 && startup_plume_saturates()) {
+    recovery_demand = false;
+  }
+  recovery_.step(esp_timer_get_time() / 1e6, rh, flow, report, enabled, recovery_demand, 9.5f - (duct_rh_ - 82) * 1.6f,
                  recovery_firing_);
   if (previous != RecoveryMode::NORMAL || recovery_.record.mode != RecoveryMode::NORMAL) {
     stasis_active_ = false;
     stasis_timer_sec_ = upward_rate_ticks_ = downward_rate_ticks_ = 0;
-    steam_voltage_ = enabled && recovery_demand_ ? recovery_.cap : 0;
+    steam_voltage_ = enabled && recovery_demand ? recovery_.cap : 0;
   }
   const auto &record = recovery_.record;
   if (!recovery_error_ && (saved_recovery_.mode != record.mode || saved_recovery_.reference != record.reference)) {
@@ -1281,10 +1393,11 @@ void HapsicController::update_economy_advisory() {
 // =============================================================================
 
 int HapsicController::boiler_curve_bin_idx(float voltage) {
-  if (voltage < BOILER_CURVE_V_MIN)
-    return -1;
-  int idx = static_cast<int>((voltage - BOILER_CURVE_V_MIN) / BOILER_CURVE_V_STEP);
-  return std::min(idx, BOILER_CURVE_BINS - 1);
+  for (int i = BOILER_CURVE_BINS - 1; i >= 0; --i) {
+    if (voltage >= BOILER_CURVE_BANDS[i].lower_v)
+      return i;
+  }
+  return -1;
 }
 
 float HapsicController::voltage_for_steam_rate(float target_lbs_hr) {
@@ -1309,7 +1422,7 @@ float HapsicController::voltage_for_steam_rate(float target_lbs_hr) {
     if (boiler_curve_[i] <= 0.0f)
       continue;
 
-    float bin_mid_v = BOILER_CURVE_V_MIN + (i + 0.5f) * BOILER_CURVE_V_STEP;
+    float anchor_v = BOILER_CURVE_BANDS[i].anchor_v;
 
     if (boiler_curve_[i] >= target_lbs_hr) {
       float prev_rate = 0.0f;
@@ -1317,17 +1430,17 @@ float HapsicController::voltage_for_steam_rate(float target_lbs_hr) {
       for (int j = i - 1; j >= 0; j--) {
         if (boiler_curve_counts_[j] >= BOILER_CURVE_MIN_SAMPLES && boiler_curve_[j] > 0.0f) {
           prev_rate = boiler_curve_[j];
-          prev_v = BOILER_CURVE_V_MIN + (j + 0.5f) * BOILER_CURVE_V_STEP;
+          prev_v = BOILER_CURVE_BANDS[j].anchor_v;
           break;
         }
       }
 
       if (boiler_curve_[i] == prev_rate) {
-        return std::min(9.5f, bin_mid_v);
+        return anchor_v;
       }
 
       float frac = (target_lbs_hr - prev_rate) / (boiler_curve_[i] - prev_rate);
-      return std::min(9.5f, prev_v + frac * (bin_mid_v - prev_v));
+      return std::min(9.5f, prev_v + frac * (anchor_v - prev_v));
     }
   }
 

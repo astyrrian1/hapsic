@@ -1621,6 +1621,11 @@ class HapsicController(hass.Hass):
         self.downward_rate_ticks = 0
         self.boil_achieved = False
         self.zero_volt_ticks = 0
+        self.ever_fired = False
+        self.last_raw_duct_rh = math.nan
+        self.anti_cycle_run_ticks = 0
+        self.anti_cycle_braked = False
+        self.startup_pulse_lb_h = 4.0
 
         # --- SCADA & Diagnostics Memory ---
         self.active_cruise_ticks = 0
@@ -1655,11 +1660,8 @@ class HapsicController(hass.Hass):
         self.chi_alpha = 0.00006
 
         # --- Online Boiler Characterization Curve ---
-        # 4 voltage bins: [2-4V), [4-6V), [6-8V), [8-10V]
         # Each stores EMA of measured steam delivery in lbs/hr
-        self.BOILER_CURVE_BINS = 4
-        self.BOILER_CURVE_V_MIN = 2.0     # Ignore sub-2V (no meaningful steam)
-        self.BOILER_CURVE_V_STEP = 2.0    # 2V per bin
+        self.BOILER_CURVE_BINS = len(self.BOILER_CURVE_BANDS)
         self.BOILER_CURVE_MIN_SAMPLES = 50  # Gate: don't use until 50 data points
         self.boiler_curve_alpha = 0.002   # ~6 min half-life at 5s ticks
         self.boiler_curve_counts = [0] * self.BOILER_CURVE_BINS
@@ -2268,12 +2270,22 @@ class HapsicController(hass.Hass):
                 report = min(rh_time, flow_time)
         previous, previous_flow = guard.state, guard.reference
         ceiling = 9.5 - (getattr(self, "duct_rh", math.nan) - 82) * 1.6
-        guard.step(now, rh, flow, report, enabled, self.recovery_demand, ceiling, self.recovery_firing)
+        recovery_demand = self.recovery_demand
+        if (
+            getattr(self, "ever_fired", False)
+            and not self.recovery_firing
+            and recovery_demand
+            and guard.state in ("DRYING", "AIRFLOW_HOLD", "RETRY_BACKOFF")
+            and guard.remaining <= 0
+            and self._startup_plume_saturates()
+        ):
+            recovery_demand = False
+        guard.step(now, rh, flow, report, enabled, recovery_demand, ceiling, self.recovery_firing)
         guarded = previous != "NORMAL" or guard.state != "NORMAL"
         if guarded:
             self.stasis_active = False
             self.stasis_timer = self.upward_rate_ticks = self.downward_rate_ticks = 0
-            self.steam_voltage = guard.cap if enabled and self.recovery_demand else 0.0
+            self.steam_voltage = guard.cap if enabled and recovery_demand else 0.0
         key = (guard.state, guard.reference)
         if key != self.recovery_saved and not self.recovery_error:
             # De-energize before synchronous checkpoint I/O on a trip.
@@ -2418,8 +2430,10 @@ class HapsicController(hass.Hass):
             self.upward_rate_ticks = 0
             self.downward_rate_ticks = 0
             self.boil_achieved = False
+            self.last_raw_duct_rh = math.nan
 
         self._apply_recovery(self.fsm_state in ("ACTIVE_CRUISE", "ACTIVE_TURBO", "TURBO_PENDING"))
+        self._update_anti_cycle_state(self.recovery_firing)
 
         self.write_output()
         self.run_diagnostics()
@@ -2612,9 +2626,74 @@ class HapsicController(hass.Hass):
 
         self.target_duct_dp = max(min_clamp, min(max_clamp, output_dp))
 
+    def baseline_startup_pulse(self):
+        """Calibrated 3.5 V startup plume baseline (lb/h) anchored to learned bin 0."""
+        counts = getattr(self, "boiler_curve_counts", None)
+        curve = getattr(self, "boiler_curve", None)
+        min_samples = getattr(self, "BOILER_CURVE_MIN_SAMPLES", 50)
+        if counts and curve and counts[0] >= min_samples and curve[0] > 0:
+            return min(4.6, max(4.0, curve[0] * 1.4))
+        return 4.0
+
+    def _startup_plume_saturates(self):
+        """Return True if an unheated startup plume at current inlet air would reach >=100% RH."""
+        flow = getattr(self, "supply_flow", math.nan)
+        supply_t = getattr(self, "supply_t", math.nan)
+        supply_w = getattr(self, "supply_w", math.nan)
+        if not (math.isfinite(flow) and flow >= 20.0 and math.isfinite(supply_t) and math.isfinite(supply_w)):
+            return False
+        pulse = max(self.baseline_startup_pulse(), getattr(self, "startup_pulse_lb_h", 4.0))
+        temp_c = (supply_t - 32.0) * 5.0 / 9.0 - 0.25
+        sat_vp = self.get_saturation_vapor_pressure(temp_c)
+        if sat_vp <= 0:
+            return False
+        w_kg_kg = supply_w / 7000.0 + pulse * 0.45359237 / (1.041 * flow)
+        vapor_p = self.P_ATM * w_kg_kg / (0.62198 + w_kg_kg)
+        return (100.0 * vapor_p / sat_vp) >= 100.0
+
+    def _update_anti_cycle_state(self, was_firing):
+        """Adapt startup plume estimate from observed early-brake/wet stops vs clean sustained runs."""
+        baseline = self.baseline_startup_pulse()
+        pulse = max(baseline, getattr(self, "startup_pulse_lb_h", baseline))
+        if self.steam_voltage >= 3.5:
+            self.ever_fired = True
+            self.anti_cycle_run_ticks = getattr(self, "anti_cycle_run_ticks", 0) + 1
+            if self.anti_cycle_run_ticks == 60:
+                pulse = max(baseline, pulse - 0.25)
+        else:
+            if was_firing:
+                raw_rh = getattr(self, "raw_duct_rh", getattr(self, "duct_rh", 0.0))
+                early_wet_stop = getattr(self, "anti_cycle_braked", False) or (
+                    getattr(self, "anti_cycle_run_ticks", 0) < 36
+                    and math.isfinite(raw_rh)
+                    and raw_rh >= 80.0
+                )
+                if early_wet_stop:
+                    pulse = min(5.25, pulse + 0.50)
+            self.anti_cycle_run_ticks = 0
+        self.startup_pulse_lb_h = pulse
+
     def execute_loop_b(self):
-        # 1. Calculate Psychrometrics & V_FF
-        target_c = (self.target_duct_dp - 32) * 5/9
+        # 1. Calculate Psychrometrics & V_FF (with 78% warmed-duct RH cap in normal boiled cruise)
+        effective_target_dp = self.target_duct_dp
+        prev_voltage = self.steam_voltage
+        pre_integrator_b = self.integrator_b
+        pre_stasis = self.stasis_active
+        duct_ema_t = getattr(self, "duct_ema_t", None)
+        if (
+            getattr(self, "fsm_state", None) == "ACTIVE_CRUISE"
+            and self.recovery.state == "NORMAL"
+            and self.boil_achieved
+            and not self.stasis_active
+            and prev_voltage >= 3.5
+            and duct_ema_t is not None
+            and math.isfinite(duct_ema_t)
+        ):
+            cap_dp_78 = self.calc_psychrometrics(duct_ema_t, 78.0)[0]
+            if math.isfinite(cap_dp_78):
+                effective_target_dp = min(effective_target_dp, cap_dp_78)
+
+        target_c = (effective_target_dp - 32) * 5 / 9
         target_vp = self.get_saturation_vapor_pressure(target_c)
         target_w = 0.62198 * (target_vp / (self.P_ATM - target_vp)) * 7000.0
 
@@ -2626,7 +2705,7 @@ class HapsicController(hass.Hass):
         v_ff = self.voltage_for_steam_rate(lbs_hr_req)
 
         # 2. Continuous Ideal PID
-        error = self.target_duct_dp - self.duct_dp
+        error = effective_target_dp - self.duct_dp
         if abs(error) < 1.5:
             error = 0.0
 
@@ -2639,23 +2718,37 @@ class HapsicController(hass.Hass):
         quantized_target = round(ideal_voltage * 2.0) / 2.0
         self.recovery_demand = ideal_voltage >= 3.5
         if self.recovery.state != "NORMAL":
+            self.anti_cycle_braked = False
             return
 
-        next_voltage = self.steam_voltage
+        next_voltage = prev_voltage
         shattered_this_tick = False
+        anti_short_cycle_active = False
 
         # =========================================================
         # 4. STATE-BASED GLIDE-PATH BATCH SEQUENCER
         # =========================================================
 
-        # Phase 1: Cold Start Ignition Overdrive (Now strikes at 9.5V)
-        if not self.boil_achieved and self.steam_voltage == 0.0 and quantized_target >= 3.5:
-            next_voltage = 9.5
-            self.stasis_active = True
-            self.stasis_timer = 180
-            self.upward_rate_ticks = 0
-            self.downward_rate_ticks = 0
-
+        # Universal 5-minute ASCT lockout after any prior firing (closes Phase 1 bypass)
+        if prev_voltage == 0.0 and quantized_target >= 3.5:
+            if getattr(self, "ever_fired", False) and self.zero_volt_ticks < 60:
+                anti_short_cycle_active = True
+                next_voltage = 0.0
+            elif not self.boil_achieved:
+                # Phase 1: Cold Start Ignition Overdrive (9.5 V)
+                next_voltage = 9.5
+                self.stasis_active = True
+                self.stasis_timer = 180
+                self.upward_rate_ticks = 0
+                self.downward_rate_ticks = 0
+            elif self.zero_volt_ticks >= 60:
+                # Phase 3 warm restart
+                next_voltage = 3.5
+                self.upward_rate_ticks = 0
+                self.downward_rate_ticks = 0
+            else:
+                anti_short_cycle_active = True
+                next_voltage = 0.0
         # Phase 2: Thermodynamic State Release (Dynamic Stasis Shatter)
         elif self.stasis_active:
             self.stasis_timer -= 1
@@ -2669,45 +2762,35 @@ class HapsicController(hass.Hass):
                 shattered_this_tick = True
                 # BUMPLESS HANDOFF PRIME: Seed the PID instantly using the new 9.5V reality
                 self.integrator_b = max(0.0, (9.5 - v_ff - (Kp_b * error)) / Ki_b)
-
         # Phase 3: Glide-Path Asymmetric Limiting (Modulation Phase)
-        anti_short_cycle_active = False
-
-        if not self.stasis_active and not shattered_this_tick:
-            if self.steam_voltage == 0.0 and quantized_target >= 3.5:
-                # [NEW] 5-Minute Anti-Short Cycle Lockout (60 ticks)
-                if self.zero_volt_ticks >= 60:
-                    next_voltage = 3.5
+        elif prev_voltage != quantized_target:
+            if quantized_target > prev_voltage:
+                self.downward_rate_ticks = 0
+                self.upward_rate_ticks += 1
+                if self.upward_rate_ticks >= 12:
+                    next_voltage = prev_voltage + 0.5
                     self.upward_rate_ticks = 0
+            elif quantized_target < prev_voltage:
+                self.upward_rate_ticks = 0
+                self.downward_rate_ticks += 1
+                if self.downward_rate_ticks >= 6:
+                    next_voltage = prev_voltage - 0.5
                     self.downward_rate_ticks = 0
-                else:
-                    anti_short_cycle_active = True
-            elif self.steam_voltage != quantized_target:
-                # Asymmetric Slew Limits
-                if quantized_target > self.steam_voltage:
-                    self.downward_rate_ticks = 0
-                    self.upward_rate_ticks += 1
-                    if self.upward_rate_ticks >= 12:
-                        next_voltage = self.steam_voltage + 0.5
-                        self.upward_rate_ticks = 0
-                elif quantized_target < self.steam_voltage:
-                    self.upward_rate_ticks = 0
-                    self.downward_rate_ticks += 1
-                    if self.downward_rate_ticks >= 6:
-                        next_voltage = self.steam_voltage - 0.5
-                        self.downward_rate_ticks = 0
 
         # =========================================================
-        # 5. HARDWARE PROTECTION & UNIVERSAL DIRECTIONAL FREEZING
+        # 5. HARDWARE PROTECTION, PREDICTIVE TAPER & ADAPTIVE SCREEN
         # =========================================================
 
-        # Evaluate Safety Limits (Overwrites Phase 3)
+        # Evaluate Safety Limits
         ceiling_volts = max(0.0, 9.5 - ((self.duct_rh - 82.0) * 1.6))
 
         if next_voltage > ceiling_volts:
             next_voltage = ceiling_volts
-            self.stasis_active = False
-            self.stasis_timer = 0
+            if self.stasis_active:
+                self.stasis_active = False
+                self.stasis_timer = 0
+                if next_voltage >= 3.5:
+                    self.boil_achieved = True
 
         if next_voltage > 0.0 and next_voltage < 3.5:
             next_voltage = 0.0
@@ -2716,20 +2799,64 @@ class HapsicController(hass.Hass):
 
         next_voltage = max(0.0, min(9.5, next_voltage))
 
-        # Universal Directional Freezing Rule (Matrix)
-        if not self.stasis_active and not shattered_this_tick:
-            if anti_short_cycle_active:
-                pass # [NEW] FREEZE to prevent infinite windup during ASCT lockout
-            elif (next_voltage < ideal_voltage) and (error > 0):
+        # 15-second predictive RH taper and 80% early brake at minimum fire
+        raw_rh = getattr(self, "raw_duct_rh", math.nan)
+        if not math.isfinite(raw_rh):
+            raw_rh = self.duct_rh
+        last_raw = getattr(self, "last_raw_duct_rh", math.nan)
+        if math.isfinite(last_raw) and 0 < self.dt <= 10.0:
+            projected_rh = min(100.0, raw_rh + 15.0 * max(0.0, raw_rh - last_raw) / self.dt)
+        else:
+            projected_rh = raw_rh
+        self.last_raw_duct_rh = raw_rh
+
+        taper_clamped = False
+        self.anti_cycle_braked = False
+        if prev_voltage >= 3.5 and next_voltage > 0.0:
+            risk = max(self.duct_rh, projected_rh)
+            taper_limit = max(3.5, 9.5 - max(0.0, risk - 76.0))
+            if risk >= 78.0:
+                taper_limit = min(taper_limit, prev_voltage)
+            if raw_rh >= 80.0 and risk >= 88.0 and prev_voltage <= 3.5:
+                taper_limit = 0.0
+                self.anti_cycle_braked = True
+            if next_voltage > taper_limit:
+                next_voltage = taper_limit
+                self.upward_rate_ticks = 0
+                taper_clamped = True
+                if self.stasis_active or pre_stasis:
+                    self.stasis_active = False
+                    self.stasis_timer = 0
+                    if taper_limit >= 3.5:
+                        self.boil_achieved = True
+
+        # Adaptive startup plume screen on restarts after any prior firing
+        startup_screen_blocked = False
+        if getattr(self, "ever_fired", False) and prev_voltage < 3.5 and next_voltage >= 3.5:
+            if self._startup_plume_saturates():
+                next_voltage = 0.0
+                self.stasis_active = False
+                self.stasis_timer = 0
+                startup_screen_blocked = True
+
+        # Universal Directional Freezing Rule & Taper Integrator Rebasing
+        if anti_short_cycle_active or startup_screen_blocked:
+            self.integrator_b = pre_integrator_b
+        elif not self.stasis_active and not shattered_this_tick:
+            if (next_voltage < ideal_voltage) and (error > 0):
                 if next_voltage == 0.0:
                     # Exception: Allow windup to escape the 3.5V min-fire deadzone
                     self.integrator_b += (error * dt_factor)
-                else:
-                    pass # FREEZE: Prevents positive windup against Ceilings, HW Max, or Up-Slew
             elif (next_voltage > ideal_voltage) and (error < 0):
-                pass # FREEZE: Prevents negative windup against HW Min or Down-Slew
+                pass  # FREEZE: Prevents negative windup against HW Min or Down-Slew
             else:
                 self.integrator_b += (error * dt_factor)
+
+        if taper_clamped:
+            self.integrator_b = min(self.integrator_b, pre_integrator_b)
+            if next_voltage >= 3.5:
+                max_i = max(0.0, (next_voltage - v_ff - (Kp_b * error)) / Ki_b)
+                self.integrator_b = min(self.integrator_b, max_i)
 
         self.steam_voltage = next_voltage
 
@@ -2766,12 +2893,15 @@ class HapsicController(hass.Hass):
     # BOILER CHARACTERIZATION — Online voltage→delivery curve learning
     # =========================================================================
 
+    # (Inclusive lower bound, feed-forward anchor) in volts, in persisted order.
+    BOILER_CURVE_BANDS = ((3.5, 3.5), (4.0, 5.0), (6.0, 7.0), (8.0, 9.0))
+
     def _boiler_curve_bin_idx(self, voltage):
-        """Map a voltage to a boiler curve bin index, or -1 if out of range."""
-        if voltage < self.BOILER_CURVE_V_MIN:
-            return -1
-        idx = int((voltage - self.BOILER_CURVE_V_MIN) / self.BOILER_CURVE_V_STEP)
-        return min(idx, self.BOILER_CURVE_BINS - 1)
+        """Keep the original upper bands and exclude commands below minimum fire."""
+        for i in range(self.BOILER_CURVE_BINS - 1, -1, -1):
+            if voltage >= self.BOILER_CURVE_BANDS[i][0]:
+                return i
+        return -1
 
     def voltage_for_steam_rate(self, target_lbs_hr):
         """Invert the learned boiler curve to find the voltage that produces target_lbs_hr.
@@ -2794,7 +2924,7 @@ class HapsicController(hass.Hass):
             if self.boiler_curve[i] <= 0:
                 continue
 
-            bin_mid_v = self.BOILER_CURVE_V_MIN + (i + 0.5) * self.BOILER_CURVE_V_STEP
+            anchor_v = self.BOILER_CURVE_BANDS[i][1]
 
             if self.boiler_curve[i] >= target_lbs_hr:
                 # Target falls at or below this bin's measured rate
@@ -2805,15 +2935,15 @@ class HapsicController(hass.Hass):
                     if (self.boiler_curve_counts[j] >= self.BOILER_CURVE_MIN_SAMPLES
                             and self.boiler_curve[j] > 0):
                         prev_rate = self.boiler_curve[j]
-                        prev_v = self.BOILER_CURVE_V_MIN + (j + 0.5) * self.BOILER_CURVE_V_STEP
+                        prev_v = self.BOILER_CURVE_BANDS[j][1]
                         break
 
                 if self.boiler_curve[i] == prev_rate:
-                    return min(9.5, bin_mid_v)
+                    return anchor_v
 
                 frac = ((target_lbs_hr - prev_rate)
                         / (self.boiler_curve[i] - prev_rate))
-                return min(9.5, prev_v + frac * (bin_mid_v - prev_v))
+                return min(9.5, prev_v + frac * (anchor_v - prev_v))
 
         # Target exceeds all learned bins — clamp to max
         return 9.5
