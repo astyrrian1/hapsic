@@ -36,3 +36,7 @@ secrets.yaml
 
 # Clangd cache (machine-specific, contains local paths)
 .cache/
+
+# Private operator notes and local attachments (may contain PII)
+.codex-attachments/
+tasks/
