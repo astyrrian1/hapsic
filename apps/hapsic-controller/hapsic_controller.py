@@ -2719,7 +2719,7 @@ class HapsicController(hass.Hass):
         if self.fsm_state != "ACTIVE_CRUISE" or self.recovery.state != "NORMAL":
             self.fan_optimizer_reason = "NOT_CRUISING"
             return
-        if not (0.0 <= getattr(self, "bypass_pct", 100.0) <= 5.0):
+        if not (0.0 <= getattr(self, "bypass_state", 100.0) <= 5.0):
             self.fan_optimizer_reason = "BYPASS_OPEN"
             return
 

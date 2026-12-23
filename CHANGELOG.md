@@ -3,6 +3,12 @@
 All notable changes to the HAPSIC Controller are documented here.
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## [v2.13.1] — 2026-12-23
+
+### Bug fix
+
+- Fix `HapsicController._run_fan_optimizer()` checking `self.bypass_pct` instead of `self.bypass_state`, which caused the Python fan optimizer to report `BYPASS_OPEN` and stand down on every live tick. (C++ firmware already used `this->bypass_pct_`.)
+
 ## [v2.13.0] — 2026-12-23
 
 ### Built-in Low / Medium mass-balance fan optimizer (Python + ESPHome parity)
