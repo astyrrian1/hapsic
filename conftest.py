@@ -12,6 +12,8 @@ This conftest uses importlib to load the .py file directly, so:
 """
 
 import importlib.util
+import json
+import subprocess
 import sys
 import time
 import types
@@ -20,6 +22,47 @@ from pathlib import Path
 import pytest
 
 _REAL_TIME = time.time
+_NATIVE_ADAPTER_BINARY = None
+
+
+def get_native_adapter_runner(tmp_path_factory):
+    """Compile tests/native/adapter.cpp once per pytest session across all importers."""
+    global _NATIVE_ADAPTER_BINARY
+    root = Path(__file__).resolve().parent
+    if _NATIVE_ADAPTER_BINARY is None or not _NATIVE_ADAPTER_BINARY.is_file():
+        build = tmp_path_factory.mktemp("native-firmware")
+        adapter = root / "tests/native/adapter.cpp"
+        assert adapter.is_file(), "actual-source native adapter is not implemented"
+        binary = build / "hapsic-native"
+        subprocess.run(
+            [
+                "c++",
+                "-std=c++17",
+                "-g",
+                "-O1",
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+                "-I",
+                str(root / "tests/native/include"),
+                "-I",
+                str(root),
+                str(adapter),
+                "-o",
+                str(binary),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        _NATIVE_ADAPTER_BINARY = binary
+
+    binary = _NATIVE_ADAPTER_BINARY
+
+    def run(commands):
+        result = subprocess.run([str(binary)], input=commands, text=True, capture_output=True, check=True)
+        return [json.loads(line) for line in result.stdout.splitlines()]
+
+    return run
 
 
 @pytest.fixture(autouse=True)

@@ -207,6 +207,8 @@ class HapsicController : public PollingComponent {
   // Outputs
   void set_steam_dac(output::FloatOutput *o) { steam_dac_ = o; }
   void set_fan_dac(output::FloatOutput *o) { fan_dac_ = o; }
+  void set_fan_speed_callback(std::function<void(const char *)> cb) { fan_speed_callback_ = std::move(cb); }
+  void set_fan_optimizer_enabled(bool enabled) { fan_optimizer_enabled_ = enabled; }
 
   // Text sensors for HA visibility
   void set_fsm_text(text_sensor::TextSensor *s) { fsm_text_ = s; }
@@ -471,6 +473,20 @@ class HapsicController : public PollingComponent {
   float baseline_startup_pulse() const;
   bool startup_plume_saturates() const;
   void update_anti_cycle_state(bool was_firing);
+
+  // Built-in Low(290) <-> Medium(355) mass-balance fan optimizer (HA-independent via CAN PDOs)
+  bool fan_optimizer_enabled_ = true;
+  float fan_low_m3h_ = 290.0f;
+  float fan_medium_m3h_ = 355.0f;
+  float fan_optimizer_margin_lb_h_ = 0.15f;
+  int fan_optimizer_dwell_ticks_ = 180;
+  int fan_optimizer_last_switch_ticks_ = -180;
+  std::string fan_optimizer_recommended_ = "Medium";
+  float fan_net_low_lb_h_ = 0.0f;
+  float fan_net_medium_lb_h_ = 0.0f;
+  std::function<void(const char *)> fan_speed_callback_;
+  std::string evaluate_optimal_fan_speed(const std::string &current_speed);
+  void run_fan_optimizer();
 
   // NVS persistence
   ESPPreferenceObject pref_, recovery_pref_;

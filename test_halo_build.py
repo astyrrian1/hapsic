@@ -84,8 +84,7 @@ def test_hook_isolates_nested_git_and_propagates_failures(tmp_path):
     assert result.returncode == 42, result
 
 
-@pytest.mark.parametrize("mode", ["", "--firmware", "--native", "--desk", "--production"])
-def test_presubmit_partitions_preserve_all_commands(tmp_path, mode):
+def _prepare_mock_presubmit(tmp_path):
     import shutil
     for filename in ("run_presubmit.sh", "run_all_tests.sh", "run_cpp.sh", "verify.sh"):
         shutil.copy(ROOT / filename, tmp_path / filename)
@@ -107,8 +106,15 @@ def test_presubmit_partitions_preserve_all_commands(tmp_path, mode):
     program.parent.mkdir(parents=True)
     program.write_text('#!/bin/bash\necho "SCENARIO SIMULATION STARTED Sim Total CFM Loss"\n')
     program.chmod(0o755)
+    return component
+
+
+@pytest.mark.parametrize("mode", ["", "--firmware", "--native", "--desk", "--production"])
+def test_presubmit_partitions_preserve_all_commands(tmp_path, mode):
+    component = _prepare_mock_presubmit(tmp_path)
+    env = dict(os.environ, CI="true")
     subprocess.run(["bash", "run_presubmit.sh"] + ([mode] if mode else []),
-                   cwd=tmp_path, check=True, capture_output=True, text=True)
+                   cwd=tmp_path, env=env, check=True, capture_output=True, text=True)
     commands = (tmp_path / "commands").read_text().splitlines()
     sources = [line for line in commands if line.startswith("cache ")]
     assert len(sources) == int(mode != "--native")
@@ -124,3 +130,34 @@ def test_presubmit_partitions_preserve_all_commands(tmp_path, mode):
             command = f"esphome {operation} stamplc{suffix}.yaml"
             expected = mode in ("", "--firmware") or mode == ("--desk" if "_desk" in suffix else "--production")
             assert commands.count(command) == int(expected), command
+
+
+def test_local_presubmit_uses_incremental_builds_and_discards_stale_binaries(tmp_path):
+    _prepare_mock_presubmit(tmp_path)
+    stale_bins = [
+        tmp_path / ".esphome/build/hapsic-desk/.pioenvs/hapsic-desk/firmware.bin",
+        tmp_path / ".esphome/.esphome/build/hapsic-desk-diagnostics/.pioenvs/hapsic-desk/firmware.elf",
+        tmp_path / ".esphome/.esphome/build/hapsic-production-diagnostics/.pioenvs/stamplc-hapsic/firmware.factory.bin",
+        tmp_path / ".esphome/build/stamplc-hapsic/.pioenvs/stamplc-hapsic/firmware.ota.bin",
+    ]
+    for path in stale_bins:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"stale")
+    env = {k: v for k, v in os.environ.items() if k not in ("CI", "HAPSIC_PRESUBMIT_CLEAN")}
+    subprocess.run(["bash", "run_presubmit.sh", "--firmware"],
+                   cwd=tmp_path, env=env, check=True, capture_output=True, text=True)
+    commands = (tmp_path / "commands").read_text().splitlines()
+    for path in stale_bins:
+        assert not path.exists(), f"Stale binary was not discarded: {path}"
+    for suffix in ("", "_desk", "_diagnostics", "_desk_diagnostics"):
+        assert commands.count(f"esphome config stamplc{suffix}.yaml") == 1
+        assert commands.count(f"esphome compile stamplc{suffix}.yaml") == 1
+        assert commands.count(f"esphome clean stamplc{suffix}.yaml") == 0
+
+    # Explicit --clean forces full clean builds even locally.
+    (tmp_path / "commands").unlink()
+    subprocess.run(["bash", "run_presubmit.sh", "--firmware", "--clean"],
+                   cwd=tmp_path, env=env, check=True, capture_output=True, text=True)
+    clean_commands = (tmp_path / "commands").read_text().splitlines()
+    for suffix in ("", "_desk", "_diagnostics", "_desk_diagnostics"):
+        assert clean_commands.count(f"esphome clean stamplc{suffix}.yaml") == 1

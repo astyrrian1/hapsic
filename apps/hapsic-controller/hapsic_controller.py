@@ -1627,6 +1627,19 @@ class HapsicController(hass.Hass):
         self.anti_cycle_braked = False
         self.startup_pulse_lb_h = 4.0
 
+        # --- Built-in Low(290) <-> Medium(355) Mass-Balance Fan Optimizer ---
+        cfg = self.args if isinstance(getattr(self, "args", None), dict) else {}
+        self.fan_optimizer_enabled = bool(cfg.get("fan_optimizer", True))
+        self.fan_low_m3h = float(cfg.get("fan_low_m3h", 290.0))
+        self.fan_medium_m3h = float(cfg.get("fan_medium_m3h", 355.0))
+        self.fan_optimizer_margin_lb_h = float(cfg.get("fan_optimizer_margin_lb_h", 0.15))
+        self.fan_optimizer_dwell_ticks = int(cfg.get("fan_optimizer_dwell_ticks", 180))  # 15 min @ 5s
+        self.fan_optimizer_last_switch_ticks = -self.fan_optimizer_dwell_ticks
+        self.fan_optimizer_recommended = "Medium"
+        self.fan_net_low_lb_h = 0.0
+        self.fan_net_medium_lb_h = 0.0
+        self.fan_optimizer_reason = "UNINITIALIZED"
+
         # --- SCADA & Diagnostics Memory ---
         self.active_cruise_ticks = 0
         self.calc_steam_mass = 0.0
@@ -2434,6 +2447,7 @@ class HapsicController(hass.Hass):
 
         self._apply_recovery(self.fsm_state in ("ACTIVE_CRUISE", "ACTIVE_TURBO", "TURBO_PENDING"))
         self._update_anti_cycle_state(self.recovery_firing)
+        self._run_fan_optimizer()
 
         self.write_output()
         self.run_diagnostics()
@@ -2650,6 +2664,105 @@ class HapsicController(hass.Hass):
         w_kg_kg = supply_w / 7000.0 + pulse * 0.45359237 / (1.041 * flow)
         vapor_p = self.P_ATM * w_kg_kg / (0.62198 + w_kg_kg)
         return (100.0 * vapor_p / sat_vp) >= 100.0
+
+    def evaluate_optimal_fan_speed(self, current_speed="Medium"):
+        """Choose Low or Medium by comparing net house moisture (absorbable steam - ERV exhaust loss)."""
+        k_lb_m3 = 1.041 / 0.45359237
+        q_cur = getattr(self, "supply_flow", math.nan)
+        supply_t = getattr(self, "supply_t", math.nan)
+        w_in = getattr(self, "supply_w", math.nan) / 7000.0
+        w_room = getattr(self, "room_w", math.nan) / 7000.0
+        w_out = getattr(self, "outdoor_w", math.nan) / 7000.0
+        if not all(math.isfinite(v) for v in (q_cur, supply_t, w_in, w_room, w_out)) or q_cur < 20.0:
+            self.fan_optimizer_reason = "INVALID_INPUTS"
+            return current_speed, 0.0, 0.0
+
+        duct_ema_t = getattr(self, "duct_ema_t", None)
+        duct_t_est = supply_t + 1.5
+        if duct_ema_t is not None and math.isfinite(duct_ema_t):
+            duct_t_est = max(duct_ema_t, duct_t_est)
+        w_78 = self.calc_psychrometrics(duct_t_est, 78.0)[1] / 7000.0
+        boiler_max = self.get_effective_max_capacity()
+
+        # Estimate ERV latent recovery efficiency at Low vs Medium (Zehnder ComfoAir Q slope: -0.000527 / (m3/h)).
+        delta_w = w_room - w_out
+        eta_cur = max(0.0, min(0.90, (w_in - w_out) / delta_w)) if delta_w > 0.0005 else None
+
+        def net_at(q_target):
+            if eta_cur is not None:
+                eta_q = max(0.0, min(0.90, eta_cur - 0.000527 * (q_target - q_cur)))
+                w_q = w_out + eta_q * delta_w
+            else:
+                w_q = w_in
+            cap = max(0.0, min(boiler_max, k_lb_m3 * q_target * max(0.0, w_78 - w_q)))
+            loss = k_lb_m3 * q_target * max(0.0, w_room - w_q)
+            return cap - loss
+
+        net_lo = net_at(self.fan_low_m3h)
+        net_med = net_at(self.fan_medium_m3h)
+        self.fan_net_low_lb_h = net_lo
+        self.fan_net_medium_lb_h = net_med
+        margin = self.fan_optimizer_margin_lb_h
+        if current_speed == "Low":
+            choice = "Medium" if net_med > net_lo + margin else "Low"
+        else:
+            choice = "Low" if net_lo >= net_med - margin else "Medium"
+        self.fan_optimizer_recommended = choice
+        self.fan_optimizer_reason = "MASS_BALANCE"
+        return choice, net_lo, net_med
+
+    def _run_fan_optimizer(self):
+        """Actuate Low <-> Medium during ACTIVE_CRUISE while respecting Boost, Away, High, and dwell."""
+        if not getattr(self, "fan_optimizer_enabled", False):
+            self.fan_optimizer_reason = "DISABLED"
+            return
+        if self.fsm_state != "ACTIVE_CRUISE" or self.recovery.state != "NORMAL":
+            self.fan_optimizer_reason = "NOT_CRUISING"
+            return
+        if not (0.0 <= getattr(self, "bypass_pct", 100.0) <= 5.0):
+            self.fan_optimizer_reason = "BYPASS_OPEN"
+            return
+
+        speed = self.get_state("sensor.zehnder_comfoair_q_a4cb9c_fan_level")
+        mode = self.get_state("sensor.zehnder_comfoair_q_a4cb9c_operating_mode")
+        balance = self.get_state("sensor.zehnder_comfoair_q_a4cb9c_balance_mode")
+        policy = self.get_state("sensor.zehnder_occupancy_policy")
+
+        if mode in ("Boost", "Bathroom Switch") or policy in ("Arrival Boost", "Humidity Boost"):
+            self.fan_optimizer_reason = "BOOST_ACTIVE"
+            return
+        if (
+            speed not in ("Low", "Medium")
+            or mode not in ("Manual (limited)", "Manual (permanent)")
+            or balance != "Balanced"
+            or (policy not in (None, "unknown", "unavailable", "Manual"))
+        ):
+            self.fan_optimizer_reason = "OVERRIDE_ACTIVE"
+            return
+
+        choice, net_lo, net_med = self.evaluate_optimal_fan_speed(speed)
+        if choice == speed:
+            return
+        if (self.tick_counter - self.fan_optimizer_last_switch_ticks) < self.fan_optimizer_dwell_ticks:
+            self.fan_optimizer_reason = "DWELL_HOLD"
+            return
+
+        # Downshifting Medium -> Low while duct is already warm/wet: cap steam to minimum fire first.
+        if speed == "Medium" and choice == "Low" and self.steam_voltage > 3.5 and getattr(self, "duct_rh", 0.0) >= 76.0:
+            self.steam_voltage = 3.5
+            self.upward_rate_ticks = 0
+
+        self.call_service(
+            "select/select_option",
+            entity_id="select.zehnder_comfoair_q_a4cb9c_fan_speed",
+            option=choice,
+        )
+        self.fan_optimizer_last_switch_ticks = self.tick_counter
+        self.fan_optimizer_reason = f"SWITCHED_TO_{choice.upper()}"
+        self.log(
+            f"FAN OPTIMIZER: {speed} -> {choice} (net_low={net_lo:.2f} lb/h, net_med={net_med:.2f} lb/h)",
+            level="INFO",
+        )
 
     def _update_anti_cycle_state(self, was_firing):
         """Adapt startup plume estimate from observed early-brake/wet stops vs clean sustained runs."""
@@ -3158,6 +3271,13 @@ class HapsicController(hass.Hass):
                 "severe_negative_minutes": round(self.economy_severe_streak_sec / 60.0, 1),
                 "recovery_minutes": round(self.economy_recovery_streak_sec / 60.0, 1),
                 "suggested_target_delta": round(self.economy_advisory_target_delta, 1),
+            },
+            "fan_optimizer": {
+                "enabled": getattr(self, "fan_optimizer_enabled", False),
+                "recommended": getattr(self, "fan_optimizer_recommended", "Medium"),
+                "net_low_lb_h": round(getattr(self, "fan_net_low_lb_h", 0.0), 3),
+                "net_medium_lb_h": round(getattr(self, "fan_net_medium_lb_h", 0.0), 3),
+                "reason": getattr(self, "fan_optimizer_reason", "UNINITIALIZED"),
             },
             "health": {
                 "math_revision": 2,

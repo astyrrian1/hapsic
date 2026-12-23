@@ -1,0 +1,195 @@
+"""TDD & Python/C++ parity tests for built-in Low(290) <-> Medium(355) mass-balance fan optimizer."""
+
+import subprocess
+from pathlib import Path
+
+import hapsic_controller as module
+import pytest
+
+ROOT = Path(__file__).resolve().parent
+
+
+def make_app(tmp_path, states_override=None, args_override=None):
+    app = module.HapsicController()
+    app.args = {
+        "recovery_path": str(tmp_path / "recovery.json"),
+        "learning_backup_path": str(tmp_path / "backup.json"),
+    }
+    if args_override:
+        app.args.update(args_override)
+    app.states = {
+        "input_number.humidifier_max_capacity": "4.61",
+        "input_number.hapsic_chi_ema": "1.0",
+        "input_text.hapsic_boiler_curve": '{"v":2,"curve":[2.64,3.18,3.70,3.90],"counts":[1000,1000,1000,1000]}',
+        app.SHELLY_LIGHT_ENTITY: "off",
+        "sensor.zehnder_comfoair_q_a4cb9c_fan_level": "Medium",
+        "sensor.zehnder_comfoair_q_a4cb9c_operating_mode": "Manual (limited)",
+        "sensor.zehnder_comfoair_q_a4cb9c_balance_mode": "Balanced",
+        "sensor.zehnder_comfoair_q_a4cb9c_bypass_state": "0.0",
+        "sensor.zehnder_occupancy_policy": "Manual",
+    }
+    if states_override:
+        app.states.update(states_override)
+    app.calls = []
+    app.get_state = lambda entity, attribute=None, **kw: app.states.get(entity)
+    app.call_service = lambda svc, **kw: app.calls.append((svc, kw))
+    app.initialize()
+    app.fsm_state = "ACTIVE_CRUISE"
+    app.supply_flow = 355.0
+    app.bypass_pct = 0.0
+    app.duct_ema_t = 63.0
+    app.duct_rh = 72.0
+    app.room_t = 70.0
+    app.room_rh = 46.0
+    _, app.room_w = app.calc_psychrometrics(app.room_t, app.room_rh)
+    app.outdoor_t = 32.0
+    app.outdoor_rh = 60.0
+    _, app.outdoor_w = app.calc_psychrometrics(app.outdoor_t, app.outdoor_rh)
+    app.supply_t = 62.0
+    app.supply_rh = 40.0
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+    app.fan_optimizer_last_switch_ticks = -1000
+    app.tick_counter = 200
+    return app
+
+
+def test_selects_low_when_warm_dry_inlet_absorbs_full_boiler_capacity(tmp_path):
+    """When Low(290) already absorbs full boiler capacity (3.9 lb/h), Medium(355) only increases exhaust loss."""
+    app = make_app(tmp_path)
+    # Warm, dry pre-steam air (66°F, 35% RH) -> Low(290) can absorb >4.5 lb/h at 78% RH!
+    app.supply_t = 66.0
+    app.supply_rh = 35.0
+    app.duct_ema_t = 68.0
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+    choice, net_lo, net_med = app.evaluate_optimal_fan_speed("Medium")
+    assert net_lo > net_med
+    assert choice == "Low"
+
+    app._run_fan_optimizer()
+    fan_calls = [kw["option"] for svc, kw in app.calls if svc == "select/select_option"]
+    assert fan_calls == ["Low"]
+
+
+def test_selects_medium_when_cool_moist_inlet_chokes_low(tmp_path):
+    """When cool/moist inlet chokes Low(290) below boiler capacity, Medium(355) unlocks more net moisture."""
+    app = make_app(tmp_path, states_override={"sensor.zehnder_comfoair_q_a4cb9c_fan_level": "Low"})
+    app.supply_flow = 290.0
+    # Cool, moist pre-steam air (59°F, 58% RH) -> Low(290) is heavily duct-choked at 78% RH!
+    app.supply_t = 59.0
+    app.supply_rh = 58.0
+    app.duct_ema_t = 60.5
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+    choice, net_lo, net_med = app.evaluate_optimal_fan_speed("Low")
+    assert net_med > net_lo + 0.15
+    assert choice == "Medium"
+
+    app._run_fan_optimizer()
+    fan_calls = [kw["option"] for svc, kw in app.calls if svc == "select/select_option"]
+    assert fan_calls == ["Medium"]
+
+
+def test_respects_15min_dwell_and_never_chatters(tmp_path):
+    app = make_app(tmp_path)
+    app.supply_t = 66.0
+    app.supply_rh = 35.0
+    app.duct_ema_t = 68.0
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+    # Only 60 ticks (5 minutes) since last switch -> must NOT switch yet (< 180 ticks = 15 min)
+    app.fan_optimizer_last_switch_ticks = 140
+    app.tick_counter = 200
+    app._run_fan_optimizer()
+    assert not [kw for svc, kw in app.calls if svc == "select/select_option"]
+
+    # At 180 ticks (15 minutes) -> switch allowed
+    app.tick_counter = 320
+    app._run_fan_optimizer()
+    assert [kw["option"] for svc, kw in app.calls if svc == "select/select_option"] == ["Low"]
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"sensor.zehnder_comfoair_q_a4cb9c_operating_mode": "Boost"},
+        {"sensor.zehnder_comfoair_q_a4cb9c_operating_mode": "Bathroom Switch"},
+        {"sensor.zehnder_comfoair_q_a4cb9c_operating_mode": "Auto"},
+        {"sensor.zehnder_comfoair_q_a4cb9c_fan_level": "High"},
+        {"sensor.zehnder_comfoair_q_a4cb9c_fan_level": "Away"},
+        {"sensor.zehnder_comfoair_q_a4cb9c_balance_mode": "Supply only"},
+        {"sensor.zehnder_occupancy_policy": "Arrival Boost"},
+        {"sensor.zehnder_occupancy_policy": "Humidity Boost"},
+    ],
+)
+def test_stands_down_during_boost_away_high_or_override(tmp_path, override):
+    app = make_app(tmp_path, states_override=override)
+    app.supply_t = 66.0
+    app.supply_rh = 35.0
+    app.duct_ema_t = 68.0
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+    app._run_fan_optimizer()
+    assert not [kw for svc, kw in app.calls if svc == "select/select_option"]
+
+
+def test_stands_down_during_bypass_recovery_or_non_cruise(tmp_path):
+    app = make_app(tmp_path)
+    app.supply_t = 66.0
+    app.supply_rh = 35.0
+    app.duct_ema_t = 68.0
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+
+    app.bypass_pct = 25.0
+    app._run_fan_optimizer()
+    assert not [kw for svc, kw in app.calls if svc == "select/select_option"]
+
+    app.bypass_pct = 0.0
+    app.fsm_state = "STANDBY"
+    app._run_fan_optimizer()
+    assert not [kw for svc, kw in app.calls if svc == "select/select_option"]
+
+    app.fsm_state = "ACTIVE_CRUISE"
+    app.recovery = module.DuctRecovery("DRYING", 0.0)
+    app._run_fan_optimizer()
+    assert not [kw for svc, kw in app.calls if svc == "select/select_option"]
+
+
+def test_downshift_medium_to_low_caps_voltage_if_duct_already_warm_wet(tmp_path):
+    app = make_app(tmp_path)
+    app.supply_t = 66.0
+    app.supply_rh = 35.0
+    app.duct_ema_t = 68.0
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+    app.steam_voltage = 7.5
+    app.duct_rh = 77.5
+    app._run_fan_optimizer()
+    assert [kw["option"] for svc, kw in app.calls if svc == "select/select_option"] == ["Low"]
+    assert app.steam_voltage == pytest.approx(3.5)
+
+
+def test_can_be_disabled_via_config(tmp_path):
+    app = make_app(tmp_path, args_override={"fan_optimizer": False})
+    app.supply_t = 66.0
+    app.supply_rh = 35.0
+    app.duct_ema_t = 68.0
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+    app._run_fan_optimizer()
+    assert not [kw for svc, kw in app.calls if svc == "select/select_option"]
+
+
+def test_python_and_native_cpp_fan_optimizer_parity(tmp_path):
+    binary = tmp_path / "fan-optimizer-native"
+    subprocess.run(
+        [
+            "c++",
+            "-std=c++17",
+            "-I",
+            str(ROOT),
+            "-I",
+            str(ROOT / "tests/native/include"),
+            str(ROOT / "tests/fan_optimizer_native.cpp"),
+            str(ROOT / "components/hapsic/hapsic.cpp"),
+            "-o",
+            str(binary),
+        ],
+        check=True,
+    )
+    out = subprocess.check_output([str(binary)], text=True).strip().splitlines()
+    assert out[-1] == "FAN_OPTIMIZER_PARITY_OK"

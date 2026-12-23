@@ -1,46 +1,13 @@
 """Smoke tests for the actual-source firmware adapter (no live ESPHome services)."""
 
-import json
-import subprocess
-from pathlib import Path
-
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
+import conftest
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="session")
 def native_runner(tmp_path_factory):
-    build = tmp_path_factory.mktemp("native-firmware")
-    adapter = ROOT / "tests/native/adapter.cpp"
-    assert adapter.is_file(), "actual-source native adapter is not implemented"
-    binary = build / "hapsic-native"
-    subprocess.run(
-        [
-            "c++",
-            "-std=c++17",
-            "-g",
-            "-O1",
-            "-fsanitize=address,undefined",
-            "-fno-omit-frame-pointer",
-            "-I",
-            str(ROOT / "tests/native/include"),
-            "-I",
-            str(ROOT),
-            str(adapter),
-            "-o",
-            str(binary),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-
-    def run(commands):
-        result = subprocess.run([str(binary)], input=commands, text=True, capture_output=True, check=True)
-        return [json.loads(line) for line in result.stdout.splitlines()]
-
-    return run
+    return conftest.get_native_adapter_runner(tmp_path_factory)
 
 
 def test_real_magnus_known_point(native_runner):
