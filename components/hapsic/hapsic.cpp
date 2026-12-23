@@ -255,6 +255,7 @@ void HapsicController::update() {
   recovery_demand_ = false;
   bool sensors_ok = read_sensors();
   if (!sensors_ok) {
+    reset_adaptive_leakage_window();
     steam_voltage_ = 0.0f;
     if (fsm_state_ != INITIALIZING) {
       trigger_fault(pending_sensor_fault_reason_);
@@ -673,6 +674,7 @@ bool HapsicController::execute_interlocks() {
 }
 
 void HapsicController::trigger_fault(const std::string &reason) {
+  reset_adaptive_leakage_window();
   force_safe_outputs();
   if (fsm_state_ != FAULT && fsm_state_ != MAINTENANCE_LOCKOUT) {
     ESP_LOGW("hapsic", "FAULT: %s", reason.c_str());
@@ -1340,6 +1342,7 @@ void HapsicController::restore_learning() {
   chi_ema_ = 1;
   cached_target_dp_ = DEFAULT_TARGET_DP;
   pref_ = global_preferences->make_preference<HapsicLearningV2>(fnv1_hash("hapsic_learning_v2"));
+  bool loaded_v2 = false;
   HapsicLearningV2 data;
   if (pref_.load(&data) && data.version == 2 && std::isfinite(data.chi_ema) && data.chi_ema >= 0 && data.chi_ema <= 2 &&
       std::isfinite(data.target_dp_c) && data.target_dp_c > -40 && data.target_dp_c <= 40) {
@@ -1354,14 +1357,29 @@ void HapsicController::restore_learning() {
         boiler_curve_[i] = data.curve[i];
         boiler_curve_counts_[i] = data.counts[i];
       }
-      return;
+      loaded_v2 = true;
     }
   }
-  auto legacy = global_preferences->make_preference<HapsicPersist>(fnv1_hash("hapsic_state"));
-  HapsicPersist old;
-  if (legacy.load(&old) && old.magic == 0xABCD1235 && std::isfinite(old.cached_target_rh) &&
-      old.cached_target_rh > -40 && old.cached_target_rh <= 40)
-    cached_target_dp_ = old.cached_target_rh;
+  if (!loaded_v2) {
+    auto legacy = global_preferences->make_preference<HapsicPersist>(fnv1_hash("hapsic_state"));
+    HapsicPersist old;
+    if (legacy.load(&old) && old.magic == 0xABCD1235 && std::isfinite(old.cached_target_rh) &&
+        old.cached_target_rh > -40 && old.cached_target_rh <= 40)
+      cached_target_dp_ = old.cached_target_rh;
+  }
+
+  // Dedicated adaptive envelope leakage persistence (never touches HapsicLearningV2).
+  leakage_pref_ = global_preferences->make_preference<HapsicLeakageV1>(fnv1_hash("hapsic_leakage_v1"));
+  leakage_pref_ready_ = true;
+  HapsicLeakageV1 leak;
+  if (leakage_pref_.load(&leak) && leak.version == 1 && std::isfinite(leak.leakage_m3_h) &&
+      std::isfinite(leak.ema_num) && std::isfinite(leak.ema_grad) && leak.leakage_m3_h >= ADAPTIVE_LEAKAGE_MIN_M3H &&
+      leak.leakage_m3_h <= ADAPTIVE_LEAKAGE_MAX_M3H && leak.ema_grad > 1e-6f) {
+    natural_infiltration_cfm_ = leak.leakage_m3_h * 0.5886f;
+    ema_leak_num_ = leak.ema_num;
+    ema_leak_grad_ = leak.ema_grad;
+    adaptive_leakage_windows_ = leak.windows;
+  }
 }
 void HapsicController::checkpoint_learning() {
   HapsicLearningV2 data;
@@ -1376,49 +1394,82 @@ void HapsicController::checkpoint_learning() {
 }
 
 void HapsicController::reset_adaptive_leakage_window() {
-  leak_window_h_ = 0.0f;
+  leak_window_sec_ = 0.0;
   leak_w_start_ = NAN;
-  leak_int_steam_kg_ = 0.0f;
-  leak_int_vent_kg_ = 0.0f;
-  leak_int_grad_ = 0.0f;
+  leak_int_steam_kg_ = 0.0;
+  leak_int_vent_kg_ = 0.0;
+  leak_int_grad_ = 0.0;
 }
 
-void HapsicController::update_adaptive_leakage(float effective_steam_lbs_hr) {
+float HapsicController::adaptive_leakage_steam_lb_h() const {
+  if (steam_voltage_ <= 0.0f) {
+    return 0.0f;
+  }
+  if (boil_achieved_ && !stasis_active_ && last_measured_steam_ > 0.0f) {
+    return last_measured_steam_;
+  }
+  if (!std::isfinite(duct_w_) || !std::isfinite(supply_w_) || !std::isfinite(supply_flow_) || supply_flow_ <= 0.0f) {
+    return NAN;
+  }
+  const float dry_air_mass_lbs_hr = (supply_flow_ * 0.5886f) * 60.0f * RHO_IMP;
+  return std::max(0.0f, (duct_w_ - supply_w_) * 7.0f * dry_air_mass_lbs_hr / 7000.0f);
+}
+
+void HapsicController::update_adaptive_leakage() {
+  const float steam_lb_h = adaptive_leakage_steam_lb_h();
   if (fsm_state_ == FAULT || fsm_state_ == MAINTENANCE_LOCKOUT || !std::isfinite(dt_) || dt_ <= 0.0f || dt_ > 120.0f ||
       supply_flow_ < 20.0f || bypass_pct_ > 5.0f || !std::isfinite(room_w_) || !std::isfinite(supply_w_) ||
-      !std::isfinite(outdoor_w_) || !std::isfinite(effective_steam_lbs_hr)) {
+      !std::isfinite(outdoor_w_) || !std::isfinite(steam_lb_h)) {
     reset_adaptive_leakage_window();
     return;
   }
-  const float w_room = room_w_ / 1000.0f;
-  const float w_supply = supply_w_ / 1000.0f;
-  const float w_outdoor = outdoor_w_ / 1000.0f;
+  const double w_room = static_cast<double>(room_w_) / 1000.0;
+  const double w_supply = static_cast<double>(supply_w_) / 1000.0;
+  const double w_outdoor = static_cast<double>(outdoor_w_) / 1000.0;
   if (!std::isfinite(leak_w_start_)) {
     leak_w_start_ = w_room;
   }
-  const float elapsed_h = dt_ / 3600.0f;
-  leak_int_steam_kg_ += (effective_steam_lbs_hr * 0.45359237f) * elapsed_h;
-  leak_int_vent_kg_ += (RHO * supply_flow_ * (w_room - w_supply)) * elapsed_h;
-  leak_int_grad_ += (RHO * (w_room - w_outdoor)) * elapsed_h;
-  leak_window_h_ += elapsed_h;
+  const double elapsed_h = static_cast<double>(dt_) / 3600.0;
+  leak_int_steam_kg_ += (static_cast<double>(steam_lb_h) * 0.45359237) * elapsed_h;
+  leak_int_vent_kg_ += (static_cast<double>(RHO) * static_cast<double>(supply_flow_) * (w_room - w_supply)) * elapsed_h;
+  leak_int_grad_ += (static_cast<double>(RHO) * (w_room - w_outdoor)) * elapsed_h;
+  leak_window_sec_ += static_cast<double>(dt_);
 
-  if (leak_window_h_ < ADAPTIVE_LEAKAGE_WINDOW_H - 1e-6f) {
+  if (leak_window_sec_ < (static_cast<double>(ADAPTIVE_LEAKAGE_WINDOW_H) * 3600.0) - 0.01) {
     return;
   }
-  const float dw = w_room - leak_w_start_;
-  const float d_store_kg = ADAPTIVE_LEAKAGE_VOLUME_M3 * RHO * ADAPTIVE_LEAKAGE_U_EFF * dw;
-  const float leak_kg = leak_int_steam_kg_ - leak_int_vent_kg_ - d_store_kg;
-  const float mean_grad = leak_int_grad_ / leak_window_h_;
+  const double window_h = leak_window_sec_ / 3600.0;
+  const double dw = w_room - leak_w_start_;
+  const double d_store_kg = static_cast<double>(ADAPTIVE_LEAKAGE_VOLUME_M3) * static_cast<double>(RHO) *
+                            static_cast<double>(ADAPTIVE_LEAKAGE_U_EFF) * dw;
+  const double leak_kg = leak_int_steam_kg_ - leak_int_vent_kg_ - d_store_kg;
+  const double mean_steam = leak_int_steam_kg_ / window_h;
+  const double mean_grad = leak_int_grad_ / window_h;
 
-  if (std::isfinite(leak_kg) && std::isfinite(mean_grad) && mean_grad >= ADAPTIVE_LEAKAGE_MIN_GRAD) {
-    const float alpha = std::min(1.0f, leak_window_h_ / ADAPTIVE_LEAKAGE_TAU_H);
-    ema_leak_num_ = (1.0f - alpha) * ema_leak_num_ + alpha * (leak_kg / leak_window_h_);
-    ema_leak_grad_ = (1.0f - alpha) * ema_leak_grad_ + alpha * mean_grad;
-    if (ema_leak_grad_ > 1e-6f) {
-      const float est_m3h =
-          std::max(ADAPTIVE_LEAKAGE_MIN_M3H, std::min(ADAPTIVE_LEAKAGE_MAX_M3H, ema_leak_num_ / ema_leak_grad_));
-      natural_infiltration_cfm_ = est_m3h * 0.5886f;
+  if (std::isfinite(leak_kg) && std::isfinite(mean_steam) && std::isfinite(mean_grad) &&
+      mean_steam >= static_cast<double>(ADAPTIVE_LEAKAGE_MIN_STEAM_KG_H) &&
+      mean_grad >= static_cast<double>(ADAPTIVE_LEAKAGE_MIN_GRAD)) {
+    const double q_win =
+        std::max(static_cast<double>(ADAPTIVE_LEAKAGE_WIN_CLIP_LO),
+                 std::min(static_cast<double>(ADAPTIVE_LEAKAGE_WIN_CLIP_HI), (leak_kg / window_h) / mean_grad));
+    const double alpha = std::min(1.0, window_h / static_cast<double>(ADAPTIVE_LEAKAGE_TAU_H));
+    ema_leak_num_ = (1.0 - alpha) * ema_leak_num_ + alpha * (q_win * mean_grad);
+    ema_leak_grad_ = (1.0 - alpha) * ema_leak_grad_ + alpha * mean_grad;
+    if (ema_leak_grad_ > 1e-6) {
+      const double est_m3h =
+          std::max(static_cast<double>(ADAPTIVE_LEAKAGE_MIN_M3H),
+                   std::min(static_cast<double>(ADAPTIVE_LEAKAGE_MAX_M3H), ema_leak_num_ / ema_leak_grad_));
+      natural_infiltration_cfm_ = static_cast<float>(est_m3h * 0.5886);
       adaptive_leakage_windows_++;
+      if (leakage_pref_ready_) {
+        HapsicLeakageV1 saved;
+        saved.leakage_m3_h = static_cast<float>(est_m3h);
+        saved.ema_num = static_cast<float>(ema_leak_num_);
+        saved.ema_grad = static_cast<float>(ema_leak_grad_);
+        saved.windows = adaptive_leakage_windows_;
+        if (!leakage_pref_.save(&saved))
+          ESP_LOGW("hapsic", "Adaptive leakage NVS checkpoint failed");
+      }
     }
   }
   reset_adaptive_leakage_window();
@@ -1434,7 +1485,7 @@ void HapsicController::run_diagnostics() {
   float infil_mass_factor = (cfm_nat * 60.0f * RHO_IMP) / 7000.0f;
 
   vent_loss_ = vent_mass_factor * std::max(0.0f, room_w_ - supply_w_) * 7.0f;
-  float loss_infil = infil_mass_factor * std::max(0.0f, room_w_ - outdoor_w_) * 7.0f;
+  loss_infil_ = infil_mass_factor * std::max(0.0f, room_w_ - outdoor_w_) * 7.0f;
 
   last_measured_steam_ = 0.0f;
   chi_eligible_ = false;
@@ -1485,8 +1536,9 @@ void HapsicController::run_diagnostics() {
       effective_steam_lbs_hr = steam_mass_kg_hr_ / 0.453592f;
     }
   }
-  net_flux_ = effective_steam_lbs_hr - (vent_loss_ + loss_infil);
-  update_adaptive_leakage(effective_steam_lbs_hr);
+  effective_steam_lbs_hr_ = effective_steam_lbs_hr;
+  net_flux_ = effective_steam_lbs_hr - (vent_loss_ + loss_infil_);
+  update_adaptive_leakage();
 
   // Persist to NVS every 5 minutes
   nvs_persist_counter_++;
@@ -1829,8 +1881,8 @@ std::string HapsicController::legacy_telemetry_json() {
       "\"batch\":{\"boil_achieved\":%s,\"stasis_active\":%s,\"stasis_"
       "timer_sec\":%d,\"zero_volt_ticks\":%u},"
       "\"limiters\":{\"ceiling_volts\":%.2f,\"active_limit\":\"%s\"},"
-      "\"physics\":{\"loss_vent\":%s,\"flux_net\":%s,\"leakage_m3_h\":%.1f,\"duct_derivative\":%.2f,"
-      "\"structure_velocity\":%.2f},"
+      "\"physics\":{\"loss_vent\":%s,\"loss_infil\":%.2f,\"effective_steam_lbs_hr\":%.2f,\"flux_net\":%s,"
+      "\"leakage_m3_h\":%.1f,\"leakage_windows\":%u,\"duct_derivative\":%.2f,\"structure_velocity\":%.2f},"
       "\"psychrometrics\":{\"pre_steam_dp\":%.2f,\"outdoor_dp\":%.2f,"
       "\"duct_rh_ema\":%.2f,\"duct_temp_fallback_active\":%s},"
       "\"io\":{\"volts_out\":%.2f,\"steam_mass_lbs\":%.3f},"
@@ -1853,17 +1905,17 @@ std::string HapsicController::legacy_telemetry_json() {
       loop_a_i_term, integrator_a_, "false", target_duct_dp_, target_duct_dp_, duct_dp_, loop_b_error, v_ff_,
       loop_b_p_term, loop_b_i_term, integrator_b_, "false", ideal_voltage_, boil_achieved_ ? "true" : "false",
       stasis_active_ ? "true" : "false", stasis_timer_sec_, zero_volt_ticks_, ceiling_volts_, active_limit_.c_str(),
-      loss.c_str(), flux.c_str(), natural_infiltration_cfm_ / 0.5886f, duct_derivative_, structure_velocity_,
-      supply_dp_, outdoor_dp_, duct_rh_, duct_temp_fallback_active_ ? "true" : "false", steam_voltage_,
-      steam_mass_kg_hr_ / 0.453592f, economy_advisory_active_ ? "true" : "false",
-      economy_advisory_severe_ ? "true" : "false", steam_voltage_ > 0.1f ? "true" : "false",
-      economy_useful_demand_ ? "true" : "false", economy_passive_import_candidate_ ? "true" : "false",
-      economy_passive_import_lbs_hr_, economy_passive_export_lbs_hr_, economy_advisory_reason_.c_str(),
-      economy_negative_streak_sec_ / 60.0f, economy_severe_streak_sec_ / 60.0f, economy_recovery_streak_sec_ / 60.0f,
-      economy_advisory_target_delta_, chi_eligible_ ? "true" : "false", ratio.c_str(), chi_ema_, boil_status_.c_str(),
-      get_effective_max_capacity(), measured.c_str(), prod_eff, boiler_curve_[0], boiler_curve_[1], boiler_curve_[2],
-      boiler_curve_[3], boiler_curve_counts_[0], boiler_curve_counts_[1], boiler_curve_counts_[2],
-      boiler_curve_counts_[3]);
+      loss.c_str(), loss_infil_, effective_steam_lbs_hr_, flux.c_str(), natural_infiltration_cfm_ / 0.5886f,
+      adaptive_leakage_windows_, duct_derivative_, structure_velocity_, supply_dp_, outdoor_dp_, duct_rh_,
+      duct_temp_fallback_active_ ? "true" : "false", steam_voltage_, steam_mass_kg_hr_ / 0.453592f,
+      economy_advisory_active_ ? "true" : "false", economy_advisory_severe_ ? "true" : "false",
+      steam_voltage_ > 0.1f ? "true" : "false", economy_useful_demand_ ? "true" : "false",
+      economy_passive_import_candidate_ ? "true" : "false", economy_passive_import_lbs_hr_,
+      economy_passive_export_lbs_hr_, economy_advisory_reason_.c_str(), economy_negative_streak_sec_ / 60.0f,
+      economy_severe_streak_sec_ / 60.0f, economy_recovery_streak_sec_ / 60.0f, economy_advisory_target_delta_,
+      chi_eligible_ ? "true" : "false", ratio.c_str(), chi_ema_, boil_status_.c_str(), get_effective_max_capacity(),
+      measured.c_str(), prod_eff, boiler_curve_[0], boiler_curve_[1], boiler_curve_[2], boiler_curve_[3],
+      boiler_curve_counts_[0], boiler_curve_counts_[1], boiler_curve_counts_[2], boiler_curve_counts_[3]);
 
   if (length < 0 || static_cast<size_t>(length) >= sizeof(json))
     return "{}";

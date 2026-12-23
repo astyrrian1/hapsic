@@ -13,6 +13,8 @@ This conftest uses importlib to load the .py file directly, so:
 
 import importlib.util
 import json
+import os
+import shutil
 import subprocess
 import sys
 import time
@@ -34,9 +36,10 @@ def get_native_adapter_runner(tmp_path_factory):
         adapter = root / "tests/native/adapter.cpp"
         assert adapter.is_file(), "actual-source native adapter is not implemented"
         binary = build / "hapsic-native"
+        compiler = ["ccache", "c++"] if (shutil.which("ccache") and not os.environ.get("CCACHE_DISABLE")) else ["c++"]
         subprocess.run(
             [
-                "c++",
+                *compiler,
                 "-std=c++17",
                 "-g",
                 "-O1",
