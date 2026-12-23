@@ -3,6 +3,15 @@
 All notable changes to the HAPSIC Controller are documented here.
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## [v2.14.0] — 2026-12-23
+
+### Calibrated ETA forecast, net moisture flux, and dashboard clarity
+
+- Calibrate default natural building infiltration (`MoistureForecast.DEFAULTS["leakage_m3_h"]` and controller `natural_infiltration_cfm`) from uncalibrated `138 m³/h` (`81.2 CFM`) to empirically fitted `51 m³/h` (`30.0 CFM`) from 353 hours of winter mass-balance data (configurable via `apps.yaml`), fixing pessimistic Model Limit (`48°F`) and permanent "Above the current estimate" ETA stalls.
+- Compute `physics.flux_net` (`calc_flux` / `net_flux_` in Python and C++ parity) from live measured duct steam delivery (or trained boiler curve bin) minus ERV ventilation and calibrated envelope leakage, instead of linear `V/10 × nameplate` which under-reported 3.5 V steam and falsely marked active charging as `DRAINING`.
+- Publish additive `physics.loss_infil` and `physics.effective_steam_lbs_hr` in `hapsic/telemetry/state`.
+- Enhance the Mission Control **Time to target** card to display **Net moisture (`+X.XX lb/h`, gaining/losing)** and **Margin vs target (`+X.XX lb/h`, will reach target / short of target)** directly beneath the ETA countdown.
+
 ## [v2.13.2] — 2026-12-23
 
 ### Fan optimizer & startup-plume coordination (Python + ESPHome parity)

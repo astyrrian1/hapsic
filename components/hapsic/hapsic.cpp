@@ -588,7 +588,7 @@ bool HapsicController::read_sensors() {
   max_capacity_ = mc;
 
   // --- Mass Balance & Feasibility Horizon ---
-  total_loss_cfm_ = 1380.0f / 17.0f;  // CFM_nat -> approximately 81.18 CFM
+  total_loss_cfm_ = 30.0f;  // Empirically calibrated net envelope infiltration (51 m3/h = 30 CFM)
   float total_m3h = supply_flow_ + (total_loss_cfm_ / 0.5886f);
 
   if (total_m3h > 0.1f) {
@@ -1378,14 +1378,13 @@ void HapsicController::checkpoint_learning() {
 void HapsicController::run_diagnostics() {
   steam_mass_kg_hr_ = (steam_voltage_ / 10.0f) * max_capacity_;
 
-  float cfm_nat = 1380.0f / 17.0f;
+  float cfm_nat = 30.0f;  // Empirically calibrated net envelope infiltration (51 m3/h = 30 CFM)
 
   float vent_mass_factor = ((supply_flow_ * 0.5886f) * 60.0f * RHO_IMP) / 7000.0f;
   float infil_mass_factor = (cfm_nat * 60.0f * RHO_IMP) / 7000.0f;
 
   vent_loss_ = vent_mass_factor * std::max(0.0f, room_w_ - supply_w_) * 7.0f;
   float loss_infil = infil_mass_factor * std::max(0.0f, room_w_ - outdoor_w_) * 7.0f;
-  net_flux_ = steam_mass_kg_hr_ / 0.453592f - (vent_loss_ + loss_infil);
 
   last_measured_steam_ = 0.0f;
   chi_eligible_ = false;
@@ -1422,6 +1421,21 @@ void HapsicController::run_diagnostics() {
   } else {
     boil_status_ = "COLD";
   }
+
+  float effective_steam_lbs_hr = 0.0f;
+  if (steam_voltage_ <= 0.0f) {
+    effective_steam_lbs_hr = 0.0f;
+  } else if (last_measured_steam_ > 0.0f) {
+    effective_steam_lbs_hr = last_measured_steam_;
+  } else {
+    int bin_idx = boiler_curve_bin_idx(steam_voltage_);
+    if (bin_idx >= 0 && boiler_curve_counts_[bin_idx] >= BOILER_CURVE_MIN_SAMPLES && boiler_curve_[bin_idx] > 0.0f) {
+      effective_steam_lbs_hr = boiler_curve_[bin_idx];
+    } else {
+      effective_steam_lbs_hr = steam_mass_kg_hr_ / 0.453592f;
+    }
+  }
+  net_flux_ = effective_steam_lbs_hr - (vent_loss_ + loss_infil);
 
   // Persist to NVS every 5 minutes
   nvs_persist_counter_++;
