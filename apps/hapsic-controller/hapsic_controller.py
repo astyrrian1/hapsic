@@ -744,7 +744,7 @@ class MoistureForecast:
     RHO = 1.041  # Site dry-air approximation in kg/m³, shared with the control model.
     PRESSURE = 88.6
     WINDOW = 1800
-    DEFAULTS = dict(volume_m3=1060.5, uptake=12.0, leakage_m3_h=138.0, exchange_h=3.0)
+    DEFAULTS = dict(volume_m3=1060.5, uptake=12.0, leakage_m3_h=51.0, exchange_h=3.0)
     ACTIVE = {"ACTIVE_CRUISE", "TURBO_PENDING", "ACTIVE_TURBO"}
     PAUSED = {"STANDBY", "HYGIENIC_PURGE", "DUCT_HOLD", "DUCT_LIMITED"}
 
@@ -1640,11 +1640,15 @@ class HapsicController(hass.Hass):
         self.fan_net_low_lb_h = 0.0
         self.fan_net_medium_lb_h = 0.0
         self.fan_optimizer_reason = "UNINITIALIZED"
+        # Empirically calibrated net envelope infiltration (51 m3/h = 30 CFM over 353h winter mass balance).
+        self.natural_infiltration_cfm = float(cfg.get("natural_infiltration_cfm", 30.0))
 
         # --- SCADA & Diagnostics Memory ---
         self.active_cruise_ticks = 0
         self.calc_steam_mass = 0.0
+        self.calc_effective_steam = 0.0
         self.calc_loss_vent = 0.0
+        self.calc_loss_infil = 0.0
         self.calc_flux = 0.0
         self.max_achievable_dp = 0.0
         self.is_target_infeasible = False
@@ -2194,7 +2198,7 @@ class HapsicController(hass.Hass):
                 return False
 
             # --- 2.4 Mass Balance & Feasibility Horizon Engine ---
-            cfm_nat = 1380.0 / 17.0
+            cfm_nat = getattr(self, "natural_infiltration_cfm", 30.0)
             vent_mass_factor = ((self.supply_flow * 0.5886) * 60 * self.RHO) / 7000.0
             infil_mass_factor = (cfm_nat * 60 * self.RHO) / 7000.0
             total_mass_factor = vent_mass_factor + infil_mass_factor
@@ -3107,14 +3111,13 @@ class HapsicController(hass.Hass):
         self.chi_instant = 0.0
         self.calc_steam_mass = (self.steam_voltage / 10.0) * self.MAX_CAPACITY
 
-        cfm_nat = 1380.0 / 17.0
+        cfm_nat = getattr(self, "natural_infiltration_cfm", 30.0)
 
         vent_mass_factor = ((self.supply_flow * 0.5886) * 60 * self.RHO) / 7000.0
         infil_mass_factor = (cfm_nat * 60 * self.RHO) / 7000.0
 
         self.calc_loss_vent = vent_mass_factor * max(0, self.room_w - self.supply_w)
-        loss_infil = infil_mass_factor * max(0, self.room_w - self.outdoor_w)
-        self.calc_flux = self.calc_steam_mass - (self.calc_loss_vent + loss_infil)
+        self.calc_loss_infil = infil_mass_factor * max(0, self.room_w - self.outdoor_w)
 
         self._last_measured_steam = 0.0
         # Recovery may bypass ignition stasis. Keep this observation separate
@@ -3150,6 +3153,24 @@ class HapsicController(hass.Hass):
 
             else:
                 self.chi_instant = 0.0
+
+        # Use live measured delivery (or learned boiler curve bin) for net moisture flux instead of linear V/10.
+        if self.steam_voltage <= 0.0:
+            effective_steam = 0.0
+        elif self._last_measured_steam > 0.0:
+            effective_steam = self._last_measured_steam
+        else:
+            bin_idx = self._boiler_curve_bin_idx(self.steam_voltage)
+            if (
+                bin_idx >= 0
+                and self.boiler_curve_counts[bin_idx] >= self.BOILER_CURVE_MIN_SAMPLES
+                and self.boiler_curve[bin_idx] > 0.0
+            ):
+                effective_steam = self.boiler_curve[bin_idx]
+            else:
+                effective_steam = self.calc_steam_mass
+        self.calc_effective_steam = effective_steam
+        self.calc_flux = effective_steam - (self.calc_loss_vent + self.calc_loss_infil)
 
         if self.tick_counter % 60 == 0:
             self._checkpoint_learning()
@@ -3283,7 +3304,11 @@ class HapsicController(hass.Hass):
             },
             "physics": {
                 "flux_net": round(self.calc_flux, 2) if hasattr(self, 'calc_flux') else 0.0,
-                "loss_vent": round(self.calc_loss_vent, 2) if hasattr(self, 'calc_loss_vent') else 0.0
+                "loss_vent": round(self.calc_loss_vent, 2) if hasattr(self, 'calc_loss_vent') else 0.0,
+                "loss_infil": round(self.calc_loss_infil, 2) if hasattr(self, 'calc_loss_infil') else 0.0,
+                "effective_steam_lbs_hr": (
+                    round(self.calc_effective_steam, 2) if hasattr(self, "calc_effective_steam") else 0.0
+                ),
             },
             "advisory": {
                 "economy_active": self.economy_advisory_active,

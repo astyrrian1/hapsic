@@ -55,7 +55,7 @@ def test_dashboard_uses_estimates_and_has_no_clipped_health_scale():
     ({"status": "above_estimate"}, "Above the current estimate"),
     ({"status": "eta", "eta_h": 1.999, "source": "duct_estimate", "limit_c": 7.0,
       "air_only_h": 0.5, "instant_storage_h": 6,
-      "delivery_kg_h": 1.82, "loss_kg_h": 1.0, "required_kg_h": 1.4, "seconds": 1800}, "2 h 00 min"),
+      "delivery_kg_h": 1.82, "loss_kg_h": 1.0, "required_kg_h": 1.4, "net_kg_h": 0.82, "seconds": 1800}, "2 h 00 min"),
 ])
 def test_mission_control_forecast(data, expected):
     dashboard = yaml.safe_load((ROOT / "dashboards/mission-control.yaml").read_text())
@@ -69,5 +69,6 @@ def test_mission_control_forecast(data, expected):
         assert "44.6°F" in rendered and "4.01 lb/h" in rendered and "Uncalibrated" in rendered
         assert "30 min" in rendered and "6 h 00 min" in rendered and "Provisional" in rendered
         assert "2.20 lb/h |\n| Needed at target | 3.09 lb/h |" in rendered
+        assert "+1.81 lb/h" in rendered and "+0.93 lb/h" in rendered and "will reach target" in rendered
     expired = template.render(states=lambda _: "unavailable", state_attr=lambda *_: data)
     assert "Forecast unavailable" in expired and "lb/h" not in expired

@@ -81,6 +81,14 @@ views:
               | Air exchange loss | {{ '%.2f' | format(f.loss_kg_h / 0.45359237) }} lb/h |
               {% if f.get('required_kg_h') is number -%}
               | Needed at target | {{ '%.2f' | format(f.required_kg_h / 0.45359237) }} lb/h |
+              {% endif -%}
+              {% if f.get('net_kg_h') is number -%}
+              {% set net_lb = f.net_kg_h / 0.45359237 -%}
+              | **Net moisture** | **{{ '%+.2f' | format(net_lb) }} lb/h** ({{ 'gaining' if net_lb > 0.05 else 'losing' if net_lb < -0.05 else 'steady' }}) |
+              {% endif -%}
+              {% if f.get('required_kg_h') is number -%}
+              {% set margin_lb = (f.delivery_kg_h - f.required_kg_h) / 0.45359237 -%}
+              | **Margin vs target** | **{{ '%+.2f' | format(margin_lb) }} lb/h** ({{ 'will reach target' if margin_lb > 0 else 'short of target' }}) |
               {% endif %}
 
               {{ 'Baseline-corrected delivery' if f.source == 'baseline_corrected' else 'Uncalibrated duct estimate' }}.
