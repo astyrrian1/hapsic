@@ -876,8 +876,8 @@ float HapsicController::baseline_startup_pulse() const {
   return 4.0f;
 }
 
-bool HapsicController::startup_plume_saturates() const {
-  if (!std::isfinite(supply_flow_) || supply_flow_ < 20.0f || !std::isfinite(supply_t_) || !std::isfinite(supply_w_))
+bool HapsicController::startup_plume_saturates_at(float flow_m3h) const {
+  if (!std::isfinite(flow_m3h) || flow_m3h < 20.0f || !std::isfinite(supply_t_) || !std::isfinite(supply_w_))
     return false;
   const double pulse = std::max(baseline_startup_pulse(), startup_pulse_lb_h_);
   const double temp_c = static_cast<double>(supply_t_) - 0.25;
@@ -885,9 +885,13 @@ bool HapsicController::startup_plume_saturates() const {
   if (sat_vp <= 0.0)
     return false;
   const double w_kg_kg =
-      static_cast<double>(supply_w_) / 1000.0 + pulse * 0.45359237 / (1.041 * static_cast<double>(supply_flow_));
+      static_cast<double>(supply_w_) / 1000.0 + pulse * 0.45359237 / (1.041 * static_cast<double>(flow_m3h));
   const double vapor_p = static_cast<double>(P_ATM) * w_kg_kg / (0.62198 + w_kg_kg);
   return (100.0 * vapor_p / sat_vp) >= 100.0;
+}
+
+bool HapsicController::startup_plume_saturates() const {
+  return startup_plume_saturates_at(supply_flow_);
 }
 
 std::string HapsicController::evaluate_optimal_fan_speed(const std::string &current_speed) {
@@ -955,12 +959,25 @@ void HapsicController::run_fan_optimizer() {
     return;
   const float midpoint = 0.5f * (fan_low_m3h_ + fan_medium_m3h_);
   const std::string current = (supply_flow_ < midpoint) ? "Low" : "Medium";
-  const std::string choice = evaluate_optimal_fan_speed(current);
+  std::string choice = evaluate_optimal_fan_speed(current);
+  const bool low_startup_blocked =
+      (steam_voltage_ < SOLENOID_MIN) && (startup_screen_blocked_ || startup_plume_saturates_at(fan_low_m3h_));
+  const bool low_braked = (current == "Low") && anti_cycle_braked_;
+  bool urgent_medium = false;
+  if (low_braked || (current == "Low" && low_startup_blocked)) {
+    choice = "Medium";
+    fan_optimizer_recommended_ = "Medium";
+    urgent_medium = true;
+  } else if (current == "Medium" && choice == "Low" && low_startup_blocked) {
+    choice = "Medium";
+    fan_optimizer_recommended_ = "Medium";
+  }
   if (choice == current)
     return;
-  if ((static_cast<int>(tick_counter_) - fan_optimizer_last_switch_ticks_) < fan_optimizer_dwell_ticks_)
+  if (!urgent_medium &&
+      (static_cast<int>(tick_counter_) - fan_optimizer_last_switch_ticks_) < fan_optimizer_dwell_ticks_)
     return;
-  if (current == "Medium" && choice == "Low" && steam_voltage_ > SOLENOID_MIN && duct_rh_ >= 76.0f) {
+  if (current == "Medium" && choice == "Low" && steam_voltage_ > SOLENOID_MIN && duct_rh_ >= 68.0f) {
     steam_voltage_ = SOLENOID_MIN;
     upward_rate_ticks_ = 0;
   }
@@ -1198,6 +1215,7 @@ void HapsicController::execute_loop_b() {
       active_limit_ = "STARTUP_SCREEN";
     }
   }
+  startup_screen_blocked_ = startup_screen_blocked;
 
   // Universal Directional Freezing Rule & Taper Integrator Rebasing
   if (anti_short_cycle_active || startup_screen_blocked) {

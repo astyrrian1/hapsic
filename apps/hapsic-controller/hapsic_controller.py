@@ -1626,6 +1626,7 @@ class HapsicController(hass.Hass):
         self.anti_cycle_run_ticks = 0
         self.anti_cycle_braked = False
         self.startup_pulse_lb_h = 4.0
+        self.startup_screen_blocked = False
 
         # --- Built-in Low(290) <-> Medium(355) Mass-Balance Fan Optimizer ---
         cfg = self.args if isinstance(getattr(self, "args", None), dict) else {}
@@ -2649,21 +2650,24 @@ class HapsicController(hass.Hass):
             return min(4.6, max(4.0, curve[0] * 1.4))
         return 4.0
 
-    def _startup_plume_saturates(self):
-        """Return True if an unheated startup plume at current inlet air would reach >=100% RH."""
-        flow = getattr(self, "supply_flow", math.nan)
+    def _startup_plume_saturates_at(self, flow_m3h):
+        """Return True if an unheated startup plume at flow_m3h would reach >=100% RH."""
         supply_t = getattr(self, "supply_t", math.nan)
         supply_w = getattr(self, "supply_w", math.nan)
-        if not (math.isfinite(flow) and flow >= 20.0 and math.isfinite(supply_t) and math.isfinite(supply_w)):
+        if not (math.isfinite(flow_m3h) and flow_m3h >= 20.0 and math.isfinite(supply_t) and math.isfinite(supply_w)):
             return False
         pulse = max(self.baseline_startup_pulse(), getattr(self, "startup_pulse_lb_h", 4.0))
         temp_c = (supply_t - 32.0) * 5.0 / 9.0 - 0.25
         sat_vp = self.get_saturation_vapor_pressure(temp_c)
         if sat_vp <= 0:
             return False
-        w_kg_kg = supply_w / 7000.0 + pulse * 0.45359237 / (1.041 * flow)
+        w_kg_kg = supply_w / 7000.0 + pulse * 0.45359237 / (1.041 * flow_m3h)
         vapor_p = self.P_ATM * w_kg_kg / (0.62198 + w_kg_kg)
         return (100.0 * vapor_p / sat_vp) >= 100.0
+
+    def _startup_plume_saturates(self):
+        """Return True if an unheated startup plume at current inlet air would reach >=100% RH."""
+        return self._startup_plume_saturates_at(getattr(self, "supply_flow", math.nan))
 
     def evaluate_optimal_fan_speed(self, current_speed="Medium"):
         """Choose Low or Medium by comparing net house moisture (absorbable steam - ERV exhaust loss)."""
@@ -2741,14 +2745,36 @@ class HapsicController(hass.Hass):
             return
 
         choice, net_lo, net_med = self.evaluate_optimal_fan_speed(speed)
+        low_startup_blocked = (
+            self.steam_voltage < 3.5
+            and (getattr(self, "startup_screen_blocked", False) or self._startup_plume_saturates_at(self.fan_low_m3h))
+        )
+        low_braked = speed == "Low" and getattr(self, "anti_cycle_braked", False)
+        urgent_reason = None
+        if low_braked:
+            choice = "Medium"
+            self.fan_optimizer_recommended = "Medium"
+            urgent_reason = "LOW_EARLY_BRAKE"
+        elif speed == "Low" and low_startup_blocked:
+            choice = "Medium"
+            self.fan_optimizer_recommended = "Medium"
+            urgent_reason = "LOW_STARTUP_BLOCKED"
+        elif speed == "Medium" and choice == "Low" and low_startup_blocked:
+            choice = "Medium"
+            self.fan_optimizer_recommended = "Medium"
+            self.fan_optimizer_reason = "HOLD_MED_FOR_START"
+
         if choice == speed:
             return
-        if (self.tick_counter - self.fan_optimizer_last_switch_ticks) < self.fan_optimizer_dwell_ticks:
+        if (
+            not urgent_reason
+            and (self.tick_counter - self.fan_optimizer_last_switch_ticks) < self.fan_optimizer_dwell_ticks
+        ):
             self.fan_optimizer_reason = "DWELL_HOLD"
             return
 
-        # Downshifting Medium -> Low while duct is already warm/wet: cap steam to minimum fire first.
-        if speed == "Medium" and choice == "Low" and self.steam_voltage > 3.5 and getattr(self, "duct_rh", 0.0) >= 76.0:
+        # Downshifting Medium -> Low while duct is already warm/moist: cap steam to minimum fire first.
+        if speed == "Medium" and choice == "Low" and self.steam_voltage > 3.5 and getattr(self, "duct_rh", 0.0) >= 68.0:
             self.steam_voltage = 3.5
             self.upward_rate_ticks = 0
 
@@ -2758,7 +2784,7 @@ class HapsicController(hass.Hass):
             option=choice,
         )
         self.fan_optimizer_last_switch_ticks = self.tick_counter
-        self.fan_optimizer_reason = f"SWITCHED_TO_{choice.upper()}"
+        self.fan_optimizer_reason = urgent_reason or f"SWITCHED_TO_{choice.upper()}"
         self.log(
             f"FAN OPTIMIZER: {speed} -> {choice} (net_low={net_lo:.2f} lb/h, net_med={net_med:.2f} lb/h)",
             level="INFO",
@@ -2951,6 +2977,7 @@ class HapsicController(hass.Hass):
                 self.stasis_active = False
                 self.stasis_timer = 0
                 startup_screen_blocked = True
+        self.startup_screen_blocked = startup_screen_blocked
 
         # Universal Directional Freezing Rule & Taper Integrator Rebasing
         if anti_short_cycle_active or startup_screen_blocked:
