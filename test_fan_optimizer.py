@@ -36,7 +36,6 @@ def make_app(tmp_path, states_override=None, args_override=None):
     app.initialize()
     app.fsm_state = "ACTIVE_CRUISE"
     app.supply_flow = 355.0
-    app.bypass_pct = 0.0
     app.duct_ema_t = 63.0
     app.duct_rh = 72.0
     app.room_t = 70.0
@@ -136,11 +135,11 @@ def test_stands_down_during_bypass_recovery_or_non_cruise(tmp_path):
     app.duct_ema_t = 68.0
     _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
 
-    app.bypass_pct = 25.0
+    app.bypass_state = 25.0
     app._run_fan_optimizer()
     assert not [kw for svc, kw in app.calls if svc == "select/select_option"]
 
-    app.bypass_pct = 0.0
+    app.bypass_state = 0.0
     app.fsm_state = "STANDBY"
     app._run_fan_optimizer()
     assert not [kw for svc, kw in app.calls if svc == "select/select_option"]
