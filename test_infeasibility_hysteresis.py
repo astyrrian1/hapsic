@@ -399,6 +399,33 @@ def test_initial_state_is_false():
                  "initial_state_is_false")
 
 
+def test_max_achievable_dp_respects_78_rh_duct_cap():
+    """Model limit must be bounded by the 78%-RH duct absorption ceiling, not uncapped boiler max."""
+    c = make_controller({
+        "sensor.hapsic_supply_flow": 355.0,
+        "sensor.hapsic_extract_flow": 355.0,
+        "sensor.hapsic_cleansed_supply_temp": 59.4,
+        "sensor.hapsic_cleansed_supply_rh": 44.0,
+        "sensor.hapsic_cleansed_post_steam_temp": 62.1,
+        "sensor.hapsic_cleansed_post_steam_rh": 75.0,
+        "sensor.zehnder_comfoair_q_a4cb9c_outdoor_air_temperature": 25.0,
+        "sensor.zehnder_comfoair_q_a4cb9c_outdoor_air_humidity": 55.0,
+        "input_number.humidifier_max_capacity": 4.77,
+    })
+    c.natural_infiltration_cfm = 56.5 * 0.5886
+    tick(c, 5)
+    capped_dp = c.max_achievable_dp
+    # At 355 m3/h & 62.1F duct temp, 78% RH cap is ~4.21 lb/h -> ~52.0F (not ~53.6F from 4.77 lb/h)
+    assert_true(51.3 <= capped_dp <= 52.5,
+                f"duct_capped_max_achievable_dp (got={capped_dp:.2f}F)")
+
+    # Raising boiler nameplate to 8.0 lb/h cannot push max_achievable_dp past the 78% duct ceiling
+    c.states["input_number.humidifier_max_capacity"] = 8.0
+    tick(c, 5)
+    assert_true(abs(c.max_achievable_dp - capped_dp) < 0.05,
+                f"oversized_boiler_still_duct_capped (base={capped_dp:.2f}F, 8lb={c.max_achievable_dp:.2f}F)")
+
+
 # -------------------------------------------------------------------------
 # Main (standalone runner)
 # -------------------------------------------------------------------------
@@ -417,6 +444,7 @@ if __name__ == "__main__":
     test_set_to_clear_requires_crossing_full_deadband()
     test_multiple_set_clear_cycles_no_drift()
     test_high_capacity_widens_achievable_range()
+    test_max_achievable_dp_respects_78_rh_duct_cap()
 
     print()
     for r in results:

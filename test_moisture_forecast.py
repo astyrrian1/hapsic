@@ -486,3 +486,85 @@ def test_e2e_adaptive_leakage_through_diagnostics_to_dashboard(monkeypatch, tmp_
         diag.terminate()
 
 
+def test_adaptive_leakage_fast_cold_start_and_partial_window_restart(monkeypatch, tmp_path):
+    """Cold start converges within 8h (4 windows), partial windows survive short restarts, stale/faulted ones clear."""
+    leak_path = tmp_path / "envelope-leakage-restart.json"
+
+    rig = ControllerRig(monkeypatch, args={"leakage_path": str(leak_path)})
+    c = rig.controller
+    c.fsm_state = "ACTIVE_CRUISE"
+    c.dt = 60.0
+    c.supply_flow = 355.0
+    c.bypass_state = 0.0
+    c.steam_voltage = 5.5
+    c.boil_achieved = True
+    c.stasis_active = False
+    c.room_w = 56.5
+    c.supply_w = 38.0
+    c.outdoor_w = 14.0
+    rho = c.ADAPTIVE_LEAKAGE_RHO_SI
+    true_leak = 115.0
+    c._last_measured_steam = (
+        rho * 355.0 * (56.5 - 38.0) / 7000.0 + rho * true_leak * (56.5 - 14.0) / 7000.0
+    ) / 0.45359237
+
+    # Run 90 minutes (90 ticks of 60s) -> partial window checkpointed on disk, window #1 not yet closed
+    for _ in range(90):
+        rig.clock.advance(60.0)
+        c._update_adaptive_leakage()
+    assert c.adaptive_leakage_windows == 0
+    assert leak_path.exists()
+
+    # Simulate a 60-second AppDaemon restart: fresh controller restores partial 90-min accumulator!
+    rig2 = ControllerRig(monkeypatch, initialize=False, args={"leakage_path": str(leak_path)})
+    rig2.clock.elapsed = rig.clock.elapsed + 60.0
+    rig2.controller.initialize()
+    c2 = rig2.controller
+    assert c2._leak_window_sec == pytest.approx(5400.0)
+    c2.fsm_state = "ACTIVE_CRUISE"
+    c2.dt = 60.0
+    c2.supply_flow = 355.0
+    c2.bypass_state = 0.0
+    c2.steam_voltage = 5.5
+    c2.boil_achieved = True
+    c2.stasis_active = False
+    c2.room_w = 56.5
+    c2.supply_w = 38.0
+    c2.outdoor_w = 14.0
+    c2._last_measured_steam = c._last_measured_steam
+
+    # Remaining 30 minutes (30 ticks) completes window #1 seamlessly!
+    for _ in range(30):
+        rig2.clock.advance(60.0)
+        c2._update_adaptive_leakage()
+    assert c2.adaptive_leakage_windows == 1
+
+    # 3 more windows (4 total = 8 hours) must converge fast (> 85 m³/h, not stuck near 56 m³/h!)
+    for _ in range(120 * 3):
+        rig2.clock.advance(60.0)
+        c2._update_adaptive_leakage()
+    assert c2.adaptive_leakage_windows == 4
+    assert c2.leakage_m3_h > 85.0, f"Cold start too slow: {c2.leakage_m3_h:.1f} m3/h after 4 windows"
+
+    # Stale partial window (> 15 min outage) must NOT be restored on restart
+    for _ in range(40):  # 40 min into window #5 -> partial checkpoint saved
+        rig2.clock.advance(60.0)
+        c2._update_adaptive_leakage()
+    rig3 = ControllerRig(monkeypatch, initialize=False, args={"leakage_path": str(leak_path)})
+    rig3.clock.elapsed = rig2.clock.elapsed + 1800.0  # 30-minute outage (> 900s max gap)
+    rig3.controller.initialize()
+    assert rig3.controller._leak_window_sec == pytest.approx(0.0)
+    assert rig3.controller.adaptive_leakage_windows == 4
+    assert rig3.controller.leakage_m3_h == pytest.approx(c2.leakage_m3_h, abs=0.05)
+
+    # FAULT must clear the persisted partial window on disk so an immediate restart cannot resurrect it
+    c2.fsm_state = "FAULT"
+    c2._invalidate_current_diagnostics()
+    saved_after_fault = json.loads(leak_path.read_text())
+    assert "partial" not in saved_after_fault
+    rig4 = ControllerRig(monkeypatch, initialize=False, args={"leakage_path": str(leak_path)})
+    rig4.clock.elapsed = rig2.clock.elapsed + 10.0
+    rig4.controller.initialize()
+    assert rig4.controller._leak_window_sec == pytest.approx(0.0)
+
+
