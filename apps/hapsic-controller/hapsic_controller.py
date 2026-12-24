@@ -1492,6 +1492,12 @@ class HapsicController(hass.Hass):
     REFILL_FREEZE_TICKS = 24                    # Up to 120s freeze across fill + re-boil recovery
     NEAR_CEILING_RH = 74.0                      # Slow upward slew & bound integrator near 78% RH cap
     NEAR_CEILING_UP_SLEW_TICKS = 36             # 180s per +0.5 V step near ceiling (vs 60s below 74%)
+    ECO_TARGET_MARGIN_F = 1.0                   # Target 1.0F below max_achievable_dp for sustainable cruise
+    ECO_TARGET_FLOOR_F = 35.0                   # Safety floor (wood/instruments)
+    ECO_TARGET_STEP_HYSTERESIS_F = 0.5          # Minimum move before adjusting active eco target
+    ECO_TARGET_ENGAGE_TICKS = 60                # 5 min sustained infeasibility before shedding target
+    ECO_TARGET_REVERT_TICKS = 60                # 5 min sustained feasibility before restoring user goal
+    ECO_TARGET_HIGH_INFIL_M3H = 90.0            # Threshold to attribute shedding to high infiltration
 
     def _restore_learning(self, restore=True):
         """Restore counted learning; never infer training from a positive rate."""
@@ -1951,6 +1957,16 @@ class HapsicController(hass.Hass):
         self.calc_flux = 0.0
         self.max_achievable_dp = 0.0
         self.is_target_infeasible = False
+        self._last_boiler_max_lb_h = math.nan
+        self._last_duct_cap_78_lb_h = math.nan
+        self.eco_auto_target_enabled = bool(cfg.get("eco_auto_target_enabled", True))
+        self.effective_target_dp = 0.0
+        self.eco_target_active = False
+        self.eco_target_reason = "NONE"
+        self.eco_target_last_transition = "NONE"
+        self.eco_target_prev_dp = None
+        self.eco_infeasible_ticks = 0
+        self.eco_feasible_ticks = 0
         self.chi_instant = 0.0
 
         # --- Economy Advisory (observe-only; never changes target) ---
@@ -2503,7 +2519,9 @@ class HapsicController(hass.Hass):
             total_mass_factor = vent_mass_factor + infil_mass_factor
 
             if total_mass_factor > 0:
-                achievable_steam = self.get_effective_max_capacity()
+                boiler_max = self.get_effective_max_capacity()
+                achievable_steam = boiler_max
+                duct_cap_78 = math.nan
                 if math.isfinite(self.supply_t):
                     duct_t_est = self.supply_t + 1.5
                     if self.duct_ema_t is not None and math.isfinite(self.duct_ema_t):
@@ -2512,10 +2530,14 @@ class HapsicController(hass.Hass):
                     if w_78 is not None and math.isfinite(w_78):
                         duct_cap_78 = vent_mass_factor * max(0.0, w_78 - self.supply_w)
                         achievable_steam = min(achievable_steam, duct_cap_78)
+                self._last_boiler_max_lb_h = boiler_max
+                self._last_duct_cap_78_lb_h = duct_cap_78
                 steam_plus_supply = achievable_steam + (vent_mass_factor * self.supply_w)
                 max_room_w = (steam_plus_supply + (infil_mass_factor * self.outdoor_w)) / total_mass_factor
                 self.max_achievable_dp = self.calc_dp_from_w(max_room_w)
             else:
+                self._last_boiler_max_lb_h = math.nan
+                self._last_duct_cap_78_lb_h = math.nan
                 self.max_achievable_dp = self.supply_dp
 
             # Evaluated strictly for Telemetry & Windup protection
@@ -2524,6 +2546,8 @@ class HapsicController(hass.Hass):
                 self.is_target_infeasible = True
             elif self.target_room_dp < (self.max_achievable_dp - 0.5):
                 self.is_target_infeasible = False
+            if not getattr(self, "eco_target_active", False):
+                self.effective_target_dp = self.target_room_dp
 
             # The control loop can debounce missing values. Reusing those
             # cached readings would invent new intervals of steam delivery.
@@ -2743,6 +2767,7 @@ class HapsicController(hass.Hass):
             self.publish_telemetry()
             return
 
+        self._update_eco_target()
         self.evaluate_fsm()
 
         if self.tick_counter % 12 == 0:
@@ -2791,6 +2816,112 @@ class HapsicController(hass.Hass):
     # 5. FINITE STATE MACHINE
     # =========================================================================
 
+    def _classify_eco_target_reason(self):
+        boiler_max = getattr(self, "_last_boiler_max_lb_h", math.nan)
+        duct_cap = getattr(self, "_last_duct_cap_78_lb_h", math.nan)
+        duct_limited = (
+            math.isfinite(duct_cap)
+            and math.isfinite(boiler_max)
+            and (duct_cap + 0.05) < boiler_max
+        )
+        leak_m3h = getattr(self, "natural_infiltration_cfm", 30.0) / 0.5886
+        high_infil = math.isfinite(leak_m3h) and leak_m3h >= self.ECO_TARGET_HIGH_INFIL_M3H
+        if duct_limited and high_infil:
+            return "COLD_SUPPLY_AND_INFILTRATION"
+        if duct_limited:
+            return "COLD_SUPPLY_DUCT_CAP"
+        if high_infil:
+            return "HIGH_INFILTRATION"
+        return "BOILER_CAPACITY"
+
+    def _update_eco_target(self):
+        """Transiently shed effective dew-point target during sustained infeasible conditions
+        and automatically revert to the human's goal once conditions recover.
+        Never mutates self.target_room_dp (the human's input_number goal).
+        """
+        if (
+            not getattr(self, "eco_auto_target_enabled", True)
+            or not math.isfinite(self.target_room_dp)
+            or not math.isfinite(self.max_achievable_dp)
+        ):
+            if getattr(self, "eco_target_active", False):
+                self.eco_target_prev_dp = self.effective_target_dp
+                self.eco_target_active = False
+                self.eco_target_last_transition = "DISABLED"
+            self.effective_target_dp = self.target_room_dp
+            self.eco_target_reason = "NONE"
+            self.eco_infeasible_ticks = 0
+            self.eco_feasible_ticks = 0
+            return
+
+        proposed = round(
+            max(self.ECO_TARGET_FLOOR_F, min(self.target_room_dp, self.max_achievable_dp - self.ECO_TARGET_MARGIN_F)),
+            1,
+        )
+
+        # If the user manually lowers their goal to or below the active eco target, revert cleanly.
+        if self.eco_target_active and self.target_room_dp <= self.effective_target_dp:
+            self.eco_target_prev_dp = self.effective_target_dp
+            self.eco_target_active = False
+            self.effective_target_dp = self.target_room_dp
+            self.eco_target_reason = "NONE"
+            self.eco_target_last_transition = "REVERTED"
+            self.eco_infeasible_ticks = 0
+            self.eco_feasible_ticks = 0
+            self.log(
+                f"ECO TARGET REVERTED: User lowered goal to {self.target_room_dp:.1f}F "
+                f"(was eco {self.eco_target_prev_dp:.1f}F).",
+                level="INFO",
+            )
+            return
+
+        if not self.eco_target_active:
+            self.effective_target_dp = self.target_room_dp
+            self.eco_target_reason = "NONE"
+            self.eco_feasible_ticks = 0
+            if self.is_target_infeasible and proposed < (self.target_room_dp - 0.1):
+                self.eco_infeasible_ticks += 1
+                if self.eco_infeasible_ticks >= self.ECO_TARGET_ENGAGE_TICKS:
+                    self.eco_target_active = True
+                    self.eco_target_prev_dp = self.target_room_dp
+                    self.effective_target_dp = proposed
+                    self.eco_target_reason = self._classify_eco_target_reason()
+                    self.eco_target_last_transition = "REDUCED"
+                    self.eco_infeasible_ticks = 0
+                    self.eco_feasible_ticks = 0
+                    self.log(
+                        f"ECO TARGET ENGAGED: Goal {self.target_room_dp:.1f}F -> Eco {self.effective_target_dp:.1f}F "
+                        f"(reason={self.eco_target_reason}, max_ach={self.max_achievable_dp:.1f}F).",
+                        level="INFO",
+                    )
+            else:
+                self.eco_infeasible_ticks = 0
+            return
+
+        # Currently active: check for sustained feasibility to auto-revert.
+        self.eco_infeasible_ticks = 0
+        if not self.is_target_infeasible:
+            self.eco_feasible_ticks += 1
+            if self.eco_feasible_ticks >= self.ECO_TARGET_REVERT_TICKS:
+                self.eco_target_prev_dp = self.effective_target_dp
+                self.eco_target_active = False
+                self.effective_target_dp = self.target_room_dp
+                self.eco_target_reason = "NONE"
+                self.eco_target_last_transition = "REVERTED"
+                self.eco_feasible_ticks = 0
+                self.log(
+                    f"ECO TARGET REVERTED: Restored human goal {self.target_room_dp:.1f}F "
+                    f"(was eco {self.eco_target_prev_dp:.1f}F, max_ach={self.max_achievable_dp:.1f}F).",
+                    level="INFO",
+                )
+                return
+        else:
+            self.eco_feasible_ticks = 0
+
+        self.eco_target_reason = self._classify_eco_target_reason()
+        if self.is_target_infeasible and abs(proposed - self.effective_target_dp) >= self.ECO_TARGET_STEP_HYSTERESIS_F:
+            self.effective_target_dp = proposed
+
     def evaluate_fsm(self):
         if self.fsm_state in ["ACTIVE_CRUISE", "ACTIVE_TURBO"]:
             self.active_cruise_ticks += 1
@@ -2806,9 +2937,13 @@ class HapsicController(hass.Hass):
                 self.boil_achieved = False
             return
 
+        active_target_dp = getattr(self, "effective_target_dp", self.target_room_dp)
+        if not math.isfinite(active_target_dp) or active_target_dp <= 0.0:
+            active_target_dp = self.target_room_dp
+
         if self.fsm_state == "STANDBY":
-            if self.room_dp < (self.target_room_dp - 1.0):
-                deficit = self.target_room_dp - self.room_dp
+            if self.room_dp < (active_target_dp - 1.0):
+                deficit = active_target_dp - self.room_dp
                 self.log(f"FSM TRANSITION: STANDBY -> ACTIVE_CRUISE. Deficit {deficit:.2f}F", level="INFO")
                 self.fsm_state = "ACTIVE_CRUISE"
                 self.integrator_a = 0.0
@@ -2830,6 +2965,7 @@ class HapsicController(hass.Hass):
                 self.execute_loop_a()
 
         elif self.fsm_state == "ACTIVE_CRUISE":
+            # Safety guardrail: HYGIENIC_PURGE always checks the human goal, never a shed eco target.
             if self.room_dp >= (self.target_room_dp + 1.0):
                 self.log("FSM TRANSITION: ACTIVE_CRUISE -> HYGIENIC_PURGE.", level="INFO")
                 self.fsm_state = "HYGIENIC_PURGE"
@@ -2838,13 +2974,13 @@ class HapsicController(hass.Hass):
                 self.call_service("button/press", entity_id="button.zehnder_comfoair_q_a4cb9c_boost_15_min")
                 return
 
-            room_deficit = self.target_room_dp - self.room_dp
+            room_deficit = active_target_dp - self.room_dp
 
-            # Target Met: Room DP at or above setpoint → coast to STANDBY
+            # Target Met: Room DP at or above effective setpoint → coast to STANDBY
             if room_deficit <= 0.0:
                 self.log(
                     f"FSM TRANSITION: ACTIVE_CRUISE -> STANDBY (Target Met: "
-                    f"room={self.room_dp:.1f}F >= target={self.target_room_dp:.1f}F).",
+                    f"room={self.room_dp:.1f}F >= target={active_target_dp:.1f}F).",
                     level="INFO",
                 )
                 self.fsm_state = "STANDBY"
@@ -2884,7 +3020,7 @@ class HapsicController(hass.Hass):
                 self.turbo_lockout_ticks = 360
 
         elif self.fsm_state == "ACTIVE_TURBO":
-            if (self.target_room_dp - self.room_dp) < 1.0:
+            if (active_target_dp - self.room_dp) < 1.0:
                 self.log("FSM TRANSITION: ACTIVE_TURBO -> ACTIVE_CRUISE.", level="INFO")
                 self.call_service("button/press", entity_id="button.zehnder_comfoair_q_a4cb9c_boost_off")
                 self.fsm_state = "ACTIVE_CRUISE"
@@ -2939,8 +3075,10 @@ class HapsicController(hass.Hass):
 
         dt_factor = (self.dt * 12.0) / 60.0
 
-        # Paradox Fix: Loop A evaluates raw User Target directly
-        active_target_dp = self.target_room_dp
+        # Loop A tracks the transient eco effective target when active, otherwise the human goal.
+        active_target_dp = getattr(self, "effective_target_dp", self.target_room_dp)
+        if not math.isfinite(active_target_dp) or active_target_dp <= 0.0:
+            active_target_dp = self.target_room_dp
 
         error = active_target_dp - self.room_dp
         Kp, Ki = 2.0, 0.1
@@ -2954,7 +3092,7 @@ class HapsicController(hass.Hass):
         # Strict Directional Freezing (Feasibility & Hardware Clamps)
         freeze_integrator = False
 
-        if self.is_target_infeasible and error > 0:
+        if self.is_target_infeasible and not getattr(self, "eco_target_active", False) and error > 0:
             freeze_integrator = True
         elif ideal_output < min_clamp and error < 0:
             freeze_integrator = True
@@ -3910,7 +4048,28 @@ class HapsicController(hass.Hass):
             "process": {
                 "user_target": round(self.target_room_dp, 2),
                 "effective_target": round(
-                    self.max_achievable_dp if self.is_target_infeasible else self.target_room_dp, 2
+                    getattr(self, "effective_target_dp", self.target_room_dp)
+                    if math.isfinite(getattr(self, "effective_target_dp", self.target_room_dp))
+                    and getattr(self, "effective_target_dp", self.target_room_dp) > 0.0
+                    else self.target_room_dp,
+                    2,
+                ),
+                "eco_target_active": bool(getattr(self, "eco_target_active", False)),
+                "eco_target_delta_f": round(
+                    (
+                        getattr(self, "effective_target_dp", self.target_room_dp)
+                        if getattr(self, "eco_target_active", False)
+                        else self.target_room_dp
+                    )
+                    - self.target_room_dp,
+                    2,
+                ),
+                "eco_target_reason": getattr(self, "eco_target_reason", "NONE"),
+                "eco_target_last_transition": getattr(self, "eco_target_last_transition", "NONE"),
+                "eco_target_prev_dp": (
+                    round(self.eco_target_prev_dp, 2)
+                    if getattr(self, "eco_target_prev_dp", None) is not None
+                    else None
                 ),
                 "is_infeasible": self.is_target_infeasible,
                 "max_achievable": round(self.max_achievable_dp, 2),
