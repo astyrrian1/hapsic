@@ -361,11 +361,11 @@ def test_multiple_set_clear_cycles_no_drift():
 
 
 def test_high_capacity_widens_achievable_range():
-    """Doubling MAX_CAPACITY should increase max_achievable_dp, which
-    may change infeasibility.  The hysteresis logic must still work
-    correctly when capacity changes shift the boundary.
+    """Doubling MAX_CAPACITY in a boiler-limited regime should increase max_achievable_dp,
+    which may change infeasibility. The hysteresis logic must still work correctly
+    when capacity changes shift the boundary.
     """
-    c = make_controller()
+    c = make_controller({"input_number.humidifier_max_capacity": 2.0})
     tick(c, 10)
     max_dp_normal = c.max_achievable_dp
 
@@ -376,7 +376,7 @@ def test_high_capacity_widens_achievable_range():
                 "high_cap_initially_infeasible")
 
     # Double capacity → max_achievable_dp should jump up
-    c.states["input_number.humidifier_max_capacity"] = 5.4
+    c.states["input_number.humidifier_max_capacity"] = 4.0
     tick(c, 5)
     max_dp_high = c.max_achievable_dp
     assert_true(max_dp_high > max_dp_normal,
@@ -415,8 +415,8 @@ def test_max_achievable_dp_respects_78_rh_duct_cap():
     c.natural_infiltration_cfm = 56.5 * 0.5886
     tick(c, 5)
     capped_dp = c.max_achievable_dp
-    # At 355 m3/h & 62.1F duct temp, 78% RH cap is ~4.21 lb/h * 0.85 sustained duty = ~3.58 lb/h -> ~49.9F
-    assert_true(49.3 <= capped_dp <= 50.5,
+    # At 355 m3/h & 62.1F duct temp, closed-form 78%-RH duct cap at D=0.90 sustained duty lands ~50.9F
+    assert_true(50.3 <= capped_dp <= 51.5,
                 f"duct_capped_max_achievable_dp (got={capped_dp:.2f}F)")
 
     # Raising boiler nameplate to 8.0 lb/h cannot push max_achievable_dp past the 78% duct ceiling
