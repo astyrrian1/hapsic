@@ -36,9 +36,15 @@ hapsic/
 - Use the `/hacs-release` workflow for the full release process
 
 ### Testing
-- Pre-push hook runs 12-stage CI automatically (lint, compile, 285+ tests)
+- Pre-push hook runs 12-stage CI automatically (lint, compile, 595+ tests)
 - Use `/presubmit` to run validation manually before committing
 - Never skip or bypass the CI pipeline
+
+### Mandatory Pre-PR Review Gate (Code, Adversarial, and Doubt Reviews)
+Before opening/merging any PR or cutting a release, run all three reviews over the full diff (ideally via a fresh-context subagent):
+- **Code review:** Verify Python ↔ C++ mathematical parity, telemetry/HA consumer contracts, clean architecture, and zero regressions.
+- **Adversarial review:** Actively try to break the change — test cold-start/stasis, canister refill dips, `78%` duct-RH ceiling, sensor dropouts/NaNs, fan-speed handback races, `HYGIENIC_PURGE` safety boundaries, and disabled/OFF-state side effects.
+- **Doubt-driven review:** Challenge every physics assumption, duty-cycle factor, constant, fallback, and test — confirm tests exercise real runtime failure and boundary conditions rather than happy paths alone.
 
 ### HACS Deployment
 - HACS installs the **entire repo** to `/addon_configs/a0d7b954_appdaemon/apps/hapsic/` (folder named after repo, not the app)
