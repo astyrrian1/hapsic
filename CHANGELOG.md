@@ -3,6 +3,14 @@
 All notable changes to the HAPSIC Controller are documented here.
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## [v2.15.1] — 2026-12-23
+
+### Live delivery visibility & updated Calibration and Model Details view
+
+- Expose `current_delivery_kg_h`, `paused_seconds`, `leakage_windows`, and `fan_optimizer` summary inside `MoistureForecast.observe()` (leaving `MoistureForecast.solve()` and C++ `forecast.h` 100% unchanged).
+- Add a **Live delivery now** row and paused-time callout (e.g., `incl. 4.5m paused`) to Mission Control **Time to target** and **Mass Balance Tracker** cards so post-pause ramp-ups are immediately distinguishable from low steam output.
+- Refresh the **Calibration and model details** subview with the live adaptive envelope leakage model, Low/Medium fan optimizer state, updated `3.5–4V` boiler curve band label, and unified rolling/live mass balance.
+
 ## [v2.15.0] — 2026-12-23
 
 ### Dynamic self-calibrating envelope leakage, unified moisture balance & faster CI

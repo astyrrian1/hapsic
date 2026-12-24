@@ -869,14 +869,29 @@ class MoistureForecast:
             return (value - 32) / 1.8
 
         building = dict(self.building)
+        physics = packet.get("physics") if isinstance(packet.get("physics"), dict) else {}
         leakage_source = "configured" if self._leakage_pinned else "prior"
         if not self._leakage_pinned:
-            physics = packet.get("physics") if isinstance(packet.get("physics"), dict) else {}
             dyn_leak = physics.get("leakage_m3_h")
             if finite(dyn_leak) and 0 <= dyn_leak <= 10000:
                 building["leakage_m3_h"] = float(dyn_leak)
                 src = physics.get("leakage_source")
                 leakage_source = src if isinstance(src, str) and src else "adaptive"
+        raw_windows = physics.get("leakage_windows", 0)
+        leakage_windows = raw_windows if type(raw_windows) is int and raw_windows >= 0 else 0
+        raw_fan = packet.get("fan_optimizer")
+        fan_optimizer = None
+        if isinstance(raw_fan, dict) and isinstance(raw_fan.get("recommended"), str):
+            net_lo = raw_fan.get("net_low_lb_h")
+            net_med = raw_fan.get("net_medium_lb_h")
+            if finite(net_lo) and finite(net_med):
+                fan_optimizer = dict(
+                    enabled=bool(raw_fan.get("enabled", False)),
+                    recommended=raw_fan["recommended"],
+                    net_low_lb_h=float(net_lo),
+                    net_medium_lb_h=float(net_med),
+                    reason=str(raw_fan.get("reason", "UNKNOWN")),
+                )
 
         context = dict(room_c=c(air["room_dp"]), target_c=c(packet["process"]["user_target"]),
                        inlet_c=c(air["pre_steam_dp"]), outside_c=c(air["outdoor_dp"]),
@@ -893,12 +908,6 @@ class MoistureForecast:
         leak_loss = leak_rate * (w_room - w_outside)
         loss_now = erv_loss + leak_loss
         required_now = vent_rate * (w_target - w_inlet) + leak_rate * (w_target - w_outside)
-        breakdown = dict(
-            erv_loss_kg_h=erv_loss,
-            leak_loss_kg_h=leak_loss,
-            leakage_m3_h=context["leakage_m3_h"],
-            leakage_source=leakage_source,
-        )
         paused = state in self.PAUSED or volts == 0
         corrected = (generation is not None and measurement.get("eligible") is True
                      and measurement.get("reason") == "OK" and measurement.get("status") == "valid"
@@ -922,14 +931,32 @@ class MoistureForecast:
             if gap < 0 or gap > 15 or self.rows[-1][1] != basis or abs(flow / self.rows[0][2] - 1) > 0.10:
                 self.rows.clear()
         if not self.rows or stamp > self.rows[-1][0]:
-            self.rows.append((stamp, basis, flow, rate, lo, hi, volts >= 9.5 and not paused))
+            self.rows.append((stamp, basis, flow, rate, lo, hi, volts >= 9.5 and not paused, paused))
         cutoff = stamp - self.WINDOW
         while len(self.rows) > 1 and self.rows[1][0] <= cutoff:
             self.rows.popleft()
         seconds = stamp - max(cutoff, self.rows[0][0])
+        paused_seconds = 0.0
+        previous = self.rows[0]
+        for row in self.rows:
+            duration = row[0] - max(cutoff, previous[0])
+            if previous[7]:
+                paused_seconds += duration
+            previous = row
+        breakdown = dict(
+            erv_loss_kg_h=erv_loss,
+            leak_loss_kg_h=leak_loss,
+            leakage_m3_h=context["leakage_m3_h"],
+            leakage_source=leakage_source,
+            leakage_windows=leakage_windows,
+            current_delivery_kg_h=rate,
+            paused_seconds=round(paused_seconds, 1),
+        )
+        if fan_optimizer is not None:
+            breakdown["fan_optimizer"] = fan_optimizer
         result = dict(source=source, seconds=round(seconds, 1), eta_h=None, status="collecting")
         if context["room_c"] >= context["target_c"]:
-            return {**result, "status": "reached", "eta_h": 0.0}
+            return {**result, **breakdown, "status": "reached", "eta_h": 0.0}
         if paused:
             return {**result, **breakdown, "status": "paused"}
         if seconds < 300:
