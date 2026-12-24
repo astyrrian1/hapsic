@@ -217,6 +217,8 @@ class HapsicController : public PollingComponent {
   void set_fan_dac(output::FloatOutput *o) { fan_dac_ = o; }
   void set_fan_speed_callback(std::function<void(const char *)> cb) { fan_speed_callback_ = std::move(cb); }
   void set_fan_optimizer_enabled(bool enabled) { fan_optimizer_enabled_ = enabled; }
+  void set_fan_high_enabled(bool enabled) { fan_high_enabled_ = enabled; }
+  void set_fan_high_m3h(float flow_m3h) { fan_high_m3h_ = flow_m3h; }
 
   // Text sensors for HA visibility
   void set_fsm_text(text_sensor::TextSensor *s) { fsm_text_ = s; }
@@ -314,6 +316,9 @@ class HapsicController : public PollingComponent {
   static constexpr float ADAPTIVE_LEAKAGE_WIN_CLIP_LO = 0.0f;
   static constexpr float ADAPTIVE_LEAKAGE_WIN_CLIP_HI = 200.0f;
   static constexpr float ADAPTIVE_LEAKAGE_PRIOR_GRAD = 0.004f;
+  static constexpr float BOILER_CURVE_RAMP_UP_SETTLE_SEC = 300.0f;
+  static constexpr float BOILER_CURVE_STEP_DOWN_SETTLE_SEC = 1800.0f;
+  static constexpr float STASIS_MIN_IGNITION_VOLTS = 4.5f;
 
   // =========================================================================
   // STATE VARIABLES
@@ -353,6 +358,7 @@ class HapsicController : public PollingComponent {
   bool boil_achieved_ = false;
   bool stasis_active_ = false;
   int stasis_timer_sec_ = 0;
+  float stasis_voltage_ = 9.5f;
   float ideal_voltage_ = 0.0f;
   int upward_rate_ticks_ = 0;
   int downward_rate_ticks_ = 0;
@@ -494,6 +500,9 @@ class HapsicController : public PollingComponent {
   static constexpr float BOILER_CURVE_ALPHA = 0.002f;
   float boiler_curve_[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   uint32_t boiler_curve_counts_[4] = {0, 0, 0, 0};
+  int curve_last_bin_ = -1;
+  float curve_bin_dwell_sec_ = 0.0f;
+  float curve_settle_required_sec_ = 0.0f;
 
   // Adaptive anti-cycling state (matches Python Digital Twin)
   bool ever_fired_ = false;
@@ -505,12 +514,15 @@ class HapsicController : public PollingComponent {
   float baseline_startup_pulse() const;
   bool startup_plume_saturates_at(float flow_m3h) const;
   bool startup_plume_saturates() const;
+  float stasis_ignition_voltage();
   void update_anti_cycle_state(bool was_firing);
 
-  // Built-in Low(290) <-> Medium(355) mass-balance fan optimizer (HA-independent via CAN PDOs)
+  // Built-in Low(290) <-> Medium(355) <-> High(547) mass-balance fan optimizer (HA-independent via CAN PDOs)
   bool fan_optimizer_enabled_ = true;
   float fan_low_m3h_ = 290.0f;
   float fan_medium_m3h_ = 355.0f;
+  float fan_high_m3h_ = 547.0f;
+  bool fan_high_enabled_ = true;
   float fan_optimizer_margin_lb_h_ = 0.15f;
   int fan_optimizer_dwell_ticks_ = 180;
   int fan_low_brake_lockout_ticks_ = 720;
@@ -520,9 +532,14 @@ class HapsicController : public PollingComponent {
   std::string fan_optimizer_reason_ = "UNINITIALIZED";
   float fan_net_low_lb_h_ = 0.0f;
   float fan_net_medium_lb_h_ = 0.0f;
+  float fan_net_high_lb_h_ = 0.0f;
   float fan_low_cap_lb_h_ = 0.0f;
+  float fan_medium_cap_lb_h_ = 0.0f;
+  bool fan_optimizer_owned_high_ = false;
+  std::string fan_optimizer_pre_high_speed_ = "Medium";
   std::function<void(const char *)> fan_speed_callback_;
   float get_min_fire_steam_rate() const;
+  bool release_owned_high(const char *reason);
   std::string evaluate_optimal_fan_speed(const std::string &current_speed);
   void run_fan_optimizer();
 

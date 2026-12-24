@@ -458,6 +458,8 @@ def test_e2e_adaptive_leakage_through_diagnostics_to_dashboard(monkeypatch, tmp_
         assert forecast["current_delivery_kg_h"] > 0
         assert forecast["paused_seconds"] == 0.0
         assert "fan_optimizer" in forecast
+        assert "net_high_lb_h" in forecast["fan_optimizer"]
+        assert forecast["fan_optimizer"]["owned_high"] is False
         assert forecast["erv_loss_kg_h"] + forecast["leak_loss_kg_h"] == pytest.approx(forecast["loss_kg_h"])
 
         # Render BOTH Mission Control cards against the live forecast output

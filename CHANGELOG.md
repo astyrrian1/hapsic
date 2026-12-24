@@ -3,6 +3,16 @@
 All notable changes to the HAPSIC Controller are documented here.
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## [v2.16.0] — 2026-12-23
+
+### Year-round 3-speed net-moisture fan optimizer, steady-state boiler curve gate & soft-start ignition (Python + ESPHome parity)
+
+- Extend the mass-balance fan optimizer across **`Low (290)` ↔ `Medium (355)` ↔ `High (547 m³/h)`** (`fan_high_m3h` & `fan_high_enabled` configurable) while keeping Zehnder's full `547 m³/h` `High` preset intact for summer night-flush cooling and bathroom/cooking Boost. Escalates to `High` only in deeply duct-RH-limited cold regimes where `High` strictly beats lower speeds by `> 0.15 lb/h`, and automatically skips `High` whenever it overshoots the boiler-limited knee.
+- Add **year-round clean ownership & handback** (`fan_optimizer_owned_high`): HAPSIC never overrides an external manual `High` or active Boost/Purge/Turbo, preserves ownership through a 60-second blower ramp/HA poll grace window, and cleanly restores `Medium` BEFORE re-enabling auto ventilation whenever leaving `ACTIVE_CRUISE` (`STANDBY`, `BYPASS_OPEN`, `FAULT`, `DRYING` recovery, or disabled). Also adds `HOLD_HIGH_RH` (≥ 78% RH downshift hold) and `MED_EARLY_BRAKE` immediate rescue.
+- Add a **steady-state `boiler_curve` settling gate** (`5 min` ramp-up settle after OFF/stasis or upward bin step; `30 min` electrode boil-down settle after any downward bin step, with remaining-settle carry-over across mid-boil-down bounces) so post-`9.5 V` canister boil-downs never poison `3.5–4 V` and cold ramp-ups never drag down `8–10 V`.
+- Add **soft-start Phase 1/2 ignition voltage** (`[4.5, 9.5] V`, capped to warmed-duct 78%-RH capacity) so cold starts on cool/tight ducts avoid overfilling the electrode canister to 100% water level while preserving full `9.5 V` overdrive whenever duct headroom allows.
+- Expose `net_high_lb_h` and `owned_high` in telemetry and `MoistureForecast` payload; verified identically across Python and ESPHome C++ with 581 pytest tests, 20 native C++ parity cases, 4/4 mutation checks, and a 998-hour real-winter replay (`+3.6 lb/day` avg net gain, `0` unsafe Low selections, `2.5` switches/day).
+
 ## [v2.15.2] — 2026-12-23
 
 ### Comprehensive Low-speed minimum-fire & anti-brake protection (Python + ESPHome parity)
