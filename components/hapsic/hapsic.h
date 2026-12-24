@@ -319,6 +319,11 @@ class HapsicController : public PollingComponent {
   static constexpr float BOILER_CURVE_RAMP_UP_SETTLE_SEC = 300.0f;
   static constexpr float BOILER_CURVE_STEP_DOWN_SETTLE_SEC = 1800.0f;
   static constexpr float STASIS_MIN_IGNITION_VOLTS = 4.5f;
+  static constexpr float REFILL_DIP_STEP_RH = 4.0f;
+  static constexpr float REFILL_DIP_DROP_RH = 6.0f;
+  static constexpr int REFILL_FREEZE_TICKS = 24;
+  static constexpr float NEAR_CEILING_RH = 74.0f;
+  static constexpr int NEAR_CEILING_UP_SLEW_TICKS = 36;
 
   // =========================================================================
   // STATE VARIABLES
@@ -507,6 +512,8 @@ class HapsicController : public PollingComponent {
   // Adaptive anti-cycling state (matches Python Digital Twin)
   bool ever_fired_ = false;
   float last_raw_duct_rh_ = NAN;
+  float refill_peak_rh_ = NAN;
+  int refill_freeze_ticks_ = 0;
   int anti_cycle_run_ticks_ = 0;
   bool anti_cycle_braked_ = false;
   float startup_pulse_lb_h_ = 4.0f;

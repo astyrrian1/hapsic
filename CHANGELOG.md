@@ -3,6 +3,15 @@
 All notable changes to the HAPSIC Controller are documented here.
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## [v2.17.0] — 2026-12-24
+
+### Refill-dip freeze, near-ceiling upward slew & cruise anti-windup (Python + ESPHome parity)
+
+- **Canister refill-dip detector & freeze (`REFILL_DIP_STEP_RH = 4%`, `REFILL_DIP_DROP_RH = 6%`, hard-bounded `120s` max):** Detects cold tap-water fill quenches during boiled cruise and freezes upward voltage slew and `integrator_b` so Loop B no longer chases a 45-second refill dip up to `7.0–7.5 V` while the fill solenoid is open (eliminating 10-minute post-refill `82%+` RH overshoots). Releases early as soon as RH rebounds within `2%` of pre-refill peak, re-anchors cleanly after `120s` max on sustained dry shifts (never re-latching), and resets cleanly on deliberate downshifts or fan speed switches.
+- **Near-ceiling upward slew (`≥ 74%` RH while boiled):** Slows upward voltage slew from `60s` (`12` ticks) to `180s` (`36` ticks) per `+0.5 V` step when already cruising near the `78%` RH cap, while preserving `60s` climb below `74%` and `30s` downward slew.
+- **Cruise `78%`-RH anti-windup cap:** Bounds `integrator_b` near `max(prev_voltage, v_ff) + 0.5 V` when cruising at `≥ 74%` RH under the `78%` cap so carried-over integrator windup never drives excess upward steps before a refill, while preserving full authority for aged canisters needing higher voltage.
+- Implemented identically in Python (`HapsicController`) and ESPHome C++ (`components/hapsic/hapsic.cpp`) with unit, integration/live-replay, native C++ parity, and mutation tests.
+
 ## [v2.16.1] — 2026-12-23
 
 ### Doubt-review hardening for owned-High ramp handback & downshift RH guard (Python + ESPHome parity)

@@ -284,6 +284,8 @@ void HapsicController::update() {
   } else {
     steam_voltage_ = 0.0f;
     last_raw_duct_rh_ = NAN;
+    refill_peak_rh_ = NAN;
+    refill_freeze_ticks_ = 0;
   }
 
   apply_recovery(fsm_state_ == ACTIVE_CRUISE || fsm_state_ == ACTIVE_TURBO || fsm_state_ == TURBO_PENDING);
@@ -1170,6 +1172,8 @@ void HapsicController::run_fan_optimizer() {
     fan_optimizer_owned_high_ = false;
   }
   fan_optimizer_last_switch_ticks_ = static_cast<int>(tick_counter_);
+  refill_peak_rh_ = NAN;
+  refill_freeze_ticks_ = 0;
   if (fan_speed_callback_) {
     fan_speed_callback_(choice.c_str());
   }
@@ -1221,13 +1225,48 @@ void HapsicController::execute_loop_b() {
 
   // Warmed-duct 78% RH cap while boiled and steaming in normal cruise
   float effective_target_dp = target_duct_dp_;
+  bool cap_78_active = false;
   if (fsm_state_ == ACTIVE_CRUISE && recovery_.record.mode == RecoveryMode::NORMAL && boil_achieved_ &&
       !stasis_active_ && prev_voltage >= SOLENOID_MIN && std::isfinite(ema_duct_temp_)) {
     auto cap_psych = MagnusTetens::calculate(ema_duct_temp_, 78.0f, P_ATM);
     if (cap_psych.is_valid) {
+      cap_78_active = cap_psych.dew_point_c < effective_target_dp;
       effective_target_dp = std::min(effective_target_dp, cap_psych.dew_point_c);
     }
   }
+
+  const float raw_rh = std::isfinite(raw_duct_rh_) ? raw_duct_rh_ : duct_rh_;
+  const float last_raw = last_raw_duct_rh_;
+  const float dt_factor = dt_ / 5.0f;
+
+  // Track canister cold-water refill dips during boiled cruise so Loop B does not chase
+  // a 45-second quench upward while the fill solenoid is open. Hard-bounded to REFILL_FREEZE_TICKS.
+  if (prev_voltage >= SOLENOID_MIN && boil_achieved_ && !stasis_active_ && std::isfinite(raw_rh)) {
+    if (refill_freeze_ticks_ > 0) {
+      refill_freeze_ticks_--;
+      const bool recovered = std::isfinite(refill_peak_rh_) && raw_rh >= (refill_peak_rh_ - 2.0f) &&
+                             (!std::isfinite(last_raw) || raw_rh >= last_raw);
+      if (recovered || refill_freeze_ticks_ == 0) {
+        refill_freeze_ticks_ = 0;
+        refill_peak_rh_ = raw_rh;
+      }
+    } else {
+      if (std::isfinite(refill_peak_rh_)) {
+        refill_peak_rh_ = std::max(raw_rh, refill_peak_rh_ - 0.15f * std::max(0.0f, dt_factor));
+      } else {
+        refill_peak_rh_ = raw_rh;
+      }
+      const bool sudden_plunge = std::isfinite(last_raw) && (last_raw - raw_rh) >= REFILL_DIP_STEP_RH;
+      const bool peak_drop = (refill_peak_rh_ - raw_rh) >= REFILL_DIP_DROP_RH;
+      if (sudden_plunge || peak_drop) {
+        refill_freeze_ticks_ = REFILL_FREEZE_TICKS;
+      }
+    }
+  } else {
+    refill_peak_rh_ = NAN;
+    refill_freeze_ticks_ = 0;
+  }
+  const bool refill_freeze_active = refill_freeze_ticks_ > 0;
 
   // Feed-Forward — compute moisture demand then invert learned boiler curve
   float target_w = MagnusTetens::target_w_from_dp(effective_target_dp, P_ATM);
@@ -1321,12 +1360,20 @@ void HapsicController::execute_loop_b() {
   else if (quantized_target != prev_voltage) {
     if (quantized_target > prev_voltage) {
       downward_rate_ticks_ = 0;
-      upward_rate_ticks_++;
-      if (upward_rate_ticks_ >= 12) {
-        next_voltage = prev_voltage + 0.5f;
+      if (refill_freeze_active) {
         upward_rate_ticks_ = 0;
+        active_limit_ = "REFILL_FREEZE";
+      } else {
+        const float eff_rh = std::isfinite(raw_rh) ? std::max(duct_rh_, raw_rh) : duct_rh_;
+        const int up_ticks_req =
+            (boil_achieved_ && std::isfinite(eff_rh) && eff_rh >= NEAR_CEILING_RH) ? NEAR_CEILING_UP_SLEW_TICKS : 12;
+        upward_rate_ticks_++;
+        if (upward_rate_ticks_ >= up_ticks_req) {
+          next_voltage = prev_voltage + 0.5f;
+          upward_rate_ticks_ = 0;
+        }
+        active_limit_ = "UP_SLEW";
       }
-      active_limit_ = "UP_SLEW";
     } else {
       upward_rate_ticks_ = 0;
       downward_rate_ticks_++;
@@ -1362,10 +1409,9 @@ void HapsicController::execute_loop_b() {
   next_voltage = std::clamp(next_voltage, 0.0f, 9.5f);
 
   // 15-second predictive RH taper and 80% early brake at minimum fire
-  const float raw_rh = std::isfinite(raw_duct_rh_) ? raw_duct_rh_ : duct_rh_;
   float projected_rh = raw_rh;
-  if (std::isfinite(last_raw_duct_rh_) && dt_ > 0.0f && dt_ <= 10.0f) {
-    projected_rh = std::min(100.0f, raw_rh + 15.0f * std::max(0.0f, raw_rh - last_raw_duct_rh_) / dt_);
+  if (std::isfinite(last_raw) && dt_ > 0.0f && dt_ <= 10.0f) {
+    projected_rh = std::min(100.0f, raw_rh + 15.0f * std::max(0.0f, raw_rh - last_raw) / dt_);
   }
   last_raw_duct_rh_ = raw_rh;
 
@@ -1408,7 +1454,7 @@ void HapsicController::execute_loop_b() {
   startup_screen_blocked_ = startup_screen_blocked;
 
   // Universal Directional Freezing Rule & Taper Integrator Rebasing
-  if (anti_short_cycle_active || startup_screen_blocked) {
+  if (anti_short_cycle_active || startup_screen_blocked || refill_freeze_active) {
     integrator_b_ = pre_integrator_b;
   } else if (!stasis_active_ && !shattered_this_tick) {
     if (next_voltage < ideal_voltage_ && error > 0) {
@@ -1428,6 +1474,15 @@ void HapsicController::execute_loop_b() {
       const float max_i = std::max(0.0f, (next_voltage - v_ff_ - p_term) / KI_B);
       integrator_b_ = std::min(integrator_b_, max_i);
     }
+  } else if (cap_78_active && !refill_freeze_active && std::isfinite(raw_rh) &&
+             std::max(duct_rh_, raw_rh) >= NEAR_CEILING_RH) {
+    const float cruise_v_cap = std::min(9.5f, std::max(prev_voltage, v_ff_) + 0.5f);
+    const float max_i_cruise = std::max(0.0f, (cruise_v_cap - v_ff_ - p_term) / KI_B);
+    integrator_b_ = std::min(integrator_b_, max_i_cruise);
+  }
+
+  if (next_voltage < prev_voltage && std::isfinite(raw_rh) && std::isfinite(refill_peak_rh_)) {
+    refill_peak_rh_ = std::min(refill_peak_rh_, raw_rh);
   }
 
   steam_voltage_ = next_voltage;
@@ -1717,7 +1772,7 @@ void HapsicController::run_diagnostics() {
         } else {
           curve_bin_dwell_sec_ += dt_s;
         }
-        if (actual_lbs_hr > 0.0f && curve_bin_dwell_sec_ >= curve_settle_required_sec_) {
+        if (actual_lbs_hr > 0.0f && curve_bin_dwell_sec_ >= curve_settle_required_sec_ && refill_freeze_ticks_ == 0) {
           uint32_t count = boiler_curve_counts_[bin_idx];
           float alpha = count < BOILER_CURVE_MIN_SAMPLES ? 1.0f / (count + 1) : BOILER_CURVE_ALPHA;
           boiler_curve_[bin_idx] += alpha * (actual_lbs_hr - boiler_curve_[bin_idx]);
