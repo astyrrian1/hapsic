@@ -104,3 +104,37 @@ def test_mission_control_mass_balance_tracker():
         state_attr=lambda *_: None,
     )
     assert "2.10 lb/h" in fallback and "0.55 lb/h" in fallback and "CHARGING" in fallback
+
+
+def test_mission_control_forecast_eco_target_labels():
+    dashboard = yaml.safe_load((ROOT / "dashboards/mission-control.yaml").read_text())
+    stack = dashboard["views"][0]["cards"][0]["cards"]
+    card = next(c for c in stack if c.get("title") == "Time to target")
+    template = Environment().from_string(card["content"])
+
+    # Case 1: Eco target reached (Room 48.4F >= Eco 46.4F < Goal 52.0F) keeps moisture balance table visible
+    reached_eco = {
+        "status": "reached", "eta_h": 0.0, "source": "duct_estimate", "seconds": 1200,
+        "target_mode": "eco", "target_dp_f": 46.4, "goal_dp_f": 52.0,
+        "limit_c": 8.0, "delivery_kg_h": 1.65, "current_delivery_kg_h": 1.72,
+        "loss_kg_h": 1.80, "required_kg_h": 1.56, "goal_required_kg_h": 2.32,
+        "net_kg_h": -0.15, "erv_loss_kg_h": 1.22, "leak_loss_kg_h": 0.58,
+        "leakage_m3_h": 86.4, "leakage_source": "adaptive", "paused_seconds": 0.0,
+    }
+    rendered_reached = template.render(states=lambda _: "QUALIFIED", state_attr=lambda *_: reached_eco)
+    assert "Eco target reached (46.4°F)" in rendered_reached
+    assert "52.0°F goal" in rendered_reached
+    assert "Needed at eco target (46.4°F)" in rendered_reached
+    assert "Needed at goal (52.0°F)" in rendered_reached
+    assert "Margin vs eco target" in rendered_reached
+    assert "3.64 lb/h" in rendered_reached  # delivery_kg_h still shown when reached!
+
+    # Case 2: Climbing toward eco target shows explicit eco target label on ETA
+    climbing_eco = {
+        **reached_eco,
+        "status": "eta", "eta_h": 1.5, "net_kg_h": 0.25,
+    }
+    rendered_eta = template.render(states=lambda _: "QUALIFIED", state_attr=lambda *_: climbing_eco)
+    assert "to 46.4°F eco target" in rendered_eta
+    assert "Margin vs eco target" in rendered_eta
+

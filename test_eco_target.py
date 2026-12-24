@@ -337,3 +337,36 @@ def test_eco_target_cpp_native_parity(tmp_path):
         assert py.effective_target_dp == pytest.approx(cpp_eff_f, abs=0.06), f"tick {idx}: target mismatch"
         assert py.eco_target_reason == cpp_row["reason"], f"tick {idx}: reason mismatch"
         assert py.eco_target_last_transition == cpp_row["last_transition"], f"tick {idx}: transition mismatch"
+
+
+def test_max_achievable_dp_accounts_for_sustained_canister_duty_cycle(tmp_path):
+    """max_achievable_dp must discount peak duct/boiler capacity by SUSTAINED_DUTY_FACTOR
+    (~15% canister drain/refill dead-time) so eco_target lands at a genuinely sustainable DP."""
+    assert hasattr(hapsic.HapsicController, "SUSTAINED_DUTY_FACTOR")
+    assert hapsic.HapsicController.SUSTAINED_DUTY_FACTOR == pytest.approx(0.85, abs=0.01)
+
+    c = _make_controller(
+        tmp_path,
+        state_overrides={
+            "input_number.target_dew_point": 52.0,
+            "sensor.hapsic_cleansed_room_temp": 70.0,
+            "sensor.hapsic_cleansed_room_rh": 46.0,
+            "sensor.hapsic_cleansed_supply_temp": 59.4,
+            "sensor.hapsic_cleansed_supply_rh": 40.0,
+            "sensor.hapsic_cleansed_post_steam_temp": 60.9,
+            "sensor.hapsic_cleansed_post_steam_rh": 65.0,
+            "sensor.zehnder_comfoair_q_a4cb9c_outdoor_air_temperature": 32.2,
+            "sensor.zehnder_comfoair_q_a4cb9c_outdoor_air_humidity": 36.0,
+            "sensor.hapsic_supply_flow": 362.0,
+            "sensor.hapsic_extract_flow": 362.0,
+        },
+    )
+    c.natural_infiltration_cfm = 86.4 * 0.5886
+    _tick(c, 65)
+
+    # Without 0.85 duty discount, 78% duct cap (~4.36 lb/h) gave max_achievable_dp ~49.6F -> eco 48.6F.
+    # With 0.85 duty discount (~3.71 lb/h sustained), max_achievable_dp lands ~47.4F -> eco ~46.4F.
+    assert 46.5 <= c.max_achievable_dp <= 48.2, f"Unexpected max_achievable_dp={c.max_achievable_dp:.2f}F"
+    assert c.eco_target_active is True
+    assert 45.5 <= c.effective_target_dp <= 47.2, f"Unexpected effective_target_dp={c.effective_target_dp:.2f}F"
+

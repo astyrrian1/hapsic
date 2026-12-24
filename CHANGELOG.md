@@ -3,6 +3,14 @@
 All notable changes to the HAPSIC Controller are documented here.
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## [v2.18.1] — 2026-12-24
+
+### Sustained canister duty-cycle feasibility ceiling & eco-target-aware moisture forecast (Python + ESPHome parity)
+
+- **Realistic sustained duty-cycle factor (`SUSTAINED_DUTY_FACTOR = 0.85`, Python + C++):** Discounts peak `min(boiler_max, duct_cap_78)` delivery by `15%` inside `max_achievable_dp` to account for periodic Aprilaire 801 electrode canister drain/refill dead-time and `78%` duct-RH protection pauses, preventing `effective_target_dp` from landing above what the humidifier can sustain over a rolling window.
+- **Eco-target-aware `MoistureForecast` (`DeliveryObserver._observe`):** When `eco_target_active` is `True`, computes `eta_h`, `required_kg_h`, and `status` against `effective_target` while still publishing `target_mode` (`"eco"` / `"goal"`), `target_dp_f`, `goal_dp_f`, and `goal_required_kg_h`. Preserves the full rolling moisture balance (`delivery_kg_h`, `loss_kg_h`, `required_kg_h`, `net_kg_h`, `limit_c`) even when `status == "reached"` so the Mission Control moisture table never blanks out while holding an eco target.
+- **Mission Control `"Time to target"` card (`dashboards/mission-control.yaml`):** Displays explicit eco-target headings (`Eco target reached (X°F) · Holding below Y°F goal`, `About ... · to X°F eco target`) and shows both `Needed at eco target (X°F)` and `Needed at goal (Y°F)` alongside `Margin vs eco target`.
+
 ## [v2.18.0] — 2026-12-24
 
 ### Transient economic target shedding with automatic revert & 200 m³/h adaptive leakage ceiling (Python + ESPHome parity)

@@ -615,7 +615,7 @@ bool HapsicController::read_sensors() {
     }
     last_boiler_max_lb_h_ = boiler_max_lb_hr;
     last_duct_cap_78_lb_h_ = duct_cap_lb_hr;
-    float effective_max_kg_hr = achievable_lb_hr * 0.453592f;
+    float effective_max_kg_hr = (achievable_lb_hr * SUSTAINED_DUTY_FACTOR) * 0.453592f;
     float dry_air_kg_hr = total_m3h * 0.5886f * 60.0f * RHO_IMP * 0.453592f;
     float delta_w = (effective_max_kg_hr * 1000.0f) / dry_air_kg_hr;
 

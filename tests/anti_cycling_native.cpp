@@ -368,7 +368,8 @@ int main() {
   fd.boiler_curve_counts_[3] = 1000;
   assert(fd.read_sensors());
   const float dp_477_f = fd.max_achievable_dp_ * 1.8f + 32.0f;
-  assert(dp_477_f >= 51.3f && dp_477_f <= 52.5f);
+  // 4.21 lb/h 78%-RH duct cap * 0.85 sustained duty factor = ~3.58 lb/h -> ~49.9F
+  assert(dp_477_f >= 49.3f && dp_477_f <= 50.5f);
   // Raising boiler capacity to 8.0 lb/h cannot push max_achievable_dp_ past the 78%-RH duct ceiling
   fd.boiler_curve_[3] = 8.0f;
   s_cap.state = 8.0f * 0.453592f;

@@ -568,3 +568,50 @@ def test_adaptive_leakage_fast_cold_start_and_partial_window_restart(monkeypatch
     assert rig4.controller._leak_window_sec == pytest.approx(0.0)
 
 
+def test_forecast_tracks_effective_target_when_eco_active_and_preserves_balance_when_reached():
+    """When eco_target_active=True, MoistureForecast must compute ETA and required_kg_h
+    against effective_target (not user_target) while still reporting goal_dp_f and
+    goal_required_kg_h, and never blanking the moisture balance table when eco target is reached."""
+    f = hp.MoistureForecast()
+    # Case 1: Room DP (44.0F) < Eco Target (46.4F) < Human Goal (52.0F)
+    for t in range(0, 305, 5):
+        pkt = control(t, flow=362, duct=11.0)
+        pkt["process"]["user_target"] = 52.0
+        pkt["process"]["effective_target"] = 46.4
+        pkt["process"]["eco_target_active"] = True
+        pkt["psychrometrics"]["room_dp"] = 44.0
+        pkt["psychrometrics"]["pre_steam_dp"] = 35.0
+        pkt["psychrometrics"]["outdoor_dp"] = 9.0
+        res = f.observe(pkt, t)
+
+    assert res["target_mode"] == "eco"
+    assert res["target_dp_f"] == pytest.approx(46.4, abs=0.05)
+    assert res["goal_dp_f"] == pytest.approx(52.0, abs=0.05)
+    assert res["required_kg_h"] < res["goal_required_kg_h"] - 0.4
+    assert res["status"] == "eta"
+    assert res["eta_h"] is not None and res["eta_h"] > 0
+
+    # Case 2: Room DP (48.4F) >= Eco Target (46.4F) < Human Goal (52.0F) -> reached eco target,
+    # yet delivery_kg_h, loss_kg_h, required_kg_h, goal_required_kg_h, net_kg_h, limit_c stay populated!
+    pkt_reached = control(310, flow=362, duct=11.0)
+    pkt_reached["process"]["user_target"] = 52.0
+    pkt_reached["process"]["effective_target"] = 46.4
+    pkt_reached["process"]["eco_target_active"] = True
+    pkt_reached["psychrometrics"]["room_dp"] = 48.4
+    pkt_reached["psychrometrics"]["pre_steam_dp"] = 35.0
+    pkt_reached["psychrometrics"]["outdoor_dp"] = 9.0
+    reached = f.observe(pkt_reached, 310)
+
+    assert reached["status"] == "reached"
+    assert reached["eta_h"] == 0.0
+    assert reached["target_mode"] == "eco"
+    assert reached["target_dp_f"] == pytest.approx(46.4, abs=0.05)
+    assert reached["goal_dp_f"] == pytest.approx(52.0, abs=0.05)
+    assert reached["delivery_kg_h"] > 0
+    assert reached["loss_kg_h"] > 0
+    assert reached["required_kg_h"] < reached["goal_required_kg_h"] - 0.4
+    assert "net_kg_h" in reached
+    assert "limit_c" in reached and math.isfinite(reached["limit_c"])
+
+
+

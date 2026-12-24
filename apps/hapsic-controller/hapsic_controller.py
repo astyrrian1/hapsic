@@ -898,13 +898,21 @@ class MoistureForecast:
                 if "owned_high" in raw_fan:
                     fan_optimizer["owned_high"] = bool(raw_fan.get("owned_high", False))
 
-        context = dict(room_c=c(air["room_dp"]), target_c=c(packet["process"]["user_target"]),
+        process = packet["process"]
+        user_target_f = process["user_target"]
+        eff_raw = process.get("effective_target")
+        eco_active = bool(process.get("eco_target_active", False)) and finite(eff_raw)
+        active_target_f = float(eff_raw) if eco_active else float(user_target_f)
+        target_mode = "eco" if eco_active else "goal"
+
+        context = dict(room_c=c(air["room_dp"]), target_c=c(active_target_f),
                        inlet_c=c(air["pre_steam_dp"]), outside_c=c(air["outdoor_dp"]),
                        duct_temp_c=air["duct_temp_c"], flow_m3_h=flow, **building)
         if not finite(context["duct_temp_c"]) or not -80 <= context["duct_temp_c"] <= 70:
             return self.invalidate()
         w_room = self._ratio(context["room_c"])
         w_target = self._ratio(context["target_c"])
+        w_goal = self._ratio(c(user_target_f))
         w_inlet = self._ratio(context["inlet_c"])
         w_outside = self._ratio(context["outside_c"])
         vent_rate = self.RHO * flow
@@ -913,6 +921,7 @@ class MoistureForecast:
         leak_loss = leak_rate * (w_room - w_outside)
         loss_now = erv_loss + leak_loss
         required_now = vent_rate * (w_target - w_inlet) + leak_rate * (w_target - w_outside)
+        goal_required_now = vent_rate * (w_goal - w_inlet) + leak_rate * (w_goal - w_outside)
         paused = state in self.PAUSED or volts == 0
         corrected = (generation is not None and measurement.get("eligible") is True
                      and measurement.get("reason") == "OK" and measurement.get("status") == "valid"
@@ -956,16 +965,23 @@ class MoistureForecast:
             leakage_windows=leakage_windows,
             current_delivery_kg_h=rate,
             paused_seconds=round(paused_seconds, 1),
+            target_mode=target_mode,
+            target_dp_f=round(active_target_f, 1),
+            goal_dp_f=round(float(user_target_f), 1),
+            goal_required_kg_h=goal_required_now,
         )
         if fan_optimizer is not None:
             breakdown["fan_optimizer"] = fan_optimizer
         result = dict(source=source, seconds=round(seconds, 1), eta_h=None, status="collecting")
-        if context["room_c"] >= context["target_c"]:
-            return {**result, **breakdown, "status": "reached", "eta_h": 0.0}
-        if paused:
-            return {**result, **breakdown, "status": "paused"}
-        if seconds < 300:
-            return {**result, **breakdown, "loss_kg_h": loss_now, "required_kg_h": required_now}
+        reached = context["room_c"] >= context["target_c"]
+        if reached and seconds < 300:
+            return {**result, **breakdown, "status": "reached", "eta_h": 0.0,
+                    "loss_kg_h": loss_now, "required_kg_h": required_now}
+        if not reached:
+            if paused:
+                return {**result, **breakdown, "status": "paused"}
+            if seconds < 300:
+                return {**result, **breakdown, "loss_kg_h": loss_now, "required_kg_h": required_now}
 
         totals = [0.0, 0.0, 0.0]
         at_max = volts >= 9.5
@@ -1498,6 +1514,7 @@ class HapsicController(hass.Hass):
     ECO_TARGET_ENGAGE_TICKS = 60                # 5 min sustained infeasibility before shedding target
     ECO_TARGET_REVERT_TICKS = 60                # 5 min sustained feasibility before restoring user goal
     ECO_TARGET_HIGH_INFIL_M3H = 90.0            # Threshold to attribute shedding to high infiltration
+    SUSTAINED_DUTY_FACTOR = 0.85                # Canister drain/refill & 78% RH backoff allowance (~15% dead-time)
 
     def _restore_learning(self, restore=True):
         """Restore counted learning; never infer training from a positive rate."""
@@ -2532,7 +2549,8 @@ class HapsicController(hass.Hass):
                         achievable_steam = min(achievable_steam, duct_cap_78)
                 self._last_boiler_max_lb_h = boiler_max
                 self._last_duct_cap_78_lb_h = duct_cap_78
-                steam_plus_supply = achievable_steam + (vent_mass_factor * self.supply_w)
+                sustained_steam = achievable_steam * self.SUSTAINED_DUTY_FACTOR
+                steam_plus_supply = sustained_steam + (vent_mass_factor * self.supply_w)
                 max_room_w = (steam_plus_supply + (infil_mass_factor * self.outdoor_w)) / total_mass_factor
                 self.max_achievable_dp = self.calc_dp_from_w(max_room_w)
             else:
