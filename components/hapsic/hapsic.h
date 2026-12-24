@@ -513,11 +513,16 @@ class HapsicController : public PollingComponent {
   float fan_medium_m3h_ = 355.0f;
   float fan_optimizer_margin_lb_h_ = 0.15f;
   int fan_optimizer_dwell_ticks_ = 180;
+  int fan_low_brake_lockout_ticks_ = 720;
   int fan_optimizer_last_switch_ticks_ = -180;
+  int fan_low_lockout_until_ticks_ = -1;
   std::string fan_optimizer_recommended_ = "Medium";
+  std::string fan_optimizer_reason_ = "UNINITIALIZED";
   float fan_net_low_lb_h_ = 0.0f;
   float fan_net_medium_lb_h_ = 0.0f;
+  float fan_low_cap_lb_h_ = 0.0f;
   std::function<void(const char *)> fan_speed_callback_;
+  float get_min_fire_steam_rate() const;
   std::string evaluate_optimal_fan_speed(const std::string &current_speed);
   void run_fan_optimizer();
 
