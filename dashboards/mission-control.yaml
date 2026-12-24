@@ -79,7 +79,10 @@ views:
 
               | Moisture balance | Rate |
               | --- | ---: |
-              | Delivery · {{ (f.get('seconds', 0) / 60) | int }} min avg | {{ '%.2f' | format(f.delivery_kg_h / 0.45359237) }} lb/h |
+              | Delivery · {{ (f.get('seconds', 0) / 60) | int }} min avg{% if f.get('paused_seconds', 0) >= 30 %} (incl. {{ '%.1f' | format(f.paused_seconds / 60) }}m paused){% endif %} | {{ '%.2f' | format(f.delivery_kg_h / 0.45359237) }} lb/h |
+              {% if f.get('current_delivery_kg_h') is number -%}
+              | Live delivery now | {{ '%.2f' | format(f.current_delivery_kg_h / 0.45359237) }} lb/h |
+              {% endif -%}
               | Air exchange loss | {{ '%.2f' | format(f.loss_kg_h / 0.45359237) }} lb/h |
               {% if f.get('required_kg_h') is number -%}
               | Needed at target | {{ '%.2f' | format(f.required_kg_h / 0.45359237) }} lb/h |
@@ -609,7 +612,10 @@ views:
               {% set net_lb = (f.delivery_kg_h - f.loss_kg_h) / 0.45359237 %}
               | Metric | Value | Impact |
               | :--- | ---: | :--- |
-              | **Measured delivery** ({{ (f.get('seconds', 0) / 60) | int }}m avg) | `{{ '%.2f' | format(deliv_lb) }} lb/h` | Wetting ⬆️ |
+              | **Measured delivery** ({{ (f.get('seconds', 0) / 60) | int }}m avg{% if f.get('paused_seconds', 0) >= 30 %}, {{ '%.1f' | format(f.paused_seconds / 60) }}m paused{% endif %}) | `{{ '%.2f' | format(deliv_lb) }} lb/h` | Wetting ⬆️ |
+              {% if f.get('current_delivery_kg_h') is number -%}
+              | **Live delivery now** | `{{ '%.2f' | format(f.current_delivery_kg_h / 0.45359237) }} lb/h` | Instant |
+              {% endif -%}
               {% if f.get('erv_loss_kg_h') is number and f.get('leak_loss_kg_h') is number -%}
               | **ERV exhaust loss** | `{{ '%.2f' | format(f.erv_loss_kg_h / 0.45359237) }} lb/h` | Drying ⬇️ |
               | **Envelope leakage** ({{ f.get('leakage_m3_h', 51) | round(0) | int }} m³/h · {{ f.get('leakage_source', 'prior') }}) | `{{ '%.2f' | format(f.leak_loss_kg_h / 0.45359237) }} lb/h` | Drying ⬇️ |

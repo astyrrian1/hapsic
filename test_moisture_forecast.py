@@ -104,6 +104,8 @@ def test_signed_observation_weights_elapsed_time_and_rejects_stale_evidence():
     assert held["status"] == "paused" and held["eta_h"] is None
     resumed = observe(f, 610)
     assert resumed["delivery_kg_h"] == pytest.approx(result["delivery_kg_h"] / 2)
+    assert resumed["current_delivery_kg_h"] == pytest.approx(result["delivery_kg_h"], abs=0.05)
+    assert resumed["paused_seconds"] == pytest.approx(300.0, abs=10.0)
     assert observe(f, 615, control(615, flow=550))["status"] == "collecting"
     assert observe(f, 635, control(615))["status"] == "unavailable"
     assert observe(f, 640, control(640, "FAULT", 0))["status"] == "unavailable"
@@ -452,6 +454,10 @@ def test_e2e_adaptive_leakage_through_diagnostics_to_dashboard(monkeypatch, tmp_
         assert forecast["status"] == "eta"
         assert forecast["leakage_m3_h"] == pytest.approx(learned_leak, abs=0.1)
         assert forecast["leakage_source"] == "adaptive"
+        assert forecast["leakage_windows"] == 18
+        assert forecast["current_delivery_kg_h"] > 0
+        assert forecast["paused_seconds"] == 0.0
+        assert "fan_optimizer" in forecast
         assert forecast["erv_loss_kg_h"] + forecast["leak_loss_kg_h"] == pytest.approx(forecast["loss_kg_h"])
 
         # Render BOTH Mission Control cards against the live forecast output
@@ -469,6 +475,7 @@ def test_e2e_adaptive_leakage_through_diagnostics_to_dashboard(monkeypatch, tmp_
         expected_leak_label = f"{round(learned_leak)} m³/h · adaptive"
         assert expected_leak_label in eta_html
         assert expected_leak_label in mb_html
+        assert "Live delivery now" in eta_html and "Live delivery now" in mb_html
         net_str = f"{forecast['net_kg_h'] / 0.45359237:+.2f} lb/h"
         assert net_str in eta_html and net_str in mb_html
         assert "None" not in eta_html and "nan" not in eta_html
