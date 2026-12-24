@@ -53,14 +53,17 @@ views:
                 {%- set minutes = [1, (hours * 60) | round(0, 'ceil') | int] | max -%}
                 {{- '%d h %02d min' | format(minutes // 60, minutes % 60) if minutes >= 60 else '%d min' | format(minutes) -}}
               {%- endmacro %}
+              {% set is_eco = f.get('target_mode') == 'eco' and f.get('target_dp_f') is number and f.get('goal_dp_f') is number %}
               {% if status == 'eta' and f.get('eta_h') is number %}
-              **About {{ duration(f.eta_h) }}** · Provisional
+              **About {{ duration(f.eta_h) }}**{% if is_eco %} · to {{ '%.1f' | format(f.target_dp_f) }}°F eco target{% endif %} · Provisional
               {% if f.get('earliest_h') is number and f.get('latest_h') is number %}
               Delivery uncertainty gives {{ duration(f.earliest_h) }} to {{ duration(f.latest_h) }}.
               {% endif %}
               {% if f.get('air_only_h') is number and f.get('instant_storage_h') is number and f.air_only_h < f.instant_storage_h %}
               Air alone would take {{ duration(f.air_only_h) }}. Immediate uptake by materials would take {{ duration(f.instant_storage_h) if f.instant_storage_h <= 72 else 'over 72 h' }}.
               {% endif %}
+              {% elif status == 'reached' and is_eco %}
+              **Eco target reached ({{ '%.1f' | format(f.target_dp_f) }}°F)** · Holding below {{ '%.1f' | format(f.goal_dp_f) }}°F goal
               {% elif status == 'collecting' and f.get('seconds') is number and f.seconds > 0 and f.seconds < 300 %}
               **Collecting five minutes of delivery data** · {{ ((300 - f.seconds) / 60) | round(0, 'ceil') | int }} min remaining
               {% else %}
@@ -85,7 +88,14 @@ views:
               {% endif -%}
               | Air exchange loss | {{ '%.2f' | format(f.loss_kg_h / 0.45359237) }} lb/h |
               {% if f.get('required_kg_h') is number -%}
+              {% if is_eco -%}
+              | Needed at eco target ({{ '%.1f' | format(f.target_dp_f) }}°F) | {{ '%.2f' | format(f.required_kg_h / 0.45359237) }} lb/h |
+              {% if f.get('goal_required_kg_h') is number -%}
+              | Needed at goal ({{ '%.1f' | format(f.goal_dp_f) }}°F) | {{ '%.2f' | format(f.goal_required_kg_h / 0.45359237) }} lb/h |
+              {% endif -%}
+              {% else -%}
               | Needed at target | {{ '%.2f' | format(f.required_kg_h / 0.45359237) }} lb/h |
+              {% endif -%}
               {% endif -%}
               {% if f.get('erv_loss_kg_h') is number and f.get('leak_loss_kg_h') is number -%}
               {% set leak_src = f.get('leakage_source', 'prior') -%}
@@ -98,7 +108,11 @@ views:
               {% endif -%}
               {% if f.get('required_kg_h') is number -%}
               {% set margin_lb = (f.delivery_kg_h - f.required_kg_h) / 0.45359237 -%}
+              {% if is_eco -%}
+              | **Margin vs eco target** | **{{ '%+.2f' | format(margin_lb) }} lb/h** ({{ 'will reach eco target' if margin_lb > 0 else 'short of eco target' }}) |
+              {% else -%}
               | **Margin vs target** | **{{ '%+.2f' | format(margin_lb) }} lb/h** ({{ 'will reach target' if margin_lb > 0 else 'short of target' }}) |
+              {% endif -%}
               {% endif %}
 
               {{ 'Baseline-corrected delivery' if f.source == 'baseline_corrected' else 'Uncalibrated duct estimate' }}.

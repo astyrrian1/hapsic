@@ -415,8 +415,8 @@ def test_max_achievable_dp_respects_78_rh_duct_cap():
     c.natural_infiltration_cfm = 56.5 * 0.5886
     tick(c, 5)
     capped_dp = c.max_achievable_dp
-    # At 355 m3/h & 62.1F duct temp, 78% RH cap is ~4.21 lb/h -> ~52.0F (not ~53.6F from 4.77 lb/h)
-    assert_true(51.3 <= capped_dp <= 52.5,
+    # At 355 m3/h & 62.1F duct temp, 78% RH cap is ~4.21 lb/h * 0.85 sustained duty = ~3.58 lb/h -> ~49.9F
+    assert_true(49.3 <= capped_dp <= 50.5,
                 f"duct_capped_max_achievable_dp (got={capped_dp:.2f}F)")
 
     # Raising boiler nameplate to 8.0 lb/h cannot push max_achievable_dp past the 78% duct ceiling

@@ -331,6 +331,7 @@ class HapsicController : public PollingComponent {
   static constexpr int ECO_TARGET_ENGAGE_TICKS = 60;
   static constexpr int ECO_TARGET_REVERT_TICKS = 60;
   static constexpr float ECO_TARGET_HIGH_INFIL_M3H = 90.0f;
+  static constexpr float SUSTAINED_DUTY_FACTOR = 0.85f;
 
   // =========================================================================
   // STATE VARIABLES
