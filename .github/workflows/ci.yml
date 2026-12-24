@@ -48,6 +48,7 @@ jobs:
   firmware:
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         target: [desk, production]
     # Fork PRs always use hosted Ubuntu. The original VM remains a fallback.
