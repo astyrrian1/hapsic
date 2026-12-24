@@ -321,6 +321,10 @@ int main(int argc, char **argv) {
       if (mode == 'M') {
         row >> actual.supply_w_ >> actual.duct_w_ >> actual.room_w_ >> actual.outdoor_w_ >> actual.supply_flow_;
         actual.active_cruise_ticks_ = 181;  // Arithmetic comparison, not an eligibility reconstruction.
+#ifndef LEGACY_BASELINE
+        if (actual.curve_last_bin_ == -1)
+          actual.curve_last_bin_ = -2;  // M-mode starts after cold ticks; match recorded's post-cold state.
+#endif
       }
       actual.run_diagnostics();
     }

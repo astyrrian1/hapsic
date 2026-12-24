@@ -174,6 +174,99 @@ def test_adaptive_startup_pulse_screen_replaces_hardcoded_525(tmp_path):
     assert app.startup_pulse_lb_h == pytest.approx(5.0)
 
 
+def test_soft_start_ignition_caps_tight_duct_and_keeps_9_5_on_open_duct(tmp_path):
+    """Phase 1/2 soft-start avoids filling the canister to 100% when warmed duct is RH-limited."""
+    app = make_controller(tmp_path)
+    app.boiler_curve = [2.64, 3.60, 4.15, 4.77]
+    app.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    app.boil_achieved = False
+    app.ever_fired = False
+    app.steam_voltage = 0.0
+    # Cool/tight inlet on Medium (355 m3/h, 59.4F, 48% RH, duct 61F) -> duct_cap_78 ~3.3 lb/h -> ~4.5 V!
+    app.supply_flow = 355.0
+    app.supply_t = 59.4
+    app.supply_rh = 48.0
+    app.duct_ema_t = 61.0
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+    app.duct_rh = 50.0
+    app.raw_duct_rh = 50.0
+    app.duct_dp, _ = app.calc_psychrometrics(app.duct_ema_t, 50.0)
+    app.execute_loop_b()
+    assert app.stasis_active is True
+    assert 4.5 <= app.steam_voltage <= 6.0
+    stasis_v = app.steam_voltage
+
+    # Phase 2 shatter seeds integrator_b from stasis_v (not 9.5 V!).
+    app.duct_derivative = 1.5
+    app.execute_loop_b()
+    assert app.stasis_active is False
+    assert app.boil_achieved is True
+    assert app.steam_voltage == pytest.approx(stasis_v)
+
+    # Warm, dry, high-flow duct (450 m3/h, 68F, 30% RH) -> full 9.5 V ignition overdrive preserved!
+    app2 = make_controller(tmp_path)
+    app2.boiler_curve = [2.64, 3.60, 4.15, 4.77]
+    app2.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    app2.boil_achieved = False
+    app2.ever_fired = False
+    app2.steam_voltage = 0.0
+    app2.supply_flow = 450.0
+    app2.supply_t = 68.0
+    app2.supply_rh = 30.0
+    app2.duct_ema_t = 70.0
+    _, app2.supply_w = app2.calc_psychrometrics(app2.supply_t, app2.supply_rh)
+    app2.duct_rh = 35.0
+    app2.raw_duct_rh = 35.0
+    app2.duct_dp, _ = app2.calc_psychrometrics(app2.duct_ema_t, 35.0)
+    app2.execute_loop_b()
+    assert app2.stasis_active is True
+    assert app2.steam_voltage == pytest.approx(9.5)
+
+
+def test_boiler_curve_settling_gate_blocks_ramp_up_and_boil_down_transients(tmp_path):
+    """Reproduces Dec 23 19:20-19:54 corruption: post-9.5V boil-down must not poison bin 0."""
+    app = make_controller(tmp_path)
+    app.boiler_curve = [2.64, 3.60, 4.15, 4.77]
+    app.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    app.supply_flow = 355.0
+    dry_air_lbs_hr = app.supply_flow * 0.5886 * 60.0 * app.RHO
+
+    def step(volts, lbs_hr, boiling=True, stasis=False):
+        app.steam_voltage = volts
+        app.boil_achieved = boiling
+        app.stasis_active = stasis
+        app.duct_w = app.supply_w + lbs_hr * 7000.0 / dry_air_lbs_hr
+        app.run_diagnostics()
+
+    # 1. Start from OFF/stasis, enter 9.5 V with low ramp-up steam (0.5 lb/h) for 4 min (< 5 min): bin 3 untouched!
+    step(0.0, 0.0, boiling=False, stasis=False)
+    for _ in range(48):  # 48 * 5s = 240s < 300s
+        step(9.5, 0.5, boiling=True, stasis=False)
+    assert app.boiler_curve_counts[3] == 1000
+    assert app.boiler_curve[3] == pytest.approx(4.77)
+
+    # 2. Drop 9.5 V -> 3.5 V with 4.5 lb/h boil-down surge for 29 min (< 30 min): bin 0 untouched!
+    for _ in range(348):  # 348 * 5s = 1740s < 1800s
+        step(3.5, 4.5, boiling=True, stasis=False)
+    assert app.boiler_curve_counts[0] == 1000
+    assert app.boiler_curve[0] == pytest.approx(2.64)
+
+    # 3. Mid-boil-down upward bounce (3.5 V -> 4.5 V at min 5) must carry over remaining settle (~25 min)!
+    step(9.5, 4.77, boiling=True, stasis=False)
+    for _ in range(60):  # 5 min at 3.5 V (remaining = 25 min = 1500s)
+        step(3.5, 4.5, boiling=True, stasis=False)
+    for _ in range(120):  # 10 min at 4.5 V (< carried-over 25 min -> bin 1 still untouched!)
+        step(4.5, 4.4, boiling=True, stasis=False)
+    assert app.boiler_curve_counts[1] == 1000
+    assert app.boiler_curve[1] == pytest.approx(3.60)
+
+    # 4. Holding steady past the 30-min settle window learns cleanly!
+    for _ in range(365):  # 365 * 5s = 1825s >= 1800s
+        step(3.5, 2.40, boiling=True, stasis=False)
+    assert app.boiler_curve_counts[0] > 1000
+    assert app.boiler_curve[0] < 2.64
+
+
 def test_python_and_native_cpp_anti_cycling_parity(tmp_path):
     """Compile and execute native C++ HapsicController against Python across all v2.12.0 rules."""
     binary = tmp_path / "anti-cycling-native"

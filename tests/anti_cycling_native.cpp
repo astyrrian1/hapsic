@@ -98,6 +98,98 @@ int main() {
   c.update_anti_cycle_state(true);
   assert(std::abs(c.startup_pulse_lb_h_ - 5.0f) < 1e-4f);
 
+  // 6. Soft-start stasis ignition voltage: tight duct capped (< 6.5 V), wide-open duct stays 9.5 V
+  HapsicController s;
+  s.max_capacity_ = 4.61f * 0.453592f;
+  s.boiler_curve_[0] = 2.64f;
+  s.boiler_curve_[1] = 3.60f;
+  s.boiler_curve_[2] = 4.15f;
+  s.boiler_curve_[3] = 4.77f;
+  for (int i = 0; i < 4; ++i)
+    s.boiler_curve_counts_[i] = 1000;
+  s.fsm_state_ = HapsicController::ACTIVE_CRUISE;
+  s.dt_ = 5.0f;
+  s.supply_flow_ = 355.0f;
+  s.supply_t_ = (59.4f - 32.0f) * 5.0f / 9.0f;
+  s.supply_rh_ = 48.0f;
+  s.ema_duct_temp_ = (61.0f - 32.0f) * 5.0f / 9.0f;
+  s.duct_temp_ = s.ema_duct_temp_;
+  s.supply_w_ = MagnusTetens::calculate(s.supply_t_, s.supply_rh_, s.P_ATM).mixing_ratio_g_kg;
+  s.duct_rh_ = 50.0f;
+  s.raw_duct_rh_ = 50.0f;
+  s.duct_dp_ = MagnusTetens::calculate(s.ema_duct_temp_, 50.0f, s.P_ATM).dew_point_c;
+  s.target_duct_dp_ = (60.0f - 32.0f) * 5.0f / 9.0f;
+  s.execute_loop_b();
+  assert(s.stasis_active_);
+  assert(s.steam_voltage_ >= 4.5f && s.steam_voltage_ <= 6.0f);
+  const float stasis_v = s.steam_voltage_;
+  s.duct_derivative_ = 1.5f;
+  s.execute_loop_b();
+  assert(!s.stasis_active_ && s.boil_achieved_);
+  assert(std::abs(s.steam_voltage_ - stasis_v) < 1e-4f);
+
+  HapsicController s2;
+  s2.max_capacity_ = 4.61f * 0.453592f;
+  for (int i = 0; i < 4; ++i) {
+    s2.boiler_curve_[i] = s.boiler_curve_[i];
+    s2.boiler_curve_counts_[i] = 1000;
+  }
+  s2.fsm_state_ = HapsicController::ACTIVE_CRUISE;
+  s2.dt_ = 5.0f;
+  s2.supply_flow_ = 450.0f;
+  s2.supply_t_ = (68.0f - 32.0f) * 5.0f / 9.0f;
+  s2.supply_rh_ = 30.0f;
+  s2.ema_duct_temp_ = (70.0f - 32.0f) * 5.0f / 9.0f;
+  s2.duct_temp_ = s2.ema_duct_temp_;
+  s2.supply_w_ = MagnusTetens::calculate(s2.supply_t_, s2.supply_rh_, s2.P_ATM).mixing_ratio_g_kg;
+  s2.duct_rh_ = 35.0f;
+  s2.raw_duct_rh_ = 35.0f;
+  s2.duct_dp_ = MagnusTetens::calculate(s2.ema_duct_temp_, 35.0f, s2.P_ATM).dew_point_c;
+  s2.target_duct_dp_ = (60.0f - 32.0f) * 5.0f / 9.0f;
+  s2.execute_loop_b();
+  assert(s2.stasis_active_ && std::abs(s2.steam_voltage_ - 9.5f) < 1e-4f);
+
+  // 7. Boiler-curve steady-state settling gate: blocks ramp-up (<5m) and boil-down (<30m), carries over bounce
+  HapsicController b;
+  b.max_capacity_ = 4.61f * 0.453592f;
+  b.boiler_curve_[0] = 2.64f;
+  b.boiler_curve_[1] = 3.60f;
+  b.boiler_curve_[2] = 4.15f;
+  b.boiler_curve_[3] = 4.77f;
+  for (int i = 0; i < 4; ++i)
+    b.boiler_curve_counts_[i] = 1000;
+  b.dt_ = 5.0f;
+  b.supply_flow_ = 355.0f;
+  b.supply_w_ = 5.0f;
+  b.room_w_ = 6.0f;
+  b.outdoor_w_ = 3.0f;
+  const float dry_air_lbs_hr = (b.supply_flow_ * 0.5886f) * 60.0f * b.RHO_IMP;
+  auto step_b = [&](float volts, float lbs_hr, bool boiling, bool stasis) {
+    b.steam_voltage_ = volts;
+    b.boil_achieved_ = boiling;
+    b.stasis_active_ = stasis;
+    b.duct_w_ = b.supply_w_ + (lbs_hr * 1000.0f) / dry_air_lbs_hr;
+    b.run_diagnostics();
+  };
+  step_b(0.0f, 0.0f, false, false);
+  for (int i = 0; i < 48; ++i)
+    step_b(9.5f, 0.5f, true, false);
+  assert(b.boiler_curve_counts_[3] == 1000);
+  for (int i = 0; i < 348; ++i)
+    step_b(3.5f, 4.5f, true, false);
+  assert(b.boiler_curve_counts_[0] == 1000);
+  // Bounce 3.5V -> 4.5V mid-boil-down carries over remaining settle
+  step_b(9.5f, 4.77f, true, false);
+  for (int i = 0; i < 60; ++i)
+    step_b(3.5f, 4.5f, true, false);
+  for (int i = 0; i < 120; ++i)
+    step_b(4.5f, 4.4f, true, false);
+  assert(b.boiler_curve_counts_[1] == 1000);
+  // Steady >= 30m learns cleanly
+  for (int i = 0; i < 365; ++i)
+    step_b(3.5f, 2.4f, true, false);
+  assert(b.boiler_curve_counts_[0] > 1000 && b.boiler_curve_[0] < 2.64f);
+
   std::cout << "PARITY_OK\n";
   return 0;
 }

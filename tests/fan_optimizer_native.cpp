@@ -146,6 +146,103 @@ int main() {
   assert(actuated.empty());
   assert(c.fan_optimizer_reason_ == "HOLD_MED_HIGH_RH");
 
+  // Case 9: Subfreezing duct-limited night escalates Medium -> High(547) and tracks owned_high
+  actuated.clear();
+  c.boiler_curve_[0] = 2.64f;
+  c.boiler_curve_[1] = 3.60f;
+  c.boiler_curve_[2] = 4.15f;
+  c.boiler_curve_[3] = 4.77f;
+  c.outdoor_w_ = MagnusTetens::calculate((15.0f - 32.0f) * 5.0f / 9.0f, 65.0f, c.P_ATM).mixing_ratio_g_kg;
+  c.room_w_ = MagnusTetens::calculate((68.0f - 32.0f) * 5.0f / 9.0f, 40.0f, c.P_ATM).mixing_ratio_g_kg;
+  c.supply_flow_ = 355.0f;
+  c.extract_flow_ = 355.0f;
+  c.supply_t_ = (54.0f - 32.0f) * 5.0f / 9.0f;
+  c.supply_rh_ = 50.0f;
+  c.ema_duct_temp_ = (57.0f - 32.0f) * 5.0f / 9.0f;
+  c.supply_w_ = MagnusTetens::calculate(c.supply_t_, c.supply_rh_, c.P_ATM).mixing_ratio_g_kg;
+  c.duct_rh_ = 72.0f;
+  c.raw_duct_rh_ = 72.0f;
+  c.fan_optimizer_last_switch_ticks_ = -1000;
+  c.tick_counter_ = 1500;
+  std::string rec9 = c.evaluate_optimal_fan_speed("Medium");
+  assert(rec9 == "High");
+  assert(c.fan_net_high_lb_h_ > c.fan_net_medium_lb_h_ + 0.15f);
+  c.run_fan_optimizer();
+  assert(actuated == "High");
+  assert(c.fan_optimizer_owned_high_);
+
+  // Case 10: Owned High cleanly hands back to Medium on STANDBY, BYPASS_OPEN, and trigger_fault
+  actuated.clear();
+  c.supply_flow_ = 547.0f;
+  c.extract_flow_ = 547.0f;
+  c.fsm_state_ = HapsicController::STANDBY;
+  c.run_fan_optimizer();
+  assert(actuated == "Medium");
+  assert(!c.fan_optimizer_owned_high_);
+  assert(c.fan_optimizer_reason_ == "HANDBACK");
+
+  actuated.clear();
+  c.fsm_state_ = HapsicController::ACTIVE_CRUISE;
+  c.fan_optimizer_owned_high_ = true;
+  c.bypass_pct_ = 50.0f;
+  c.run_fan_optimizer();
+  assert(actuated == "Medium");
+  assert(!c.fan_optimizer_owned_high_);
+  assert(c.fan_optimizer_reason_ == "BYPASS_HANDBACK");
+
+  actuated.clear();
+  c.bypass_pct_ = 0.0f;
+  c.fan_optimizer_owned_high_ = true;
+  c.trigger_fault("Zero Flow");
+  assert(actuated == "Medium");
+  assert(!c.fan_optimizer_owned_high_);
+  assert(c.fan_optimizer_reason_ == "FAULT_HANDBACK");
+
+  // Case 11: External manual High (owned_high == false) stands down completely
+  actuated.clear();
+  c.fsm_state_ = HapsicController::ACTIVE_CRUISE;
+  c.supply_flow_ = 547.0f;
+  c.extract_flow_ = 547.0f;
+  c.supply_t_ = (66.0f - 32.0f) * 5.0f / 9.0f;
+  c.supply_rh_ = 35.0f;
+  c.ema_duct_temp_ = (68.0f - 32.0f) * 5.0f / 9.0f;
+  c.supply_w_ = MagnusTetens::calculate(c.supply_t_, c.supply_rh_, c.P_ATM).mixing_ratio_g_kg;
+  c.run_fan_optimizer();
+  assert(actuated.empty());
+  assert(c.fan_optimizer_reason_ == "OVERRIDE_ACTIVE");
+
+  // Case 12: Owned High HOLD_HIGH_RH blocks downshift at >=78% RH; MED_EARLY_BRAKE rescues Medium -> High
+  c.fan_optimizer_owned_high_ = true;
+  c.steam_voltage_ = 5.0f;
+  c.duct_rh_ = 79.0f;
+  c.raw_duct_rh_ = 79.0f;
+  c.run_fan_optimizer();
+  assert(actuated.empty());
+  assert(c.fan_optimizer_reason_ == "HOLD_HIGH_RH");
+
+  c.fan_optimizer_owned_high_ = false;
+  c.supply_flow_ = 355.0f;
+  c.extract_flow_ = 355.0f;
+  c.anti_cycle_braked_ = true;
+  c.fan_optimizer_last_switch_ticks_ = 1490;
+  c.tick_counter_ = 1500;
+  c.run_fan_optimizer();
+  assert(actuated == "High");
+  assert(c.fan_optimizer_owned_high_);
+  assert(c.fan_optimizer_reason_ == "MED_EARLY_BRAKE");
+
+  // Case 13: 60s blower ramp grace preserves owned_high_ while flow is still <=420 on tick +1, clears at tick +12
+  actuated.clear();
+  c.anti_cycle_braked_ = false;
+  c.supply_flow_ = 380.0f;
+  c.extract_flow_ = 380.0f;
+  c.tick_counter_ = 1501;
+  c.run_fan_optimizer();
+  assert(c.fan_optimizer_owned_high_);
+  c.tick_counter_ = 1512;
+  c.run_fan_optimizer();
+  assert(!c.fan_optimizer_owned_high_);
+
   std::cout << "FAN_OPTIMIZER_PARITY_OK\n";
   return 0;
 }

@@ -363,6 +363,173 @@ def test_standby_tick_counter_reset_preserves_dwell_and_cooldown(tmp_path):
     assert [kw["option"] for svc, kw in app.calls if svc == "select/select_option"] == ["Low"]
 
 
+def test_selects_high_when_deeply_duct_limited_and_hands_back_cleanly(tmp_path):
+    """On subfreezing duct-limited nights High(547) maximizes net moisture, then hands back cleanly on exit."""
+    curve = '{"v":2,"curve":[2.64,3.60,4.15,4.77],"counts":[1000,1000,1000,1000]}'
+    app = make_app(tmp_path, states_override={"input_text.hapsic_boiler_curve": curve})
+    # Very cold night (15F outdoor, 54F/50% pre-steam, 57F duct): Medium is severely duct-choked, High(547) wins!
+    app.outdoor_t = 15.0
+    app.outdoor_rh = 65.0
+    _, app.outdoor_w = app.calc_psychrometrics(app.outdoor_t, app.outdoor_rh)
+    app.room_t = 68.0
+    app.room_rh = 40.0
+    _, app.room_w = app.calc_psychrometrics(app.room_t, app.room_rh)
+    app.supply_flow = 355.0
+    app.supply_t = 54.0
+    app.supply_rh = 50.0
+    app.duct_ema_t = 57.0
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+
+    choice, net_lo, net_med = app.evaluate_optimal_fan_speed("Medium")
+    assert choice == "High"
+    assert app.fan_net_high_lb_h > net_med + 0.15
+
+    app._run_fan_optimizer()
+    assert [kw["option"] for svc, kw in app.calls if svc == "select/select_option"] == ["High"]
+    assert app.fan_optimizer_owned_high is True
+
+    # Year-round clean handback: when entering STANDBY while still on owned High, restore Medium.
+    app.calls.clear()
+    app.states["sensor.zehnder_comfoair_q_a4cb9c_fan_level"] = "High"
+    app.supply_flow = 547.0
+    app.fsm_state = "STANDBY"
+    app._run_fan_optimizer()
+    assert [kw["option"] for svc, kw in app.calls if svc == "select/select_option"] == ["Medium"]
+    assert app.fan_optimizer_owned_high is False
+    assert app.fan_optimizer_reason == "HANDBACK"
+
+    # Bypass opening (spring/summer economizer) must also hand back owned High to Medium.
+    app.calls.clear()
+    app.fsm_state = "ACTIVE_CRUISE"
+    app.fan_optimizer_owned_high = True
+    app.bypass_state = 50.0
+    app._run_fan_optimizer()
+    assert [kw["option"] for svc, kw in app.calls if svc == "select/select_option"] == ["Medium"]
+    assert app.fan_optimizer_owned_high is False
+    assert app.fan_optimizer_reason == "BYPASS_HANDBACK"
+
+    # Fault must also hand back owned High to Medium.
+    app.calls.clear()
+    app.bypass_state = 0.0
+    app.fan_optimizer_owned_high = True
+    app.trigger_fault("Zero Flow")
+    assert [kw["option"] for svc, kw in app.calls if svc == "select/select_option"] == ["Medium"]
+    assert app.fan_optimizer_owned_high is False
+    assert app.fan_optimizer_reason == "FAULT_HANDBACK"
+
+
+def test_respects_external_high_and_purge_and_high_downshift_guards(tmp_path):
+    """Never override external manual High or Purge boost; guard owned High downshifts."""
+    curve = '{"v":2,"curve":[2.64,3.60,4.15,4.77],"counts":[1000,1000,1000,1000]}'
+    # 1. External manual High (owned_high=False) -> stand down completely even on warm air.
+    app = make_app(
+        tmp_path,
+        states_override={
+            "input_text.hapsic_boiler_curve": curve,
+            "sensor.zehnder_comfoair_q_a4cb9c_fan_level": "High",
+        },
+    )
+    app.supply_flow = 547.0
+    app.supply_t = 66.0
+    app.supply_rh = 35.0
+    app.duct_ema_t = 68.0
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+    app._run_fan_optimizer()
+    assert not [kw for svc, kw in app.calls if svc == "select/select_option"]
+    assert app.fan_optimizer_reason == "OVERRIDE_ACTIVE"
+
+    # 2. Owned High at >=78% RH while steaming -> HOLD_HIGH_RH blocks downshift.
+    app.fan_optimizer_owned_high = True
+    app.steam_voltage = 5.0
+    app.duct_rh = 79.0
+    app._run_fan_optimizer()
+    assert not [kw for svc, kw in app.calls if svc == "select/select_option"]
+    assert app.fan_optimizer_reason == "HOLD_HIGH_RH"
+
+    # 3. Owned High with Low on cooldown -> safely steps down to Medium (not Low) and caps voltage to 3.5V.
+    app.duct_rh = 70.0
+    app.steam_voltage = 8.0
+    app.fan_low_lockout_until_ticks = 900
+    app._run_fan_optimizer()
+    assert [kw["option"] for svc, kw in app.calls if svc == "select/select_option"] == ["Medium"]
+    assert app.steam_voltage == pytest.approx(3.5)
+    assert app.fan_optimizer_owned_high is False
+
+    # 4. Owned High entering HYGIENIC_PURGE preserves ownership without overriding Purge's 15m boost,
+    #    then hands back BEFORE auto_ventilation when transitioning to STANDBY.
+    app.calls.clear()
+    app.fan_optimizer_owned_high = True
+    app.fsm_state = "HYGIENIC_PURGE"
+    app._run_fan_optimizer()
+    assert not [kw for svc, kw in app.calls if svc == "select/select_option"]
+    assert app.fan_optimizer_owned_high is True
+
+    # Target-met transition in evaluate_fsm must hand back High -> Medium BEFORE turning on auto_ventilation!
+    app.calls.clear()
+    app.fsm_state = "ACTIVE_CRUISE"
+    app.room_dp = 50.0
+    app.target_room_dp = 50.0
+    app.evaluate_fsm()
+    svc_order = [svc for svc, _ in app.calls]
+    assert svc_order.index("select/select_option") < svc_order.index("switch/turn_on")
+    assert app.fan_optimizer_owned_high is False
+
+    # 4b. Ramp/poll grace window: stale "Medium" sensor 5s after escalating to High must NOT wipe owned_high!
+    app_ramp = make_app(tmp_path, states_override={"input_text.hapsic_boiler_curve": curve})
+    app_ramp.outdoor_t = 15.0
+    app_ramp.outdoor_rh = 65.0
+    _, app_ramp.outdoor_w = app_ramp.calc_psychrometrics(app_ramp.outdoor_t, app_ramp.outdoor_rh)
+    app_ramp.room_t = 68.0
+    app_ramp.room_rh = 40.0
+    _, app_ramp.room_w = app_ramp.calc_psychrometrics(app_ramp.room_t, app_ramp.room_rh)
+    app_ramp.supply_flow = 355.0
+    app_ramp.supply_t = 54.0
+    app_ramp.supply_rh = 50.0
+    app_ramp.duct_ema_t = 57.0
+    _, app_ramp.supply_w = app_ramp.calc_psychrometrics(app_ramp.supply_t, app_ramp.supply_rh)
+    app_ramp.tick_counter = 200
+    app_ramp._run_fan_optimizer()
+    assert app_ramp.fan_optimizer_owned_high is True
+    # 5s later (tick 201), HA still reports Medium -> owned_high MUST stay True during 60s ramp grace!
+    app_ramp.tick_counter = 201
+    app_ramp._run_fan_optimizer()
+    assert app_ramp.fan_optimizer_owned_high is True
+    # 65s later (tick 213), still reading Medium -> user lowered it -> owned_high clears cleanly.
+    app_ramp.tick_counter = 213
+    app_ramp._run_fan_optimizer()
+    assert app_ramp.fan_optimizer_owned_high is False
+
+    # 5. Medium early brake rescues immediately to High even inside 15-min dwell.
+    app2 = make_app(tmp_path, states_override={"input_text.hapsic_boiler_curve": curve})
+    app2.fan_optimizer_last_switch_ticks = 190
+    app2.tick_counter = 200
+    app2.anti_cycle_braked = True
+    app2._run_fan_optimizer()
+    assert [kw["option"] for svc, kw in app2.calls if svc == "select/select_option"] == ["High"]
+    assert app2.fan_optimizer_owned_high is True
+    assert app2.fan_optimizer_reason == "MED_EARLY_BRAKE"
+
+    # 6. fan_high_enabled=False disables High escalation even in subfreezing duct-limited air.
+    app3 = make_app(
+        tmp_path,
+        states_override={"input_text.hapsic_boiler_curve": curve},
+        args_override={"fan_high_enabled": False},
+    )
+    app3.outdoor_t = 15.0
+    app3.outdoor_rh = 65.0
+    _, app3.outdoor_w = app3.calc_psychrometrics(app3.outdoor_t, app3.outdoor_rh)
+    app3.room_t = 68.0
+    app3.room_rh = 40.0
+    _, app3.room_w = app3.calc_psychrometrics(app3.room_t, app3.room_rh)
+    app3.supply_flow = 355.0
+    app3.supply_t = 54.0
+    app3.supply_rh = 50.0
+    app3.duct_ema_t = 57.0
+    _, app3.supply_w = app3.calc_psychrometrics(app3.supply_t, app3.supply_rh)
+    choice3, _, _ = app3.evaluate_optimal_fan_speed("Medium")
+    assert choice3 == "Medium"
+
+
 def test_python_and_native_cpp_fan_optimizer_parity(tmp_path):
     binary = tmp_path / "fan-optimizer-native"
     subprocess.run(
