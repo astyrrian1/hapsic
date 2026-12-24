@@ -3,6 +3,13 @@
 All notable changes to the HAPSIC Controller are documented here.
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## [v2.16.1] — 2026-12-23
+
+### Doubt-review hardening for owned-High ramp handback & downshift RH guard (Python + ESPHome parity)
+
+- Ensure `_release_owned_high()` / `release_owned_high()` still commands `"Medium"` handback if `STANDBY`, `BYPASS_OPEN`, or `FAULT` occurs during the 60-second blower-ramp / HA-poll grace window right after escalating to `High` (before the sensor or CAN flow crosses `420 m³/h`), preventing the ERV from ever being stranded on `High` after an abrupt exit.
+- Use `effective_rh = max(duct_rh, raw_duct_rh)` on the `68%` downshift steam pre-cap for consistency with all other duct RH guards.
+
 ## [v2.16.0] — 2026-12-23
 
 ### Year-round 3-speed net-moisture fan optimizer, steady-state boiler curve gate & soft-start ignition (Python + ESPHome parity)

@@ -499,6 +499,19 @@ def test_respects_external_high_and_purge_and_high_downshift_guards(tmp_path):
     app_ramp._run_fan_optimizer()
     assert app_ramp.fan_optimizer_owned_high is False
 
+    # 4c. Doubt-review regression: STANDBY/BYPASS during the 60s ramp grace (while HA still reports Medium)
+    #     must STILL send Medium handback so Zehnder isn't left stranded on High once ramp completes!
+    app_ramp.calls.clear()
+    app_ramp.fan_optimizer_owned_high = True
+    app_ramp.fan_optimizer_last_switch_ticks = 200
+    app_ramp.tick_counter = 202  # 10s later, HA sensor still reports Medium
+    app_ramp.states["sensor.zehnder_comfoair_q_a4cb9c_fan_level"] = "Medium"
+    app_ramp.fsm_state = "STANDBY"
+    app_ramp._run_fan_optimizer()
+    assert [kw["option"] for svc, kw in app_ramp.calls if svc == "select/select_option"] == ["Medium"]
+    assert app_ramp.fan_optimizer_owned_high is False
+    assert app_ramp.fan_optimizer_reason == "HANDBACK"
+
     # 5. Medium early brake rescues immediately to High even inside 15-min dwell.
     app2 = make_app(tmp_path, states_override={"input_text.hapsic_boiler_curve": curve})
     app2.fan_optimizer_last_switch_ticks = 190

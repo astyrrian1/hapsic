@@ -929,7 +929,8 @@ bool HapsicController::release_owned_high(const char *reason) {
   fan_optimizer_owned_high_ = false;
   const bool balanced = std::isfinite(supply_flow_) && std::isfinite(extract_flow_) &&
                         std::abs(extract_flow_ - supply_flow_) <= 0.05f * supply_flow_;
-  if (balanced && supply_flow_ > 420.0f) {
+  const bool in_ramp_grace = (static_cast<int>(tick_counter_) - fan_optimizer_last_switch_ticks_) < 12;
+  if (balanced && (supply_flow_ > 420.0f || (in_ramp_grace && supply_flow_ >= 220.0f))) {
     const std::string restore = (fan_optimizer_pre_high_speed_ == "Low" || fan_optimizer_pre_high_speed_ == "Medium")
                                     ? fan_optimizer_pre_high_speed_
                                     : "Medium";
@@ -1157,7 +1158,8 @@ void HapsicController::run_fan_optimizer() {
     return;
   }
   auto speed_rank = [](const std::string &s) { return (s == "Low") ? 0 : ((s == "High") ? 2 : 1); };
-  if (speed_rank(choice) < speed_rank(current) && steam_voltage_ > SOLENOID_MIN && duct_rh_ >= 68.0f) {
+  if (speed_rank(choice) < speed_rank(current) && steam_voltage_ > SOLENOID_MIN && std::isfinite(effective_rh) &&
+      effective_rh >= 68.0f) {
     steam_voltage_ = SOLENOID_MIN;
     upward_rate_ticks_ = 0;
   }
