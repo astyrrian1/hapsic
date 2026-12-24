@@ -132,6 +132,20 @@ int main() {
   assert(actuated.empty());
   assert(c.fan_optimizer_reason_ == "HOLD_MED_LIVE_LOAD");
 
+  // Case 8: Raw RH spike (80% raw while EMA lags at 73%) blocks Medium -> Low immediately
+  actuated.clear();
+  c.supply_t_ = (66.0f - 32.0f) * 5.0f / 9.0f;
+  c.supply_rh_ = 35.0f;
+  c.ema_duct_temp_ = (68.0f - 32.0f) * 5.0f / 9.0f;
+  c.supply_w_ = MagnusTetens::calculate(c.supply_t_, c.supply_rh_, c.P_ATM).mixing_ratio_g_kg;
+  c.duct_w_ = c.supply_w_;
+  c.duct_rh_ = 73.0f;
+  c.raw_duct_rh_ = 80.0f;
+  c.steam_voltage_ = 3.5f;
+  c.run_fan_optimizer();
+  assert(actuated.empty());
+  assert(c.fan_optimizer_reason_ == "HOLD_MED_HIGH_RH");
+
   std::cout << "FAN_OPTIMIZER_PARITY_OK\n";
   return 0;
 }

@@ -2731,7 +2731,14 @@ class HapsicController(hass.Hass):
                     entity_id="select.zehnder_comfoair_q_a4cb9c_fan_speed",
                     option="Medium",
                 )
+                old_tick = self.tick_counter
                 self.tick_counter = 1
+                if hasattr(self, "fan_optimizer_last_switch_ticks"):
+                    elapsed = max(0, old_tick - self.fan_optimizer_last_switch_ticks)
+                    self.fan_optimizer_last_switch_ticks = self.tick_counter - elapsed
+                if hasattr(self, "fan_low_lockout_until_ticks"):
+                    remaining = self.fan_low_lockout_until_ticks - old_tick
+                    self.fan_low_lockout_until_ticks = (self.tick_counter + remaining) if remaining > 0 else -1
                 self.execute_loop_a()
 
         elif self.fsm_state == "ACTIVE_CRUISE":
@@ -3000,6 +3007,10 @@ class HapsicController(hass.Hass):
         )
         low_braked = speed == "Low" and getattr(self, "anti_cycle_braked", False)
         duct_rh = getattr(self, "duct_rh", 0.0)
+        raw_rh = getattr(self, "raw_duct_rh", math.nan)
+        effective_rh = max(duct_rh, raw_rh) if (math.isfinite(duct_rh) and math.isfinite(raw_rh)) else (
+            raw_rh if math.isfinite(raw_rh) else duct_rh
+        )
         urgent_reason = None
         if low_braked:
             choice = "Medium"
@@ -3016,8 +3027,8 @@ class HapsicController(hass.Hass):
             speed == "Low"
             and low_min_fire_choked
             and self.steam_voltage >= 3.5
-            and math.isfinite(duct_rh)
-            and duct_rh >= 76.0
+            and math.isfinite(effective_rh)
+            and effective_rh >= 76.0
         ):
             choice = "Medium"
             self.fan_optimizer_recommended = "Medium"
@@ -3031,7 +3042,7 @@ class HapsicController(hass.Hass):
                 choice = "Medium"
                 self.fan_optimizer_recommended = "Medium"
                 self.fan_optimizer_reason = "LOW_BRAKE_COOLDOWN"
-            elif self.steam_voltage >= 3.5 and math.isfinite(duct_rh) and duct_rh >= 78.0:
+            elif self.steam_voltage >= 3.5 and math.isfinite(effective_rh) and effective_rh >= 78.0:
                 choice = "Medium"
                 self.fan_optimizer_recommended = "Medium"
                 self.fan_optimizer_reason = "HOLD_MED_HIGH_RH"

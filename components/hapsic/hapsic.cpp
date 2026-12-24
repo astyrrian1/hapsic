@@ -735,7 +735,13 @@ void HapsicController::evaluate_fsm() {
         fsm_state_ = ACTIVE_CRUISE;
         reset_control_state();
         fan_voltage_ = 5.0f;
+        const int old_tick = static_cast<int>(tick_counter_);
         tick_counter_ = ((tick_counter_ / 12) * 12);
+        const int new_tick = static_cast<int>(tick_counter_);
+        const int elapsed = std::max(0, old_tick - fan_optimizer_last_switch_ticks_);
+        fan_optimizer_last_switch_ticks_ = new_tick - elapsed;
+        const int rem = fan_low_lockout_until_ticks_ - old_tick;
+        fan_low_lockout_until_ticks_ = (rem > 0) ? (new_tick + rem) : -1;
       }
       break;
 
@@ -988,6 +994,9 @@ void HapsicController::run_fan_optimizer() {
   const bool low_startup_blocked =
       (steam_voltage_ < SOLENOID_MIN) && (startup_screen_blocked_ || startup_plume_saturates_at(fan_low_m3h_));
   const bool low_braked = (current == "Low") && anti_cycle_braked_;
+  const float effective_rh = (std::isfinite(duct_rh_) && std::isfinite(raw_duct_rh_))
+                                 ? std::max(duct_rh_, raw_duct_rh_)
+                                 : (std::isfinite(raw_duct_rh_) ? raw_duct_rh_ : duct_rh_);
   bool urgent_medium = false;
   if (low_braked) {
     choice = "Medium";
@@ -1000,8 +1009,8 @@ void HapsicController::run_fan_optimizer() {
     fan_optimizer_recommended_ = "Medium";
     fan_optimizer_reason_ = "LOW_STARTUP_BLOCKED";
     urgent_medium = true;
-  } else if (current == "Low" && low_min_fire_choked && steam_voltage_ >= SOLENOID_MIN && std::isfinite(duct_rh_) &&
-             duct_rh_ >= 76.0f) {
+  } else if (current == "Low" && low_min_fire_choked && steam_voltage_ >= SOLENOID_MIN && std::isfinite(effective_rh) &&
+             effective_rh >= 76.0f) {
     choice = "Medium";
     fan_optimizer_recommended_ = "Medium";
     fan_optimizer_reason_ = "LOW_MIN_FIRE_RESCUE";
@@ -1015,7 +1024,7 @@ void HapsicController::run_fan_optimizer() {
       choice = "Medium";
       fan_optimizer_recommended_ = "Medium";
       fan_optimizer_reason_ = "LOW_BRAKE_COOLDOWN";
-    } else if (steam_voltage_ >= SOLENOID_MIN && std::isfinite(duct_rh_) && duct_rh_ >= 78.0f) {
+    } else if (steam_voltage_ >= SOLENOID_MIN && std::isfinite(effective_rh) && effective_rh >= 78.0f) {
       choice = "Medium";
       fan_optimizer_recommended_ = "Medium";
       fan_optimizer_reason_ = "HOLD_MED_HIGH_RH";

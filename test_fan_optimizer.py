@@ -322,6 +322,46 @@ def test_blocks_medium_to_low_on_high_rh_or_live_surge_at_min_fire(tmp_path):
     assert not [kw for svc, kw in app2.calls if svc == "select/select_option"]
     assert app2.fan_optimizer_reason == "HOLD_MED_LIVE_LOAD"
 
+    # 3. Raw RH spike (80% raw while EMA lags at 73%) must also block Medium -> Low immediately.
+    app3 = make_app(tmp_path)
+    app3.supply_t = 66.0
+    app3.supply_rh = 35.0
+    app3.duct_ema_t = 68.0
+    _, app3.supply_w = app3.calc_psychrometrics(app3.supply_t, app3.supply_rh)
+    app3.steam_voltage = 3.5
+    app3.duct_rh = 73.0
+    app3.raw_duct_rh = 80.0
+    app3._run_fan_optimizer()
+    assert not [kw for svc, kw in app3.calls if svc == "select/select_option"]
+    assert app3.fan_optimizer_reason == "HOLD_MED_HIGH_RH"
+
+
+def test_standby_tick_counter_reset_preserves_dwell_and_cooldown(tmp_path):
+    """Doubt-review regression: STANDBY -> ACTIVE_CRUISE resets tick_counter=1; must NOT create multi-day lockout."""
+    app = make_app(tmp_path)
+    app.supply_t = 66.0
+    app.supply_rh = 35.0
+    app.duct_ema_t = 68.0
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+    # Simulate 3 days of uptime (50,000 ticks), expired old lockout, recent switch 200 ticks ago
+    app.tick_counter = 50000
+    app.fan_optimizer_last_switch_ticks = 49800
+    app.fan_low_lockout_until_ticks = 20000  # already expired long ago!
+    app.fsm_state = "STANDBY"
+    app.dt = 5.0
+    app.room_dp = 45.0
+    app.target_room_dp = 50.0
+    app.evaluate_fsm()
+    assert app.fsm_state == "ACTIVE_CRUISE"
+    assert app.tick_counter == 1
+    assert app.fan_low_lockout_until_ticks == -1
+    assert app.tick_counter - app.fan_optimizer_last_switch_ticks == 200
+
+    # Must NOT be stuck in multi-day DWELL_HOLD or LOW_BRAKE_COOLDOWN!
+    app.calls.clear()
+    app._run_fan_optimizer()
+    assert [kw["option"] for svc, kw in app.calls if svc == "select/select_option"] == ["Low"]
+
 
 def test_python_and_native_cpp_fan_optimizer_parity(tmp_path):
     binary = tmp_path / "fan-optimizer-native"
