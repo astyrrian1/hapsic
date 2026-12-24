@@ -1485,6 +1485,11 @@ class HapsicController(hass.Hass):
     BOILER_CURVE_RAMP_UP_SETTLE_SEC = 300.0     # 5 min after OFF/stasis or upward bin step
     BOILER_CURVE_STEP_DOWN_SETTLE_SEC = 1800.0  # 30 min after downward bin step (electrode boil-down)
     STASIS_MIN_IGNITION_VOLTS = 4.5
+    REFILL_DIP_STEP_RH = 4.0                    # Single-tick raw RH plunge indicating cold fill water
+    REFILL_DIP_DROP_RH = 6.0                    # Drop from recent cruising peak while firing
+    REFILL_FREEZE_TICKS = 24                    # Up to 120s freeze across fill + re-boil recovery
+    NEAR_CEILING_RH = 74.0                      # Slow upward slew & bound integrator near 78% RH cap
+    NEAR_CEILING_UP_SLEW_TICKS = 36             # 180s per +0.5 V step near ceiling (vs 60s below 74%)
 
     def _restore_learning(self, restore=True):
         """Restore counted learning; never infer training from a positive rate."""
@@ -1840,6 +1845,8 @@ class HapsicController(hass.Hass):
         self.zero_volt_ticks = 0
         self.ever_fired = False
         self.last_raw_duct_rh = math.nan
+        self.refill_peak_rh = math.nan
+        self.refill_freeze_ticks = 0
         self.anti_cycle_run_ticks = 0
         self.anti_cycle_braked = False
         self.startup_pulse_lb_h = 4.0
@@ -2690,6 +2697,8 @@ class HapsicController(hass.Hass):
             self.downward_rate_ticks = 0
             self.boil_achieved = False
             self.last_raw_duct_rh = math.nan
+            self.refill_peak_rh = math.nan
+            self.refill_freeze_ticks = 0
 
         self._apply_recovery(self.fsm_state in ("ACTIVE_CRUISE", "ACTIVE_TURBO", "TURBO_PENDING"))
         self._update_anti_cycle_state(self.recovery_firing)
@@ -3222,6 +3231,8 @@ class HapsicController(hass.Hass):
         else:
             self.fan_optimizer_owned_high = False
         self.fan_optimizer_last_switch_ticks = self.tick_counter
+        self.refill_peak_rh = math.nan
+        self.refill_freeze_ticks = 0
         self.fan_optimizer_reason = urgent_reason or f"SWITCHED_TO_{choice.upper()}"
         self.log(
             f"FAN OPTIMIZER: {speed} -> {choice} (net_low={net_lo:.2f} lb/h, net_med={net_med:.2f} lb/h, "
@@ -3258,6 +3269,7 @@ class HapsicController(hass.Hass):
         pre_integrator_b = self.integrator_b
         pre_stasis = self.stasis_active
         duct_ema_t = getattr(self, "duct_ema_t", None)
+        cap_78_active = False
         if (
             getattr(self, "fsm_state", None) == "ACTIVE_CRUISE"
             and self.recovery.state == "NORMAL"
@@ -3269,7 +3281,45 @@ class HapsicController(hass.Hass):
         ):
             cap_dp_78 = self.calc_psychrometrics(duct_ema_t, 78.0)[0]
             if math.isfinite(cap_dp_78):
+                cap_78_active = cap_dp_78 < effective_target_dp
                 effective_target_dp = min(effective_target_dp, cap_dp_78)
+
+        raw_rh = getattr(self, "raw_duct_rh", math.nan)
+        if not math.isfinite(raw_rh):
+            raw_rh = self.duct_rh
+        last_raw = getattr(self, "last_raw_duct_rh", math.nan)
+        dt_factor = self.dt / 5.0
+
+        # Track canister cold-water refill dips during boiled cruise so Loop B does not chase
+        # a 45-second quench upward while the fill solenoid is open. Hard-bounded to REFILL_FREEZE_TICKS.
+        refill_peak = getattr(self, "refill_peak_rh", math.nan)
+        refill_freeze = getattr(self, "refill_freeze_ticks", 0)
+        if prev_voltage >= 3.5 and self.boil_achieved and not self.stasis_active and math.isfinite(raw_rh):
+            if refill_freeze > 0:
+                refill_freeze -= 1
+                recovered = (
+                    math.isfinite(refill_peak)
+                    and raw_rh >= (refill_peak - 2.0)
+                    and (not math.isfinite(last_raw) or raw_rh >= last_raw)
+                )
+                if recovered or refill_freeze == 0:
+                    refill_freeze = 0
+                    refill_peak = raw_rh
+            else:
+                if math.isfinite(refill_peak):
+                    refill_peak = max(raw_rh, refill_peak - 0.15 * max(0.0, dt_factor))
+                else:
+                    refill_peak = raw_rh
+                sudden_plunge = math.isfinite(last_raw) and (last_raw - raw_rh) >= self.REFILL_DIP_STEP_RH
+                peak_drop = (refill_peak - raw_rh) >= self.REFILL_DIP_DROP_RH
+                if sudden_plunge or peak_drop:
+                    refill_freeze = self.REFILL_FREEZE_TICKS
+        else:
+            refill_peak = math.nan
+            refill_freeze = 0
+        self.refill_peak_rh = refill_peak
+        self.refill_freeze_ticks = refill_freeze
+        refill_freeze_active = refill_freeze > 0
 
         target_c = (effective_target_dp - 32) * 5 / 9
         target_vp = self.get_saturation_vapor_pressure(target_c)
@@ -3288,7 +3338,6 @@ class HapsicController(hass.Hass):
             error = 0.0
 
         Kp_b, Ki_b = 0.1, 0.02
-        dt_factor = self.dt / 5.0
 
         # Compute Ideal Voltage using CURRENT Integrator State
         v_trim = (Kp_b * error) + (Ki_b * self.integrator_b)
@@ -3346,10 +3395,19 @@ class HapsicController(hass.Hass):
         elif prev_voltage != quantized_target:
             if quantized_target > prev_voltage:
                 self.downward_rate_ticks = 0
-                self.upward_rate_ticks += 1
-                if self.upward_rate_ticks >= 12:
-                    next_voltage = prev_voltage + 0.5
+                if refill_freeze_active:
                     self.upward_rate_ticks = 0
+                else:
+                    eff_rh = max(self.duct_rh, raw_rh) if math.isfinite(raw_rh) else self.duct_rh
+                    up_ticks_req = (
+                        self.NEAR_CEILING_UP_SLEW_TICKS
+                        if (self.boil_achieved and math.isfinite(eff_rh) and eff_rh >= self.NEAR_CEILING_RH)
+                        else 12
+                    )
+                    self.upward_rate_ticks += 1
+                    if self.upward_rate_ticks >= up_ticks_req:
+                        next_voltage = prev_voltage + 0.5
+                        self.upward_rate_ticks = 0
             elif quantized_target < prev_voltage:
                 self.upward_rate_ticks = 0
                 self.downward_rate_ticks += 1
@@ -3380,10 +3438,6 @@ class HapsicController(hass.Hass):
         next_voltage = max(0.0, min(9.5, next_voltage))
 
         # 15-second predictive RH taper and 80% early brake at minimum fire
-        raw_rh = getattr(self, "raw_duct_rh", math.nan)
-        if not math.isfinite(raw_rh):
-            raw_rh = self.duct_rh
-        last_raw = getattr(self, "last_raw_duct_rh", math.nan)
         if math.isfinite(last_raw) and 0 < self.dt <= 10.0:
             projected_rh = min(100.0, raw_rh + 15.0 * max(0.0, raw_rh - last_raw) / self.dt)
         else:
@@ -3421,7 +3475,7 @@ class HapsicController(hass.Hass):
         self.startup_screen_blocked = startup_screen_blocked
 
         # Universal Directional Freezing Rule & Taper Integrator Rebasing
-        if anti_short_cycle_active or startup_screen_blocked:
+        if anti_short_cycle_active or startup_screen_blocked or refill_freeze_active:
             self.integrator_b = pre_integrator_b
         elif not self.stasis_active and not shattered_this_tick:
             if (next_voltage < ideal_voltage) and (error > 0):
@@ -3438,6 +3492,21 @@ class HapsicController(hass.Hass):
             if next_voltage >= 3.5:
                 max_i = max(0.0, (next_voltage - v_ff - (Kp_b * error)) / Ki_b)
                 self.integrator_b = min(self.integrator_b, max_i)
+        elif (
+            cap_78_active
+            and not refill_freeze_active
+            and math.isfinite(raw_rh)
+            and max(self.duct_rh, raw_rh) >= self.NEAR_CEILING_RH
+        ):
+            # Bound integrator near the 78% RH cruise cap so Loop B never silently winds up
+            # well above steady cruise voltage before a refill dip.
+            cruise_v_cap = min(9.5, max(prev_voltage, v_ff) + 0.5)
+            max_i_cruise = max(0.0, (cruise_v_cap - v_ff - (Kp_b * error)) / Ki_b)
+            self.integrator_b = min(self.integrator_b, max_i_cruise)
+
+        if next_voltage < prev_voltage and math.isfinite(raw_rh) and math.isfinite(self.refill_peak_rh):
+            # Deliberate voltage reduction should not falsely trigger a subsequent refill-dip freeze.
+            self.refill_peak_rh = min(self.refill_peak_rh, raw_rh)
 
         self.steam_voltage = next_voltage
 
@@ -3602,7 +3671,11 @@ class HapsicController(hass.Hass):
                     else:
                         self._curve_bin_dwell_sec = dwell + dt_s
 
-                    if actual_lbs_hr > 0 and self._curve_bin_dwell_sec >= self._curve_settle_required_sec:
+                    if (
+                        actual_lbs_hr > 0
+                        and self._curve_bin_dwell_sec >= self._curve_settle_required_sec
+                        and getattr(self, "refill_freeze_ticks", 0) == 0
+                    ):
                         count = self.boiler_curve_counts[bin_idx]
                         a = 1.0 / (count + 1) if count < self.BOILER_CURVE_MIN_SAMPLES else self.boiler_curve_alpha
                         self.boiler_curve[bin_idx] += a * (actual_lbs_hr - self.boiler_curve[bin_idx])

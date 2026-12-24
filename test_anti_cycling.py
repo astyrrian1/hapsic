@@ -267,6 +267,234 @@ def test_boiler_curve_settling_gate_blocks_ramp_up_and_boil_down_transients(tmp_
     assert app.boiler_curve[0] < 2.64
 
 
+def test_refill_dip_freeze_blocks_chasing_quench_and_bounds_to_120s(tmp_path):
+    """Reproduces Dec 23 23:46 refill quench: freeze upward slew & integrator, release on rebound or 120s max."""
+    app = make_controller(tmp_path)
+    app.boiler_curve = [2.87, 3.60, 4.15, 4.77]
+    app.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    app.boil_achieved = True
+    app.ever_fired = True
+    app.supply_flow = 355.0
+    app.duct_ema_t = 62.0
+    app.steam_voltage = 6.0
+    app.integrator_b = 10.0
+    app.upward_rate_ticks = 11
+
+    # Establish steady cruise at 76.9% RH
+    app.duct_rh = 76.9
+    app.raw_duct_rh = 76.9
+    app.duct_dp, _ = app.calc_psychrometrics(62.0, 76.9)
+    app.execute_loop_b()
+    assert app.refill_freeze_ticks == 0
+
+    # Cold tap water fill plunges raw RH 76.9% -> 56.6% -> 54.2% while Loop B wants >6.0 V
+    app.integrator_b = 10.0
+    app.upward_rate_ticks = 11
+    for rh in (56.6, 54.2, 54.5):
+        app.raw_duct_rh = rh
+        app.duct_rh = 0.9 * app.duct_rh + 0.1 * rh
+        app.duct_dp, _ = app.calc_psychrometrics(62.0, app.duct_rh)
+        app.execute_loop_b()
+        assert app.refill_freeze_ticks > 0
+        assert app.steam_voltage == pytest.approx(6.0)
+        assert app.upward_rate_ticks == 0
+        assert app.integrator_b == pytest.approx(10.0)
+
+    # Re-boil recovers within 2% of pre-refill peak (75.5% rising) -> releases early!
+    app.raw_duct_rh = 75.5
+    app.duct_rh = 75.0
+    app.duct_dp, _ = app.calc_psychrometrics(62.0, 75.0)
+    app.execute_loop_b()
+    assert app.refill_freeze_ticks == 0
+
+    # Doubt-review regression: sustained permanent drop (76% -> 55% forever) must NOT stay frozen past 24 ticks (120s).
+    app2 = make_controller(tmp_path)
+    app2.boiler_curve = [2.87, 3.60, 4.15, 4.77]
+    app2.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    app2.boil_achieved = True
+    app2.ever_fired = True
+    app2.supply_flow = 355.0
+    app2.duct_ema_t = 62.0
+    app2.steam_voltage = 5.0
+    app2.duct_rh = 76.0
+    app2.raw_duct_rh = 76.0
+    app2.duct_dp, _ = app2.calc_psychrometrics(62.0, 76.0)
+    app2.execute_loop_b()
+    # Drop permanently to 55% RH
+    app2.raw_duct_rh = 55.0
+    app2.duct_rh = 55.0
+    app2.duct_dp, _ = app2.calc_psychrometrics(62.0, 55.0)
+    app2.execute_loop_b()
+    assert app2.refill_freeze_ticks == app2.REFILL_FREEZE_TICKS  # 24 ticks
+    for _ in range(app2.REFILL_FREEZE_TICKS):
+        app2.execute_loop_b()
+    assert app2.refill_freeze_ticks == 0
+    # Next tick must NOT re-trigger freeze and must allow upward slew ticks to advance
+    app2.execute_loop_b()
+    assert app2.refill_freeze_ticks == 0
+    assert app2.upward_rate_ticks >= 1
+
+
+def test_near_ceiling_upward_slew_and_cruise_anti_windup(tmp_path):
+    """Near >=74% RH upward slew takes 180s (36 ticks) vs 60s (<74%) and bounds integrator windup."""
+    app = make_controller(tmp_path)
+    app.boiler_curve = [2.87, 3.60, 4.15, 4.77]
+    app.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    app.boil_achieved = True
+    app.ever_fired = True
+    app.supply_flow = 355.0
+    app.duct_ema_t = 62.0
+    app.steam_voltage = 5.0
+    app.integrator_b = 200.0  # Huge carried-over windup!
+    app.duct_rh = 75.5
+    app.raw_duct_rh = 75.5
+    app.duct_dp, _ = app.calc_psychrometrics(62.0, 75.5)
+
+    # Tick 1 trims carried-over integrator_b near max(prev_voltage, v_ff) + 0.5
+    app.execute_loop_b()
+    assert app.integrator_b < 200.0
+    # 12 ticks (60s) at 75.5% RH must NOT step up yet (needs 36 ticks = 180s)
+    for _ in range(11):
+        app.execute_loop_b()
+    assert app.steam_voltage == pytest.approx(5.0)
+    # By 36 ticks total, steps up +0.5 V cleanly
+    for _ in range(24):
+        app.execute_loop_b()
+    assert app.steam_voltage == pytest.approx(5.5)
+
+    # Below 74% RH (65%): 12 ticks (60s) still steps up +0.5 V responsively
+    app2 = make_controller(tmp_path)
+    app2.boiler_curve = [2.87, 3.60, 4.15, 4.77]
+    app2.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    app2.boil_achieved = True
+    app2.ever_fired = True
+    app2.supply_flow = 355.0
+    app2.duct_ema_t = 62.0
+    app2.steam_voltage = 5.0
+    app2.integrator_b = 100.0
+    app2.duct_rh = 65.0
+    app2.raw_duct_rh = 65.0
+    app2.duct_dp, _ = app2.calc_psychrometrics(62.0, 65.0)
+    for _ in range(12):
+        app2.execute_loop_b()
+    assert app2.steam_voltage == pytest.approx(5.5)
+
+    # Aged canister needing prev_voltage=6.5V (> v_ff) at 75.5% RH must NOT be starved below prev_voltage
+    app3 = make_controller(tmp_path)
+    app3.boiler_curve = [2.87, 3.60, 4.15, 4.77]
+    app3.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    app3.boil_achieved = True
+    app3.ever_fired = True
+    app3.supply_flow = 355.0
+    app3.duct_ema_t = 62.0
+    app3.steam_voltage = 6.5
+    app3.integrator_b = 150.0
+    app3.duct_rh = 75.5
+    app3.raw_duct_rh = 75.5
+    app3.duct_dp, _ = app3.calc_psychrometrics(62.0, 75.5)
+    app3.execute_loop_b()
+    assert app3.steam_voltage == pytest.approx(6.5)
+    assert app3.integrator_b >= 20.0  # Preserves trim needed to hold 6.5-7.0V
+
+
+def test_e2e_live_dec23_refill_cycle_prevents_7_45v_overshoot(tmp_path):
+    """End-to-end replay of Dec 23 23:44-23:48 live refill dip through full Loop B + diagnostics."""
+    app = make_controller(tmp_path)
+    app.boiler_curve = [2.87, 3.60, 4.15, 4.77]
+    app.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    app.boil_achieved = True
+    app.ever_fired = True
+    app.supply_flow = 355.0
+    app.supply_t = 58.5
+    app.supply_rh = 47.0
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+    app.duct_ema_t = 61.5
+    app.target_duct_dp = 60.0
+    app.steam_voltage = 5.95
+    app.integrator_b = 80.0  # Simulates pre-refill carried-over windup that caused 7.45 V live!
+
+    # Replay the actual 23:44 -> 23:48 raw RH sequence (20s steps expanded to 5s ticks)
+    rh_trace = (
+        [76.9] * 12     # 60s steady near 77%
+        + [75.9] * 12   # 60s slight pre-refill sag
+        + [73.4] * 4    # 20s dipping
+        + [56.6] * 4    # 20s cold fill water opens
+        + [54.2] * 6    # 30s peak quench
+        + [69.7] * 4    # 20s re-boil rising
+        + [74.1] * 4    # 20s re-boil rising
+        + [77.4] * 4    # 20s recovered!
+    )
+    max_v = 0.0
+    learned_during_freeze = 0
+    for raw_rh in rh_trace:
+        app.raw_duct_rh = raw_rh
+        app.duct_rh = 0.9 * app.duct_rh + 0.1 * raw_rh
+        app.duct_dp, app.duct_w = app.calc_psychrometrics(app.duct_ema_t, app.duct_rh)
+        app.execute_loop_b()
+        before_counts = list(app.boiler_curve_counts)
+        app.run_diagnostics()
+        if app.refill_freeze_ticks > 0 and app.boiler_curve_counts != before_counts:
+            learned_during_freeze += 1
+        max_v = max(max_v, app.steam_voltage)
+
+    # Live pre-fix climbed 5.95 -> 7.45 V right into the fill valve; new controller stays <= 6.5 V!
+    assert max_v <= 6.5, f"Expected <=6.5V through refill dip, saw {max_v}V"
+    assert learned_during_freeze == 0  # Boiler curve learning paused during cold-water refill quench!
+
+
+def test_integration_fan_switch_and_deliberate_downshift_do_not_false_freeze(tmp_path):
+    """Integration: fan optimizer speed switch and deliberate downward slew/taper never false-freeze."""
+    app = make_controller(tmp_path)
+    app.states.update(
+        {
+            "sensor.zehnder_comfoair_q_a4cb9c_fan_level": "Medium",
+            "sensor.zehnder_comfoair_q_a4cb9c_operating_mode": "Manual (permanent)",
+            "sensor.zehnder_comfoair_q_a4cb9c_balance_mode": "Balanced",
+            "sensor.zehnder_occupancy_policy": "Manual",
+        }
+    )
+    app.boiler_curve = [2.64, 3.60, 4.15, 4.77]
+    app.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    app.boil_achieved = True
+    app.ever_fired = True
+    app.bypass_state = 0.0
+    app.room_t, app.room_rh = 68.0, 40.0
+    _, app.room_w = app.calc_psychrometrics(app.room_t, app.room_rh)
+    app.outdoor_t, app.outdoor_rh = 15.0, 65.0
+    _, app.outdoor_w = app.calc_psychrometrics(app.outdoor_t, app.outdoor_rh)
+    app.supply_flow = 355.0
+    app.supply_t, app.supply_rh = 54.0, 50.0
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+    app.duct_ema_t = 57.0
+    app.duct_rh = 76.0
+    app.raw_duct_rh = 76.0
+    app.steam_voltage = 6.0
+    app.refill_peak_rh = 76.0
+    app.refill_freeze_ticks = 15
+    app.fan_optimizer_last_switch_ticks = -1000
+    app.tick_counter = 500
+    # Fan optimizer escalates Medium -> High -> must clear refill_peak_rh & refill_freeze_ticks
+    app._run_fan_optimizer()
+    assert app.fan_optimizer_owned_high is True
+    assert app.refill_freeze_ticks == 0
+    assert app.refill_peak_rh != app.refill_peak_rh  # NaN
+
+    # Deliberate predictive-taper downshift lowers refill_peak_rh so normal post-taper cooling won't false-freeze
+    app2 = make_controller(tmp_path)
+    app2.boil_achieved = True
+    app2.ever_fired = True
+    app2.steam_voltage = 7.0
+    app2.duct_rh = 76.0
+    app2.raw_duct_rh = 76.0
+    app2.execute_loop_b()
+    # Trigger taper clamp (76 -> 78 -> projected 84% -> drops 7.0 -> 3.5V)
+    app2.raw_duct_rh = 78.0
+    app2.duct_rh = 77.0
+    app2.execute_loop_b()
+    assert app2.steam_voltage < 7.0
+    assert app2.refill_peak_rh <= 78.0
+
+
 def test_python_and_native_cpp_anti_cycling_parity(tmp_path):
     """Compile and execute native C++ HapsicController against Python across all v2.12.0 rules."""
     binary = tmp_path / "anti-cycling-native"
