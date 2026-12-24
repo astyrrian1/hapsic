@@ -55,7 +55,12 @@ def test_dashboard_uses_estimates_and_has_no_clipped_health_scale():
     ({"status": "above_estimate"}, "Above the current estimate"),
     ({"status": "eta", "eta_h": 1.999, "source": "duct_estimate", "limit_c": 7.0,
       "air_only_h": 0.5, "instant_storage_h": 6,
-      "delivery_kg_h": 1.82, "loss_kg_h": 1.0, "required_kg_h": 1.4, "net_kg_h": 0.82, "seconds": 1800}, "2 h 00 min"),
+      "delivery_kg_h": 1.82, "loss_kg_h": 1.0, "required_kg_h": 1.4, "net_kg_h": 0.82,
+      "erv_loss_kg_h": 0.72, "leak_loss_kg_h": 0.28, "leakage_m3_h": 51.0,
+      "leakage_source": "adaptive", "seconds": 1800}, "2 h 00 min"),
+    ({"status": "collecting", "seconds": 120, "loss_kg_h": 1.0, "required_kg_h": 1.4,
+      "erv_loss_kg_h": 0.72, "leak_loss_kg_h": 0.28, "leakage_m3_h": 51.0,
+      "leakage_source": "prior"}, "3 min remaining"),
 ])
 def test_mission_control_forecast(data, expected):
     dashboard = yaml.safe_load((ROOT / "dashboards/mission-control.yaml").read_text())
@@ -69,6 +74,30 @@ def test_mission_control_forecast(data, expected):
         assert "44.6°F" in rendered and "4.01 lb/h" in rendered and "Uncalibrated" in rendered
         assert "30 min" in rendered and "6 h 00 min" in rendered and "Provisional" in rendered
         assert "2.20 lb/h |\n| Needed at target | 3.09 lb/h |" in rendered
+        assert "ERV exhaust | 1.59 lb/h" in rendered
+        assert "Envelope leakage (51 m³/h · adaptive) | 0.62 lb/h" in rendered
         assert "+1.81 lb/h" in rendered and "+0.93 lb/h" in rendered and "will reach target" in rendered
     expired = template.render(states=lambda _: "unavailable", state_attr=lambda *_: data)
     assert "Forecast unavailable" in expired and "lb/h" not in expired
+
+
+def test_mission_control_mass_balance_tracker():
+    dashboard = yaml.safe_load((ROOT / "dashboards/mission-control.yaml").read_text())
+    stack = dashboard["views"][0]["cards"][0]["cards"]
+    card = next(c for c in stack if c.get("title") == "Mass Balance Tracker")
+    template = Environment().from_string(card["content"])
+    forecast = {
+        "status": "eta", "seconds": 900, "delivery_kg_h": 1.82, "loss_kg_h": 1.0,
+        "required_kg_h": 1.4, "erv_loss_kg_h": 0.72, "leak_loss_kg_h": 0.28,
+        "leakage_m3_h": 48.0, "leakage_source": "adaptive",
+    }
+    rendered = template.render(states=lambda _: "QUALIFIED", state_attr=lambda *_: forecast)
+    assert "4.01 lb/h" in rendered and "1.59 lb/h" in rendered
+    assert "48 m³/h · adaptive" in rendered and "+1.81 lb/h" in rendered and "CHARGING" in rendered
+    assert "+0.93 lb/h" in rendered and "Will reach target" in rendered
+
+    fallback = template.render(
+        states=lambda e: "2.10" if "steam_mass" in e else "1.10" if "ventilation" in e else "0.55",
+        state_attr=lambda *_: None,
+    )
+    assert "2.10 lb/h" in fallback and "0.55 lb/h" in fallback and "CHARGING" in fallback

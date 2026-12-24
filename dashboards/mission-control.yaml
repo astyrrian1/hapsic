@@ -61,6 +61,8 @@ views:
               {% if f.get('air_only_h') is number and f.get('instant_storage_h') is number and f.air_only_h < f.instant_storage_h %}
               Air alone would take {{ duration(f.air_only_h) }}. Immediate uptake by materials would take {{ duration(f.instant_storage_h) if f.instant_storage_h <= 72 else 'over 72 h' }}.
               {% endif %}
+              {% elif status == 'collecting' and f.get('seconds') is number and f.seconds > 0 and f.seconds < 300 %}
+              **Collecting five minutes of delivery data** · {{ ((300 - f.seconds) / 60) | round(0, 'ceil') | int }} min remaining
               {% else %}
               **{{ messages.get(status, 'Forecast unavailable') }}**
               {% endif %}
@@ -82,6 +84,11 @@ views:
               {% if f.get('required_kg_h') is number -%}
               | Needed at target | {{ '%.2f' | format(f.required_kg_h / 0.45359237) }} lb/h |
               {% endif -%}
+              {% if f.get('erv_loss_kg_h') is number and f.get('leak_loss_kg_h') is number -%}
+              {% set leak_src = f.get('leakage_source', 'prior') -%}
+              | · ERV exhaust | {{ '%.2f' | format(f.erv_loss_kg_h / 0.45359237) }} lb/h |
+              | · Envelope leakage ({{ f.get('leakage_m3_h', 51) | round(0) | int }} m³/h · {{ leak_src }}) | {{ '%.2f' | format(f.leak_loss_kg_h / 0.45359237) }} lb/h |
+              {% endif -%}
               {% if f.get('net_kg_h') is number -%}
               {% set net_lb = f.net_kg_h / 0.45359237 -%}
               | **Net moisture** | **{{ '%+.2f' | format(net_lb) }} lb/h** ({{ 'gaining' if net_lb > 0.05 else 'losing' if net_lb < -0.05 else 'steady' }}) |
@@ -92,7 +99,23 @@ views:
               {% endif %}
 
               {{ 'Baseline-corrected delivery' if f.source == 'baseline_corrected' else 'Uncalibrated duct estimate' }}.
+              {% if f.get('leakage_source') == 'adaptive' -%}
+              Uses self-calibrated envelope leakage ({{ f.get('leakage_m3_h', 51) | round(0) | int }} m³/h); assumes steady inlet conditions and material uptake.
+              {% else -%}
               Assumes steady inlet conditions, air leakage and moisture uptake.
+              {% endif %}
+              {% elif status == 'collecting' and f.get('loss_kg_h') is number %}
+
+              | Current air exchange | Rate |
+              | --- | ---: |
+              | Air exchange loss | {{ '%.2f' | format(f.loss_kg_h / 0.45359237) }} lb/h |
+              {% if f.get('required_kg_h') is number -%}
+              | Needed at target | {{ '%.2f' | format(f.required_kg_h / 0.45359237) }} lb/h |
+              {% endif -%}
+              {% if f.get('erv_loss_kg_h') is number and f.get('leak_loss_kg_h') is number -%}
+              | · ERV exhaust | {{ '%.2f' | format(f.erv_loss_kg_h / 0.45359237) }} lb/h |
+              | · Envelope leakage ({{ f.get('leakage_m3_h', 51) | round(0) | int }} m³/h · {{ f.get('leakage_source', 'prior') }}) | {{ '%.2f' | format(f.leak_loss_kg_h / 0.45359237) }} lb/h |
+              {% endif %}
               {% endif %}
           - type: markdown
             title: Delivery measurement and calibration
@@ -577,16 +600,34 @@ views:
                 decimals: 2
           - type: markdown
             title: Mass Balance Tracker
-            content: >
+            content: |
+              {% set q_entity = 'sensor.hapsic_diagnostic_qualification' %}
+              {% set raw = state_attr(q_entity, 'forecast') %}
+              {% set f = raw if raw is mapping and states(q_entity) not in ['unavailable', 'unknown', ''] else {} %}
+              {% if f.get('delivery_kg_h') is number and f.get('loss_kg_h') is number %}
+              {% set deliv_lb = f.delivery_kg_h / 0.45359237 %}
+              {% set net_lb = (f.delivery_kg_h - f.loss_kg_h) / 0.45359237 %}
               | Metric | Value | Impact |
-              | :--- | :--- | :--- |
-              | **Command estimate** | `{{ states('sensor.hapsic_steam_mass') }} lbs/hr` |
-              Wetting ⬆️ |
-              | **Ventilation** | `{{ states('sensor.hapsic_ventilation_loss') }}
-              lbs/hr` | Drying ⬇️ |
-              | **Modeled net flux** | **{{ states('sensor.hapsic_net_flux') }} lbs/hr** |
-              **{{ 'CHARGING' if states('sensor.hapsic_net_flux')|float(0) > 0 else
-              'DRAINING' }}** |
+              | :--- | ---: | :--- |
+              | **Measured delivery** ({{ (f.get('seconds', 0) / 60) | int }}m avg) | `{{ '%.2f' | format(deliv_lb) }} lb/h` | Wetting ⬆️ |
+              {% if f.get('erv_loss_kg_h') is number and f.get('leak_loss_kg_h') is number -%}
+              | **ERV exhaust loss** | `{{ '%.2f' | format(f.erv_loss_kg_h / 0.45359237) }} lb/h` | Drying ⬇️ |
+              | **Envelope leakage** ({{ f.get('leakage_m3_h', 51) | round(0) | int }} m³/h · {{ f.get('leakage_source', 'prior') }}) | `{{ '%.2f' | format(f.leak_loss_kg_h / 0.45359237) }} lb/h` | Drying ⬇️ |
+              {% else -%}
+              | **Air exchange loss** | `{{ '%.2f' | format(f.loss_kg_h / 0.45359237) }} lb/h` | Drying ⬇️ |
+              {% endif -%}
+              | **Net moisture** | **{{ '%+.2f' | format(net_lb) }} lb/h** | **{{ 'CHARGING' if net_lb > 0.05 else 'DRAINING' if net_lb < -0.05 else 'STEADY' }}** |
+              {% if f.get('required_kg_h') is number -%}
+              {% set margin_lb = (f.delivery_kg_h - f.required_kg_h) / 0.45359237 -%}
+              | **Margin vs target** | **{{ '%+.2f' | format(margin_lb) }} lb/h** | {{ 'Will reach target' if margin_lb > 0 else 'Short of target' }} |
+              {% endif %}
+              {% else %}
+              | Metric | Value | Impact |
+              | :--- | ---: | :--- |
+              | **Command estimate** | `{{ states('sensor.hapsic_steam_mass') }} lb/h` | Wetting ⬆️ |
+              | **Ventilation** | `{{ states('sensor.hapsic_ventilation_loss') }} lb/h` | Drying ⬇️ |
+              | **Modeled net flux** | **{{ states('sensor.hapsic_net_flux') }} lb/h** | **{{ 'CHARGING' if states('sensor.hapsic_net_flux')|float(0) > 0 else 'DRAINING' }}** |
+              {% endif %}
           - type: grid
             columns: 4
             square: false

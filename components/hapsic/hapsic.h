@@ -102,6 +102,14 @@ struct HapsicLearningV2 {
   uint32_t counts[4] = {};
 };
 
+struct HapsicLeakageV1 {
+  uint32_t version = 1;
+  float leakage_m3_h = 30.0f / 0.5886f;
+  float ema_num = (30.0f / 0.5886f) * 0.004f;
+  float ema_grad = 0.004f;
+  uint32_t windows = 0;
+};
+
 struct SensorLossCache {
   float value = std::numeric_limits<float>::quiet_NaN();
   uint32_t last_valid_ms = 0;
@@ -294,6 +302,18 @@ class HapsicController : public PollingComponent {
   static constexpr float DEFAULT_TARGET_DP = 4.4f;        // 40F in C default
   static constexpr float DEFAULT_MAX_CAPACITY = 2.0911f;  // 4.61 lbs/hr in kg/hr
   static constexpr int NVS_PERSIST_TICKS = 60;
+  static constexpr float ADAPTIVE_LEAKAGE_DEFAULT_CFM = 30.0f;
+  static constexpr float ADAPTIVE_LEAKAGE_MIN_M3H = 20.0f;
+  static constexpr float ADAPTIVE_LEAKAGE_MAX_M3H = 140.0f;
+  static constexpr float ADAPTIVE_LEAKAGE_WINDOW_H = 2.0f;
+  static constexpr float ADAPTIVE_LEAKAGE_TAU_H = 72.0f;
+  static constexpr float ADAPTIVE_LEAKAGE_VOLUME_M3 = 1060.5f;
+  static constexpr float ADAPTIVE_LEAKAGE_U_EFF = 6.351412f;  // 1 + 11 * (1 - exp(-2/3))
+  static constexpr float ADAPTIVE_LEAKAGE_MIN_GRAD = 1.041f * 0.0012f;
+  static constexpr float ADAPTIVE_LEAKAGE_MIN_STEAM_KG_H = 0.30f;
+  static constexpr float ADAPTIVE_LEAKAGE_WIN_CLIP_LO = 0.0f;
+  static constexpr float ADAPTIVE_LEAKAGE_WIN_CLIP_HI = 200.0f;
+  static constexpr float ADAPTIVE_LEAKAGE_PRIOR_GRAD = 0.004f;
 
   // =========================================================================
   // STATE VARIABLES
@@ -429,8 +449,19 @@ class HapsicController : public PollingComponent {
   float steam_mass_kg_hr_ = 0.0f;
   float net_flux_ = 0.0f;
   float vent_loss_ = 0.0f;
+  float loss_infil_ = 0.0f;
+  float effective_steam_lbs_hr_ = 0.0f;
   float v_ff_ = 0.0f;
   float last_measured_steam_ = 0.0f;
+  float natural_infiltration_cfm_ = ADAPTIVE_LEAKAGE_DEFAULT_CFM;
+  double ema_leak_grad_ = ADAPTIVE_LEAKAGE_PRIOR_GRAD;
+  double ema_leak_num_ = (ADAPTIVE_LEAKAGE_DEFAULT_CFM / 0.5886) * ADAPTIVE_LEAKAGE_PRIOR_GRAD;
+  uint32_t adaptive_leakage_windows_ = 0;
+  double leak_window_sec_ = 0.0;
+  double leak_w_start_ = NAN;
+  double leak_int_steam_kg_ = 0.0;
+  double leak_int_vent_kg_ = 0.0;
+  double leak_int_grad_ = 0.0;
 
   // Economy advisory (observe-only; never changes target)
   float economy_negative_streak_sec_ = 0.0f;
@@ -491,7 +522,8 @@ class HapsicController : public PollingComponent {
   void run_fan_optimizer();
 
   // NVS persistence
-  ESPPreferenceObject pref_, recovery_pref_;
+  ESPPreferenceObject pref_, recovery_pref_, leakage_pref_;
+  bool leakage_pref_ready_ = false;
   DuctRecovery recovery_;
   struct FlowSample {
     double time = -100;
@@ -620,6 +652,9 @@ class HapsicController : public PollingComponent {
   void execute_loop_b();
   void write_output();
   void run_diagnostics();
+  void reset_adaptive_leakage_window();
+  float adaptive_leakage_steam_lb_h() const;
+  void update_adaptive_leakage();
   void restore_learning();
   void checkpoint_learning();
   std::string legacy_telemetry_json();

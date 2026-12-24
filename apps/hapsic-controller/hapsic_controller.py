@@ -751,6 +751,7 @@ class MoistureForecast:
     def __init__(self, settings=None):
         settings = settings if isinstance(settings, dict) else {}
         self.building = {k: settings.get(k, v) for k, v in self.DEFAULTS.items()}
+        self._leakage_pinned = "leakage_m3_h" in settings
         self.rows = deque(maxlen=512)
         self.inputs = None
 
@@ -867,11 +868,37 @@ class MoistureForecast:
                 raise ValueError("Invalid dew point")
             return (value - 32) / 1.8
 
+        building = dict(self.building)
+        leakage_source = "configured" if self._leakage_pinned else "prior"
+        if not self._leakage_pinned:
+            physics = packet.get("physics") if isinstance(packet.get("physics"), dict) else {}
+            dyn_leak = physics.get("leakage_m3_h")
+            if finite(dyn_leak) and 0 <= dyn_leak <= 10000:
+                building["leakage_m3_h"] = float(dyn_leak)
+                src = physics.get("leakage_source")
+                leakage_source = src if isinstance(src, str) and src else "adaptive"
+
         context = dict(room_c=c(air["room_dp"]), target_c=c(packet["process"]["user_target"]),
                        inlet_c=c(air["pre_steam_dp"]), outside_c=c(air["outdoor_dp"]),
-                       duct_temp_c=air["duct_temp_c"], flow_m3_h=flow, **self.building)
+                       duct_temp_c=air["duct_temp_c"], flow_m3_h=flow, **building)
         if not finite(context["duct_temp_c"]) or not -80 <= context["duct_temp_c"] <= 70:
             return self.invalidate()
+        w_room = self._ratio(context["room_c"])
+        w_target = self._ratio(context["target_c"])
+        w_inlet = self._ratio(context["inlet_c"])
+        w_outside = self._ratio(context["outside_c"])
+        vent_rate = self.RHO * flow
+        leak_rate = self.RHO * context["leakage_m3_h"]
+        erv_loss = vent_rate * (w_room - w_inlet)
+        leak_loss = leak_rate * (w_room - w_outside)
+        loss_now = erv_loss + leak_loss
+        required_now = vent_rate * (w_target - w_inlet) + leak_rate * (w_target - w_outside)
+        breakdown = dict(
+            erv_loss_kg_h=erv_loss,
+            leak_loss_kg_h=leak_loss,
+            leakage_m3_h=context["leakage_m3_h"],
+            leakage_source=leakage_source,
+        )
         paused = state in self.PAUSED or volts == 0
         corrected = (generation is not None and measurement.get("eligible") is True
                      and measurement.get("reason") == "OK" and measurement.get("status") == "valid"
@@ -904,9 +931,9 @@ class MoistureForecast:
         if context["room_c"] >= context["target_c"]:
             return {**result, "status": "reached", "eta_h": 0.0}
         if paused:
-            return {**result, "status": "paused"}
+            return {**result, **breakdown, "status": "paused"}
         if seconds < 300:
-            return result
+            return {**result, **breakdown, "loss_kg_h": loss_now, "required_kg_h": required_now}
 
         totals = [0.0, 0.0, 0.0]
         at_max = volts >= 9.5
@@ -927,7 +954,7 @@ class MoistureForecast:
         if solution["status"] == "unavailable":
             return self.invalidate()
         self.inputs = inputs
-        return {**result, **solution, "delivery_kg_h": delivery, "lower_kg_h": lower, "upper_kg_h": upper}
+        return {**result, **solution, **breakdown, "delivery_kg_h": delivery, "lower_kg_h": lower, "upper_kg_h": upper}
 
 
 class HapsicDiagnostics(hass.Hass):
@@ -1410,6 +1437,19 @@ class HapsicController(hass.Hass):
     HAPSIC_DUCT_RH_ENTITY = "sensor.hapsic_cleansed_post_steam_rh"
     SHELLY_OFFLINE_FAULT_SECONDS = 60.0
     SENSOR_LOSS_GRACE_SECONDS = 60.0
+    ADAPTIVE_LEAKAGE_DEFAULT_CFM = 30.0
+    ADAPTIVE_LEAKAGE_MIN_M3H = 20.0
+    ADAPTIVE_LEAKAGE_MAX_M3H = 140.0
+    ADAPTIVE_LEAKAGE_WINDOW_H = 2.0
+    ADAPTIVE_LEAKAGE_TAU_H = 72.0
+    ADAPTIVE_LEAKAGE_VOLUME_M3 = 1060.5
+    ADAPTIVE_LEAKAGE_RHO_SI = 1.041
+    ADAPTIVE_LEAKAGE_U_EFF = 1.0 + 11.0 * (1.0 - math.exp(-2.0 / 3.0))
+    ADAPTIVE_LEAKAGE_MIN_GRAD = 1.041 * 0.0012
+    ADAPTIVE_LEAKAGE_MIN_STEAM_KG_H = 0.30
+    ADAPTIVE_LEAKAGE_WIN_CLIP_LO = 0.0
+    ADAPTIVE_LEAKAGE_WIN_CLIP_HI = 200.0
+    ADAPTIVE_LEAKAGE_PRIOR_GRAD = 0.004
 
     def _restore_learning(self, restore=True):
         """Restore counted learning; never infer training from a positive rate."""
@@ -1500,6 +1540,147 @@ class HapsicController(hass.Hass):
         self.calc_flux = math.nan
         self.calc_loss_vent = math.nan
         self.boil_status = "UNKNOWN" if self.fsm_state == "FAULT" else "COLD"
+        if self.fsm_state == "FAULT":
+            if hasattr(self, "_physics_rolling"):
+                self._physics_rolling.clear()
+            self._reset_adaptive_leakage_window()
+
+    def _reset_adaptive_leakage_window(self):
+        self._leak_window_sec = 0.0
+        self._leak_w_start = None
+        self._leak_int_steam_kg = 0.0
+        self._leak_int_vent_kg = 0.0
+        self._leak_int_grad = 0.0
+
+    def _restore_adaptive_leakage(self):
+        if not getattr(self, "adaptive_leakage_enabled", False):
+            return
+        try:
+            record = self.leakage_store.load()
+            if not isinstance(record, dict) or record.get("v") != 1:
+                return
+            leak_m3h = float(record["leakage_m3_h"])
+            ema_num = float(record["ema_num"])
+            ema_grad = float(record["ema_grad"])
+            windows = int(record.get("windows", 0))
+            if (
+                all(math.isfinite(x) for x in (leak_m3h, ema_num, ema_grad))
+                and self.ADAPTIVE_LEAKAGE_MIN_M3H <= leak_m3h <= self.ADAPTIVE_LEAKAGE_MAX_M3H
+                and ema_grad > 1e-6
+                and windows >= 0
+            ):
+                self.leakage_m3_h = leak_m3h
+                self.natural_infiltration_cfm = leak_m3h * 0.5886
+                self.ema_leak_num = ema_num
+                self.ema_leak_grad = ema_grad
+                self.adaptive_leakage_windows = windows
+        except (FileNotFoundError, OSError, ValueError, TypeError, KeyError):
+            pass
+
+    def _save_adaptive_leakage(self):
+        store = getattr(self, "leakage_store", None)
+        if store is None:
+            return
+        try:
+            store.save(dict(
+                v=1,
+                leakage_m3_h=round(self.leakage_m3_h, 3),
+                ema_num=self.ema_leak_num,
+                ema_grad=self.ema_leak_grad,
+                windows=self.adaptive_leakage_windows,
+            ))
+        except OSError as error:
+            self.log(f"Adaptive leakage checkpoint failed: {error}", level="WARNING")
+
+    def _adaptive_leakage_steam_lb_h(self):
+        """Return actual physical steam entering the duct (never phantom preheat/nameplate)."""
+        if self.steam_voltage <= 0.0:
+            return 0.0
+        if self.boil_achieved and not self.stasis_active and self._last_measured_steam > 0.0:
+            return self._last_measured_steam
+        if not all(math.isfinite(v) for v in (self.duct_w, self.supply_w, self.supply_flow)) or self.supply_flow <= 0:
+            return math.nan
+        dry_air_mass_lbs_hr = (self.supply_flow * 0.5886) * 60.0 * self.RHO
+        return max(0.0, (self.duct_w - self.supply_w) * dry_air_mass_lbs_hr / 7000.0)
+
+    def _update_adaptive_leakage(self):
+        """Self-calibrate envelope infiltration over 2-hour mass-balance windows."""
+        if not getattr(self, "adaptive_leakage_enabled", False):
+            return
+        dt = getattr(self, "dt", 0.0)
+        steam_lb_h = self._adaptive_leakage_steam_lb_h()
+        if (
+            self.fsm_state == "FAULT"
+            or not math.isfinite(dt)
+            or dt <= 0.0
+            or dt > 120.0
+            or getattr(self, "supply_flow", 0.0) < 20.0
+            or getattr(self, "bypass_state", 0.0) > 5.0
+            or not all(
+                math.isfinite(v)
+                for v in (self.room_w, self.supply_w, self.outdoor_w, steam_lb_h)
+            )
+        ):
+            self._reset_adaptive_leakage_window()
+            return
+
+        w_room = self.room_w / 7000.0
+        w_supply = self.supply_w / 7000.0
+        w_outdoor = self.outdoor_w / 7000.0
+        if self._leak_w_start is None:
+            self._leak_w_start = w_room
+
+        elapsed_h = dt / 3600.0
+        self._leak_int_steam_kg += (steam_lb_h * 0.45359237) * elapsed_h
+        self._leak_int_vent_kg += (
+            self.ADAPTIVE_LEAKAGE_RHO_SI * self.supply_flow * (w_room - w_supply)
+        ) * elapsed_h
+        self._leak_int_grad += (
+            self.ADAPTIVE_LEAKAGE_RHO_SI * (w_room - w_outdoor)
+        ) * elapsed_h
+        self._leak_window_sec += dt
+
+        if self._leak_window_sec < (self.ADAPTIVE_LEAKAGE_WINDOW_H * 3600.0) - 0.01:
+            return
+
+        window_h = self._leak_window_sec / 3600.0
+        dw = w_room - self._leak_w_start
+        d_store_kg = (
+            self.ADAPTIVE_LEAKAGE_VOLUME_M3
+            * self.ADAPTIVE_LEAKAGE_RHO_SI
+            * self.ADAPTIVE_LEAKAGE_U_EFF
+            * dw
+        )
+        leak_kg = self._leak_int_steam_kg - self._leak_int_vent_kg - d_store_kg
+        mean_steam = self._leak_int_steam_kg / window_h
+        mean_grad = self._leak_int_grad / window_h
+
+        if (
+            math.isfinite(leak_kg)
+            and math.isfinite(mean_steam)
+            and math.isfinite(mean_grad)
+            and mean_steam >= self.ADAPTIVE_LEAKAGE_MIN_STEAM_KG_H
+            and mean_grad >= self.ADAPTIVE_LEAKAGE_MIN_GRAD
+        ):
+            q_win = max(
+                self.ADAPTIVE_LEAKAGE_WIN_CLIP_LO,
+                min(self.ADAPTIVE_LEAKAGE_WIN_CLIP_HI, (leak_kg / window_h) / mean_grad),
+            )
+            alpha = min(1.0, window_h / self.ADAPTIVE_LEAKAGE_TAU_H)
+            self.ema_leak_num = (1.0 - alpha) * self.ema_leak_num + alpha * (q_win * mean_grad)
+            self.ema_leak_grad = (1.0 - alpha) * self.ema_leak_grad + alpha * mean_grad
+            if self.ema_leak_grad > 1e-6:
+                est_m3h = max(
+                    self.ADAPTIVE_LEAKAGE_MIN_M3H,
+                    min(self.ADAPTIVE_LEAKAGE_MAX_M3H, self.ema_leak_num / self.ema_leak_grad),
+                )
+                self.leakage_m3_h = est_m3h
+                self.natural_infiltration_cfm = est_m3h * 0.5886
+                self.adaptive_leakage_windows += 1
+                self._save_adaptive_leakage()
+
+        self._reset_adaptive_leakage_window()
+        self._leak_w_start = w_room
 
     def initialize(self):
         if not hasattr(self, "_output_lock"):
@@ -1640,8 +1821,19 @@ class HapsicController(hass.Hass):
         self.fan_net_low_lb_h = 0.0
         self.fan_net_medium_lb_h = 0.0
         self.fan_optimizer_reason = "UNINITIALIZED"
-        # Empirically calibrated net envelope infiltration (51 m3/h = 30 CFM over 353h winter mass balance).
-        self.natural_infiltration_cfm = float(cfg.get("natural_infiltration_cfm", 30.0))
+        # Empirically calibrated net envelope infiltration (51 m3/h = 30 CFM prior), self-calibrating over 2h windows.
+        self.adaptive_leakage_pinned = "natural_infiltration_cfm" in cfg
+        self.adaptive_leakage_enabled = (not self.adaptive_leakage_pinned) and bool(cfg.get("adaptive_leakage", True))
+        self.natural_infiltration_cfm = float(cfg.get("natural_infiltration_cfm", self.ADAPTIVE_LEAKAGE_DEFAULT_CFM))
+        self.leakage_m3_h = self.natural_infiltration_cfm / 0.5886
+        self.ema_leak_grad = self.ADAPTIVE_LEAKAGE_PRIOR_GRAD
+        self.ema_leak_num = self.leakage_m3_h * self.ema_leak_grad
+        self.adaptive_leakage_windows = 0
+        self._reset_adaptive_leakage_window()
+        self.leakage_store = DiagnosticStore(cfg.get(
+            "leakage_path", "/config/hapsic-data/envelope-leakage-v1.json"))
+        self._restore_adaptive_leakage()
+        self._physics_rolling = deque(maxlen=60)
 
         # --- SCADA & Diagnostics Memory ---
         self.active_cruise_ticks = 0
@@ -2368,6 +2560,7 @@ class HapsicController(hass.Hass):
 
         valid_sensors = self.read_and_validate_sensors()
         if not valid_sensors:
+            self._reset_adaptive_leakage_window()
             startup_age = now - self.startup_ts
             if startup_age < 90.0:
                 self.request_output_off()
@@ -3171,6 +3364,14 @@ class HapsicController(hass.Hass):
                 effective_steam = self.calc_steam_mass
         self.calc_effective_steam = effective_steam
         self.calc_flux = effective_steam - (self.calc_loss_vent + self.calc_loss_infil)
+        if hasattr(self, "_physics_rolling") and all(
+            math.isfinite(v)
+            for v in (effective_steam, self.calc_loss_vent, self.calc_loss_infil, self.calc_flux)
+        ):
+            self._physics_rolling.append(
+                (effective_steam, self.calc_loss_vent, self.calc_loss_infil, self.calc_flux)
+            )
+        self._update_adaptive_leakage()
 
         if self.tick_counter % 60 == 0:
             self._checkpoint_learning()
@@ -3256,6 +3457,26 @@ class HapsicController(hass.Hass):
         if len(self.room_dp_buffer) > 0:
             struct_vel = (self.room_dp - self.room_dp_buffer[0]) * 4
 
+        rolling = getattr(self, "_physics_rolling", None)
+        if rolling:
+            n_roll = len(rolling)
+            eff_avg = sum(row[0] for row in rolling) / n_roll
+            vent_avg = sum(row[1] for row in rolling) / n_roll
+            infil_avg = sum(row[2] for row in rolling) / n_roll
+            flux_avg = sum(row[3] for row in rolling) / n_roll
+        else:
+            eff_avg = getattr(self, "calc_effective_steam", 0.0)
+            vent_avg = getattr(self, "calc_loss_vent", 0.0)
+            infil_avg = getattr(self, "calc_loss_infil", 0.0)
+            flux_avg = getattr(self, "calc_flux", 0.0)
+        leakage_m3h = round(getattr(self, "natural_infiltration_cfm", 30.0) / 0.5886, 1)
+        if getattr(self, "adaptive_leakage_pinned", False):
+            leakage_source = "configured"
+        elif getattr(self, "adaptive_leakage_windows", 0) > 0:
+            leakage_source = "adaptive"
+        else:
+            leakage_source = "prior"
+
         payload = {
             "published_at": time.time(),
             "airflow_shadow_v": airflow_shadow(self.shadow_flow_samples, time.monotonic(),
@@ -3309,6 +3530,13 @@ class HapsicController(hass.Hass):
                 "effective_steam_lbs_hr": (
                     round(self.calc_effective_steam, 2) if hasattr(self, "calc_effective_steam") else 0.0
                 ),
+                "flux_net_avg": round(flux_avg, 2),
+                "loss_vent_avg": round(vent_avg, 2),
+                "loss_infil_avg": round(infil_avg, 2),
+                "effective_steam_avg": round(eff_avg, 2),
+                "leakage_m3_h": leakage_m3h,
+                "leakage_source": leakage_source,
+                "leakage_windows": getattr(self, "adaptive_leakage_windows", 0),
             },
             "advisory": {
                 "economy_active": self.economy_advisory_active,

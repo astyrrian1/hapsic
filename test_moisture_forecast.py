@@ -208,3 +208,272 @@ def test_native_solver_matches_analytical_results(tmp_path):
                 assert native[k] == pytest.approx(v, rel=1e-6, abs=1e-6)
             else:
                 assert native[k] == v
+
+
+def test_dynamic_leakage_from_control_telemetry_and_breakdown():
+    f = hp.MoistureForecast()
+    pkt = control(0)
+    pkt["physics"] = {"leakage_m3_h": 82.5, "leakage_source": "adaptive"}
+    collecting = f.observe(pkt, 0)
+    assert collecting["status"] == "collecting"
+    assert collecting["leakage_m3_h"] == pytest.approx(82.5)
+    assert collecting["leakage_source"] == "adaptive"
+    assert collecting["erv_loss_kg_h"] + collecting["leak_loss_kg_h"] == pytest.approx(collecting["loss_kg_h"])
+
+    for t in range(5, 306, 5):
+        p = control(t)
+        p["physics"] = {"leakage_m3_h": 82.5, "leakage_source": "adaptive"}
+        res = f.observe(p, t)
+    assert res["status"] == "eta"
+    assert res["leakage_m3_h"] == pytest.approx(82.5)
+    assert res["leakage_source"] == "adaptive"
+    assert res["erv_loss_kg_h"] + res["leak_loss_kg_h"] == pytest.approx(res["loss_kg_h"])
+
+    pinned = hp.MoistureForecast({"leakage_m3_h": 65.0})
+    for t in range(0, 306, 5):
+        p = control(t)
+        p["physics"] = {"leakage_m3_h": 110.0, "leakage_source": "adaptive"}
+        p_res = pinned.observe(p, t)
+    assert p_res["leakage_m3_h"] == pytest.approx(65.0)
+    assert p_res["leakage_source"] == "configured"
+
+
+def test_adaptive_envelope_leakage_converges_and_persists(monkeypatch, tmp_path):
+    leak_path = tmp_path / "envelope-leakage.json"
+    rig = ControllerRig(monkeypatch, args={"leakage_path": str(leak_path)})
+    c = rig.controller
+    assert c.adaptive_leakage_enabled is True
+    assert c.leakage_m3_h == pytest.approx(30.0 / 0.5886, abs=0.1)
+
+    # Steady-state synthetic house with true envelope leakage = 90 m³/h
+    c.fsm_state = "ACTIVE_CRUISE"
+    c.dt = 60.0  # 120 ticks = 2.0h window (valid <= 120s)
+    c.supply_flow = 300.0
+    c.bypass_state = 0.0
+    c.steam_voltage = 5.0
+    c.boil_achieved = True
+    c.stasis_active = False
+    c.room_w = 56.0     # 0.008 kg/kg
+    c.supply_w = 35.0   # 0.005 kg/kg
+    c.outdoor_w = 21.0  # 0.003 kg/kg -> gradient = 0.005 kg/kg (>> 0.0012 gate)
+    rho = c.ADAPTIVE_LEAKAGE_RHO_SI
+    vent_kg_h = rho * 300.0 * (56.0 - 35.0) / 7000.0
+    true_leak_kg_h = rho * 90.0 * (56.0 - 21.0) / 7000.0
+    c._last_measured_steam = (vent_kg_h + true_leak_kg_h) / 0.45359237
+    c.calc_effective_steam = c._last_measured_steam
+
+    for _ in range(120 * 36):  # 72 hours -> 36 windows
+        c._update_adaptive_leakage()
+
+    assert c.adaptive_leakage_windows == 36
+    assert 68.0 < c.leakage_m3_h < 92.0
+    assert leak_path.exists()
+
+    # Cold-start preheat (stasis_active=True, duct_w == supply_w) must integrate 0 phantom steam
+    c.stasis_active = True
+    c.boil_achieved = False
+    c.steam_voltage = 10.0
+    c._last_measured_steam = 0.0
+    c.calc_effective_steam = 4.61  # curve/nameplate fallback must NOT enter leakage integral
+    c.duct_w = c.supply_w
+    assert c._adaptive_leakage_steam_lb_h() == pytest.approx(0.0)
+
+    # STANDBY / zero-steam windows must NOT perturb learned leakage (protects against occupant/desorption bias)
+    c.stasis_active = False
+    c.boil_achieved = False
+    saved_leak = c.leakage_m3_h
+    saved_windows = c.adaptive_leakage_windows
+    c.steam_voltage = 0.0
+    c._last_measured_steam = 0.0
+    for _ in range(120):
+        c._update_adaptive_leakage()
+    assert c.leakage_m3_h == pytest.approx(saved_leak)
+    assert c.adaptive_leakage_windows == saved_windows
+
+    # Low-gradient summer window (even if steaming) must NOT perturb learned leakage
+    c.boil_achieved = True
+    c.steam_voltage = 5.0
+    c._last_measured_steam = 2.5
+    c.outdoor_w = 54.0  # gradient = 2 gr/lb << 8.4 gr/lb gate
+    for _ in range(120):
+        c._update_adaptive_leakage()
+    assert c.leakage_m3_h == pytest.approx(saved_leak)
+    assert c.adaptive_leakage_windows == saved_windows
+
+    # Fresh restart restores learned adaptive leakage
+    rig2 = ControllerRig(monkeypatch, args={"leakage_path": str(leak_path)})
+    assert rig2.controller.leakage_m3_h == pytest.approx(saved_leak, abs=0.01)
+    assert rig2.controller.adaptive_leakage_windows == saved_windows
+    rig2.controller.publish_telemetry()
+    payload = json.loads(rig2.commands[-1]["payload"])
+    assert payload["physics"]["leakage_source"] == "adaptive"
+    assert payload["physics"]["leakage_windows"] == saved_windows
+    assert payload["physics"]["leakage_m3_h"] == pytest.approx(saved_leak, abs=0.1)
+
+
+def test_python_and_native_cpp_adaptive_leakage_parity(monkeypatch, tmp_path):
+    """Drive identical 82-hour multi-regime trajectories through Python and real C++ firmware."""
+    root = Path(__file__).parent
+    binary = tmp_path / "adaptive_leakage_native"
+    subprocess.run(
+        [
+            "c++", "-std=c++17", "-Wall", "-Wextra",
+            "-I", str(root / "tests/native/include"),
+            "-I", str(root),
+            str(root / "tests/adaptive_leakage_native.cpp"),
+            str(root / "components/hapsic/hapsic.cpp"),
+            "-o", str(binary),
+        ],
+        check=True,
+    )
+
+    rig = ControllerRig(monkeypatch, args={"leakage_path": str(tmp_path / "py-leak.json")})
+    c = rig.controller
+    c.fsm_state = "ACTIVE_CRUISE"
+    rho = c.ADAPTIVE_LEAKAGE_RHO_SI
+
+    def steam_for(flow, room_g, sup_g, out_g, true_leak_m3h):
+        vent = rho * flow * (room_g - sup_g) / 1000.0
+        leak = rho * true_leak_m3h * (room_g - out_g) / 1000.0
+        return (vent + leak) / 0.45359237
+
+    # Trajectory: (count, dt, fault, flow, bypass, volts, boil, stasis, room_g, sup_g, out_g, duct_g, last_meas)
+    phases = [
+        # 24h mild high-leakage (95 m3/h)
+        (120 * 12, 60.0, 0, 300.0, 0.0, 5.0, 1, 0, 8.0, 5.0, 3.0, 8.0, steam_for(300.0, 8.0, 5.0, 3.0, 95.0)),
+        # 2h cold-start preheat (stasis=1, duct_g == sup_g -> zero phantom steam)
+        (120, 60.0, 0, 355.0, 0.0, 10.0, 0, 1, 8.0, 5.0, 3.0, 5.0, 0.0),
+        # 24h tight cold day (25 m3/h)
+        (120 * 12, 60.0, 0, 290.0, 0.0, 3.5, 1, 0, 7.5, 4.5, 1.5, 7.5, steam_for(290.0, 7.5, 4.5, 1.5, 25.0)),
+        # 1h partial window + FAULT reset + 2h clean window
+        (60, 60.0, 0, 300.0, 0.0, 5.0, 1, 0, 8.0, 5.0, 3.0, 8.0, steam_for(300.0, 8.0, 5.0, 3.0, 120.0)),
+        (1, 60.0, 1, 300.0, 0.0, 0.0, 0, 0, 8.0, 5.0, 3.0, 5.0, 0.0),
+        (120, 60.0, 0, 300.0, 0.0, 5.0, 1, 0, 8.0, 5.0, 3.0, 8.0, steam_for(300.0, 8.0, 5.0, 3.0, 45.0)),
+        # 4h summer low-gradient gate (room - out = 0.5 g/kg < 1.2 g/kg -> ignored)
+        (120 * 2, 60.0, 0, 300.0, 0.0, 0.0, 0, 0, 8.0, 7.8, 7.5, 7.8, 0.0),
+        # 24h extreme clamp check (true = 250 m3/h -> clamped <= 140 m3/h)
+        (120 * 12, 60.0, 0, 300.0, 0.0, 9.0, 1, 0, 8.0, 5.0, 3.0, 8.0, steam_for(300.0, 8.0, 5.0, 3.0, 250.0)),
+    ]
+
+    stdin_lines = []
+    py_outputs = []
+    for count, dt, fault, flow, bypass, volts, boil, stasis, rg, sg, og, dg, meas in phases:
+        for _ in range(count):
+            stdin_lines.append(
+                f"{dt} {fault} {flow} {bypass} {volts} {boil} {stasis} {rg} {sg} {og} {dg} {meas}\n"
+            )
+            c.dt = dt
+            c.supply_flow = flow
+            c.bypass_state = bypass
+            c.steam_voltage = volts
+            c.boil_achieved = bool(boil)
+            c.stasis_active = bool(stasis)
+            c.room_w = rg * 7.0
+            c.supply_w = sg * 7.0
+            c.outdoor_w = og * 7.0
+            c.duct_w = dg * 7.0
+            c._last_measured_steam = meas
+            if fault:
+                c.fsm_state = "FAULT"
+                c._invalidate_current_diagnostics()
+            else:
+                c.fsm_state = "ACTIVE_CRUISE"
+                c._update_adaptive_leakage()
+            py_outputs.append((c.natural_infiltration_cfm / 0.5886, c.natural_infiltration_cfm,
+                               c.adaptive_leakage_windows))
+
+    raw = subprocess.check_output([str(binary)], input="".join(stdin_lines), text=True).splitlines()
+    assert len(raw) == len(py_outputs)
+    for idx, (py_row, cpp_line) in enumerate(zip(py_outputs, raw, strict=True)):
+        cpp = json.loads(cpp_line)
+        assert py_row[2] == cpp["windows"], f"Window count mismatch at step {idx}: {py_row} vs {cpp}"
+        assert py_row[0] == pytest.approx(cpp["leakage_m3_h"], abs=0.05), f"Step {idx}: {py_row} vs {cpp}"
+        assert py_row[1] == pytest.approx(cpp["cfm"], abs=0.05), f"Step {idx}: {py_row} vs {cpp}"
+    assert 20.0 <= py_outputs[-1][0] <= 140.0
+
+
+def test_e2e_adaptive_leakage_through_diagnostics_to_dashboard(monkeypatch, tmp_path):
+    """End-to-end: HapsicController -> MQTT telemetry -> HapsicDiagnostics -> Mission Control cards."""
+    import yaml
+    from jinja2 import Environment
+
+    rig = ControllerRig(monkeypatch, args={"leakage_path": str(tmp_path / "e2e-leak.json")})
+    c = rig.controller
+    # Train adaptive leakage to a distinct non-default value (~72 m³/h)
+    c.fsm_state = "ACTIVE_CRUISE"
+    c.dt = 60.0
+    c.supply_flow = 300.0
+    c.bypass_state = 0.0
+    c.steam_voltage = 5.0
+    c.boil_achieved = True
+    c.stasis_active = False
+    c.room_w = 56.0
+    c.supply_w = 35.0
+    c.outdoor_w = 21.0
+    rho = c.ADAPTIVE_LEAKAGE_RHO_SI
+    c._last_measured_steam = (rho * 300.0 * 21.0 / 7000.0 + rho * 85.0 * 35.0 / 7000.0) / 0.45359237
+    for _ in range(120 * 18):
+        c._update_adaptive_leakage()
+    learned_leak = round(c.natural_infiltration_cfm / 0.5886, 1)
+    assert learned_leak > 60.0 and c.adaptive_leakage_windows == 18
+
+    # Wire real telemetry from controller into real HapsicDiagnostics
+    now = [2000.0]
+    monkeypatch.setattr(hp.time, "time", lambda: now[0])
+    monkeypatch.setattr(hp.time, "monotonic", lambda: now[0])
+    diag = hp.HapsicDiagnostics()
+    diag.args = {"data_path": str(tmp_path / "diag.json")}
+    diag.listen_event = MagicMock()
+    diag.get_state = MagicMock(return_value=None)
+    published = {}
+    diag.call_service = lambda name, **kw: published.update({kw["topic"]: json.loads(kw["payload"])}) \
+        if name == "mqtt/publish" else None
+    diag.initialize()
+    try:
+        c.room_dp = 45.0
+        c.target_room_dp = 48.0
+        c.supply_dp = 34.0
+        c.outdoor_dp = 20.0
+        c.duct_dp = 54.0
+        c.duct_t = 66.0
+        c.supply_flow = 355.0
+        c.forecast_inputs_current = True
+        c.duct_temp_fallback_active = False
+        for t in range(2000, 2315, 5):
+            now[0] = float(t)
+            rig.clock.elapsed = float(t) - 1_700_000_000
+            c.publish_telemetry()
+            raw_ctrl = rig.commands[-1]["payload"]
+            pkt = json.loads(raw_ctrl)
+            pkt["published_at"] = now[0]
+            diag.diagnostic_message(None, dict(topic=diag.control_topic, payload=json.dumps(pkt)), {})
+            diag.diagnostic_tick({})
+        forecast = published[diag.topic]["qualification"]["forecast"]
+        assert forecast["status"] == "eta"
+        assert forecast["leakage_m3_h"] == pytest.approx(learned_leak, abs=0.1)
+        assert forecast["leakage_source"] == "adaptive"
+        assert forecast["erv_loss_kg_h"] + forecast["leak_loss_kg_h"] == pytest.approx(forecast["loss_kg_h"])
+
+        # Render BOTH Mission Control cards against the live forecast output
+        dashboard = yaml.safe_load((Path(__file__).parent / "dashboards/mission-control.yaml").read_text())
+        stack = dashboard["views"][0]["cards"][0]["cards"]
+        eta_card = next(card for card in stack if card.get("title") == "Time to target")
+        mb_card = next(card for card in stack if card.get("title") == "Mass Balance Tracker")
+        env = Environment()
+        eta_html = env.from_string(eta_card["content"]).render(
+            states=lambda _: "QUALIFIED", state_attr=lambda *_: forecast
+        )
+        mb_html = env.from_string(mb_card["content"]).render(
+            states=lambda _: "QUALIFIED", state_attr=lambda *_: forecast
+        )
+        expected_leak_label = f"{round(learned_leak)} m³/h · adaptive"
+        assert expected_leak_label in eta_html
+        assert expected_leak_label in mb_html
+        net_str = f"{forecast['net_kg_h'] / 0.45359237:+.2f} lb/h"
+        assert net_str in eta_html and net_str in mb_html
+        assert "None" not in eta_html and "nan" not in eta_html
+        assert "None" not in mb_html and "nan" not in mb_html
+    finally:
+        diag.terminate()
+
+

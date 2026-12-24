@@ -112,7 +112,7 @@ run_lint() {
   echo ""
   echo "=== 2. C++ Format Check (clang-format) ==="
   if [[ -x "$CLANG_FMT" ]]; then
-    $CLANG_FMT --dry-run --Werror components/hapsic/*.cpp components/hapsic/*.h components/hapsic_diagnostics/*.h tests/diagnostic_native.cpp tests/diagnostic_control_native.cpp tests/legacy_replay_native.cpp tests/duct_recovery_native.cpp tests/anti_cycling_native.cpp tests/fan_optimizer_native.cpp
+    $CLANG_FMT --dry-run --Werror components/hapsic/*.cpp components/hapsic/*.h components/hapsic_diagnostics/*.h tests/diagnostic_native.cpp tests/diagnostic_control_native.cpp tests/legacy_replay_native.cpp tests/duct_recovery_native.cpp tests/anti_cycling_native.cpp tests/fan_optimizer_native.cpp tests/adaptive_leakage_native.cpp
     echo "✓ C++ formatting clean."
   else
     echo "⚠ clang-format not found. Install requirements-dev.txt"
@@ -129,19 +129,16 @@ run_scenarios_suite() {
   bash run_all_tests.sh --scenarios
 }
 
-prepare_firmware_env() {
-  # Use the component's exact pin even after ESPHome clears its build tree.
-  local dependency
-  dependency=$(sed -n 's/.*"\(https:\/\/github.com\/m5stack\/M5GFX.git#[0-9a-f]*\)".*/\1/p' components/hapsic/__init__.py)
-  # shellcheck source=scripts/cache_m5gfx.sh
-  source scripts/cache_m5gfx.sh "${dependency%#*}" "${dependency#*#}"
-
+enable_ccache() {
   # Cache only C/C++ compilation. Preserve existing extra scripts or explicit opt-outs.
   if command -v ccache >/dev/null && [[ -z ${CCACHE_DISABLE:-} && -z ${PLATFORMIO_EXTRA_SCRIPTS:-} ]]; then
     export PLATFORMIO_EXTRA_SCRIPTS="pre:$PWD/scripts/cache_compile.py"
     export CCACHE_DIR="${CCACHE_DIR:-$HOME/.cache/hapsic/ccache}"
     export CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-2G}"
     export CCACHE_COMPILERCHECK=content
+    if [[ "$mode" == --native && -d /usr/lib/ccache ]]; then
+      export PATH="/usr/lib/ccache:$PATH"
+    fi
     if [[ -n ${RUNNER_TEMP:-} ]]; then
       export CCACHE_STATSLOG="$RUNNER_TEMP/hapsic-ccache.log"
       CCACHE_LOG_ENABLED=1
@@ -149,6 +146,16 @@ prepare_firmware_env() {
   elif [[ -z ${CCACHE_DISABLE:-} && -z ${PLATFORMIO_EXTRA_SCRIPTS:-} ]]; then
     echo "Tip: install ccache to accelerate clean firmware rebuilds."
   fi
+}
+
+prepare_firmware_env() {
+  # Use the component's exact pin even after ESPHome clears its build tree.
+  local dependency
+  dependency=$(sed -n 's/.*"\(https:\/\/github.com\/m5stack\/M5GFX.git#[0-9a-f]*\)".*/\1/p' components/hapsic/__init__.py)
+  # shellcheck source=scripts/cache_m5gfx.sh
+  source scripts/cache_m5gfx.sh "${dependency%#*}" "${dependency#*#}"
+
+  enable_ccache
 
   if [[ "$clean_firmware" -eq 1 ]]; then
     echo "Firmware build mode: clean (CI / --clean)"
@@ -200,6 +207,8 @@ fi
 # Prepare shared firmware caches and validate configs before launching builds.
 if [[ "$mode" != --native ]]; then
   prepare_firmware_env
+else
+  enable_ccache
 fi
 
 # Build the list of independent jobs to execute for this mode.
