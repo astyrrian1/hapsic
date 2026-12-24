@@ -279,6 +279,103 @@ int main() {
     nc.execute_loop_b();
   assert(std::abs(nc.steam_voltage_ - 5.5f) < 1e-4f);
 
+  // 10. Boiled-cruise refill rebound below 76% RH must NOT false-trigger 15s slope taper (Dec 24 sawtooth fix)
+  HapsicController rb;
+  rb.max_capacity_ = 4.61f * 0.453592f;
+  for (int i = 0; i < 4; ++i) {
+    rb.boiler_curve_[i] = r.boiler_curve_[i];
+    rb.boiler_curve_counts_[i] = 1000;
+  }
+  rb.fsm_state_ = HapsicController::ACTIVE_CRUISE;
+  rb.dt_ = 5.0f;
+  rb.boil_achieved_ = true;
+  rb.ever_fired_ = true;
+  rb.supply_flow_ = 355.0f;
+  rb.supply_t_ = (59.4f - 32.0f) * 5.0f / 9.0f;
+  rb.supply_rh_ = 44.0f;
+  rb.supply_w_ = MagnusTetens::calculate(rb.supply_t_, rb.supply_rh_, rb.P_ATM).mixing_ratio_g_kg;
+  rb.ema_duct_temp_ = (62.1f - 32.0f) * 5.0f / 9.0f;
+  rb.duct_temp_ = rb.ema_duct_temp_;
+  rb.target_duct_dp_ = (60.0f - 32.0f) * 5.0f / 9.0f;
+  rb.steam_voltage_ = 6.0f;
+  rb.integrator_b_ = 20.0f;
+  rb.duct_rh_ = 74.0f;
+  const float rebound_trace[] = {74.0f, 73.8f, 73.4f, 71.1f, 65.8f, 59.8f, 56.0f, 56.2f,
+                                 61.7f, 67.5f, 70.6f, 73.4f, 75.4f, 76.2f, 76.9f, 77.7f};
+  for (float rh : rebound_trace) {
+    rb.raw_duct_rh_ = rh;
+    rb.duct_rh_ = 0.8f * rb.duct_rh_ + 0.2f * rh;
+    rb.duct_dp_ = MagnusTetens::calculate(rb.ema_duct_temp_, rb.duct_rh_, rb.P_ATM).dew_point_c;
+    rb.execute_loop_b();
+    assert(rb.steam_voltage_ >= 5.0f);
+  }
+  // Stasis startup MUST still apply full 15s slope projection below 76% RH
+  HapsicController st;
+  st.max_capacity_ = 4.61f * 0.453592f;
+  st.fsm_state_ = HapsicController::ACTIVE_CRUISE;
+  st.dt_ = 5.0f;
+  st.boil_achieved_ = false;
+  st.stasis_active_ = true;
+  st.stasis_voltage_ = 7.5f;
+  st.stasis_timer_sec_ = 100;
+  st.steam_voltage_ = 7.5f;
+  st.supply_flow_ = 355.0f;
+  st.supply_t_ = rb.supply_t_;
+  st.supply_rh_ = 44.0f;
+  st.supply_w_ = rb.supply_w_;
+  st.ema_duct_temp_ = rb.ema_duct_temp_;
+  st.duct_temp_ = rb.ema_duct_temp_;
+  st.target_duct_dp_ = rb.target_duct_dp_;
+  st.raw_duct_rh_ = 63.0f;
+  st.duct_rh_ = 63.0f;
+  st.duct_dp_ = MagnusTetens::calculate(st.ema_duct_temp_, 63.0f, st.P_ATM).dew_point_c;
+  st.execute_loop_b();
+  st.raw_duct_rh_ = 69.0f;
+  st.duct_rh_ = 65.0f;
+  st.duct_dp_ = MagnusTetens::calculate(st.ema_duct_temp_, 65.0f, st.P_ATM).dew_point_c;
+  st.execute_loop_b();
+  assert(std::abs(st.steam_voltage_ - 3.5f) < 1e-4f && !st.stasis_active_);
+
+  // 11. Feasibility max_achievable_dp_ respects the 78%-RH duct absorption cap (Python/C++ parity)
+  HapsicController fd;
+  esphome::sensor::Sensor s_dt, s_drh, s_sf, s_ef, s_rt, s_rrh, s_st, s_srh, s_ot, s_orh, s_bp, s_tgt, s_cap;
+  fd.set_duct_temp_sensor(&s_dt);
+  fd.set_duct_rh_sensor(&s_drh);
+  fd.set_supply_flow_sensor(&s_sf);
+  fd.set_extract_flow_sensor(&s_ef);
+  fd.set_house_sensors(&s_rt, &s_rrh);
+  fd.set_supply_sensors_can(&s_st, &s_srh);
+  fd.set_extract_sensors_can(&s_rt, &s_rrh);
+  fd.set_outdoor_sensors(&s_ot, &s_orh);
+  fd.set_bypass_sensor(&s_bp);
+  fd.set_target_dew_point_sensor(&s_tgt);
+  fd.set_max_capacity_sensor(&s_cap);
+  s_sf.state = 355.0f;
+  s_ef.state = 355.0f;
+  s_bp.state = 0.0f;
+  s_st.state = (59.4f - 32.0f) * 5.0f / 9.0f;
+  s_srh.state = 44.0f;
+  s_dt.state = (62.1f - 32.0f) * 5.0f / 9.0f;
+  s_drh.state = 75.0f;
+  s_rt.state = (69.6f - 32.0f) * 5.0f / 9.0f;
+  s_rrh.state = 45.8f;
+  s_ot.state = (25.0f - 32.0f) * 5.0f / 9.0f;
+  s_orh.state = 55.0f;
+  s_tgt.state = (52.0f - 32.0f) * 5.0f / 9.0f;
+  s_cap.state = 4.77f * 0.453592f;  // kg/h (matches HA sensor unit)
+  fd.natural_infiltration_cfm_ = 56.5f * 0.5886f;
+  fd.boiler_curve_[3] = 4.77f;
+  fd.boiler_curve_counts_[3] = 1000;
+  assert(fd.read_sensors());
+  const float dp_477_f = fd.max_achievable_dp_ * 1.8f + 32.0f;
+  assert(dp_477_f >= 51.3f && dp_477_f <= 52.5f);
+  // Raising boiler capacity to 8.0 lb/h cannot push max_achievable_dp_ past the 78%-RH duct ceiling
+  fd.boiler_curve_[3] = 8.0f;
+  s_cap.state = 8.0f * 0.453592f;
+  assert(fd.read_sensors());
+  const float dp_800_f = fd.max_achievable_dp_ * 1.8f + 32.0f;
+  assert(std::abs(dp_800_f - dp_477_f) < 0.05f);
+
   std::cout << "PARITY_OK\n";
   return 0;
 }

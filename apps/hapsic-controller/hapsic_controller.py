@@ -1482,6 +1482,8 @@ class HapsicController(hass.Hass):
     ADAPTIVE_LEAKAGE_WIN_CLIP_LO = 0.0
     ADAPTIVE_LEAKAGE_WIN_CLIP_HI = 200.0
     ADAPTIVE_LEAKAGE_PRIOR_GRAD = 0.004
+    ADAPTIVE_LEAKAGE_PARTIAL_CHECKPOINT_SEC = 600.0
+    ADAPTIVE_LEAKAGE_PARTIAL_MAX_AGE_SEC = 900.0
     BOILER_CURVE_RAMP_UP_SETTLE_SEC = 300.0     # 5 min after OFF/stasis or upward bin step
     BOILER_CURVE_STEP_DOWN_SETTLE_SEC = 1800.0  # 30 min after downward bin step (electrode boil-down)
     STASIS_MIN_IGNITION_VOLTS = 4.5
@@ -1583,14 +1585,18 @@ class HapsicController(hass.Hass):
         if self.fsm_state == "FAULT":
             if hasattr(self, "_physics_rolling"):
                 self._physics_rolling.clear()
-            self._reset_adaptive_leakage_window()
+            self._reset_adaptive_leakage_window(clear_persisted_partial=True)
 
-    def _reset_adaptive_leakage_window(self):
+    def _reset_adaptive_leakage_window(self, clear_persisted_partial=False):
+        had_partial = getattr(self, "_leak_last_checkpoint_sec", 0.0) > 0.0
         self._leak_window_sec = 0.0
         self._leak_w_start = None
         self._leak_int_steam_kg = 0.0
         self._leak_int_vent_kg = 0.0
         self._leak_int_grad = 0.0
+        self._leak_last_checkpoint_sec = 0.0
+        if clear_persisted_partial and had_partial:
+            self._save_adaptive_leakage(include_partial=False)
 
     def _restore_adaptive_leakage(self):
         if not getattr(self, "adaptive_leakage_enabled", False):
@@ -1614,21 +1620,58 @@ class HapsicController(hass.Hass):
                 self.ema_leak_num = ema_num
                 self.ema_leak_grad = ema_grad
                 self.adaptive_leakage_windows = windows
+                partial = record.get("partial")
+                if isinstance(partial, dict):
+                    saved_ts = float(partial["saved_ts"])
+                    win_sec = float(partial["window_sec"])
+                    w_start = float(partial["w_start"])
+                    int_steam = float(partial["int_steam_kg"])
+                    int_vent = float(partial["int_vent_kg"])
+                    int_grad = float(partial["int_grad"])
+                    age = time.time() - saved_ts
+                    max_sec = self.ADAPTIVE_LEAKAGE_WINDOW_H * 3600.0
+                    if (
+                        all(math.isfinite(x) for x in (saved_ts, win_sec, w_start, int_steam, int_vent, int_grad))
+                        and -60.0 <= age <= self.ADAPTIVE_LEAKAGE_PARTIAL_MAX_AGE_SEC
+                        and 0.0 < win_sec < max_sec
+                        and 0.0 < w_start < 0.1
+                        and int_steam >= 0.0
+                    ):
+                        self._leak_window_sec = win_sec
+                        self._leak_w_start = w_start
+                        self._leak_int_steam_kg = int_steam
+                        self._leak_int_vent_kg = int_vent
+                        self._leak_int_grad = int_grad
+                        self._leak_last_checkpoint_sec = win_sec
         except (FileNotFoundError, OSError, ValueError, TypeError, KeyError):
             pass
 
-    def _save_adaptive_leakage(self):
+    def _save_adaptive_leakage(self, include_partial=False):
         store = getattr(self, "leakage_store", None)
         if store is None:
             return
+        payload = dict(
+            v=1,
+            leakage_m3_h=round(self.leakage_m3_h, 3),
+            ema_num=self.ema_leak_num,
+            ema_grad=self.ema_leak_grad,
+            windows=self.adaptive_leakage_windows,
+        )
+        if (
+            include_partial
+            and getattr(self, "_leak_window_sec", 0.0) > 0.0
+            and getattr(self, "_leak_w_start", None) is not None
+        ):
+            payload["partial"] = dict(
+                saved_ts=time.time(),
+                window_sec=self._leak_window_sec,
+                w_start=self._leak_w_start,
+                int_steam_kg=self._leak_int_steam_kg,
+                int_vent_kg=self._leak_int_vent_kg,
+                int_grad=self._leak_int_grad,
+            )
         try:
-            store.save(dict(
-                v=1,
-                leakage_m3_h=round(self.leakage_m3_h, 3),
-                ema_num=self.ema_leak_num,
-                ema_grad=self.ema_leak_grad,
-                windows=self.adaptive_leakage_windows,
-            ))
+            store.save(payload)
         except OSError as error:
             self.log(f"Adaptive leakage checkpoint failed: {error}", level="WARNING")
 
@@ -1661,7 +1704,7 @@ class HapsicController(hass.Hass):
                 for v in (self.room_w, self.supply_w, self.outdoor_w, steam_lb_h)
             )
         ):
-            self._reset_adaptive_leakage_window()
+            self._reset_adaptive_leakage_window(clear_persisted_partial=True)
             return
 
         w_room = self.room_w / 7000.0
@@ -1681,6 +1724,12 @@ class HapsicController(hass.Hass):
         self._leak_window_sec += dt
 
         if self._leak_window_sec < (self.ADAPTIVE_LEAKAGE_WINDOW_H * 3600.0) - 0.01:
+            if (
+                self._leak_window_sec - getattr(self, "_leak_last_checkpoint_sec", 0.0)
+                >= self.ADAPTIVE_LEAKAGE_PARTIAL_CHECKPOINT_SEC
+            ):
+                self._leak_last_checkpoint_sec = self._leak_window_sec
+                self._save_adaptive_leakage(include_partial=True)
             return
 
         window_h = self._leak_window_sec / 3600.0
@@ -1706,7 +1755,8 @@ class HapsicController(hass.Hass):
                 self.ADAPTIVE_LEAKAGE_WIN_CLIP_LO,
                 min(self.ADAPTIVE_LEAKAGE_WIN_CLIP_HI, (leak_kg / window_h) / mean_grad),
             )
-            alpha = min(1.0, window_h / self.ADAPTIVE_LEAKAGE_TAU_H)
+            alpha_steady = min(1.0, window_h / self.ADAPTIVE_LEAKAGE_TAU_H)
+            alpha = max(alpha_steady, 1.0 / (self.adaptive_leakage_windows + 4))
             self.ema_leak_num = (1.0 - alpha) * self.ema_leak_num + alpha * (q_win * mean_grad)
             self.ema_leak_grad = (1.0 - alpha) * self.ema_leak_grad + alpha * mean_grad
             if self.ema_leak_grad > 1e-6:
@@ -1717,7 +1767,9 @@ class HapsicController(hass.Hass):
                 self.leakage_m3_h = est_m3h
                 self.natural_infiltration_cfm = est_m3h * 0.5886
                 self.adaptive_leakage_windows += 1
-                self._save_adaptive_leakage()
+                self._save_adaptive_leakage(include_partial=False)
+        elif getattr(self, "_leak_last_checkpoint_sec", 0.0) > 0.0:
+            self._save_adaptive_leakage(include_partial=False)
 
         self._reset_adaptive_leakage_window()
         self._leak_w_start = w_room
@@ -2451,7 +2503,16 @@ class HapsicController(hass.Hass):
             total_mass_factor = vent_mass_factor + infil_mass_factor
 
             if total_mass_factor > 0:
-                steam_plus_supply = self.get_effective_max_capacity() + (vent_mass_factor * self.supply_w)
+                achievable_steam = self.get_effective_max_capacity()
+                if math.isfinite(self.supply_t):
+                    duct_t_est = self.supply_t + 1.5
+                    if self.duct_ema_t is not None and math.isfinite(self.duct_ema_t):
+                        duct_t_est = max(self.duct_ema_t, duct_t_est)
+                    w_78 = self.calc_psychrometrics(duct_t_est, 78.0)[1]
+                    if w_78 is not None and math.isfinite(w_78):
+                        duct_cap_78 = vent_mass_factor * max(0.0, w_78 - self.supply_w)
+                        achievable_steam = min(achievable_steam, duct_cap_78)
+                steam_plus_supply = achievable_steam + (vent_mass_factor * self.supply_w)
                 max_room_w = (steam_plus_supply + (infil_mass_factor * self.outdoor_w)) / total_mass_factor
                 self.max_achievable_dp = self.calc_dp_from_w(max_room_w)
             else:
@@ -3437,8 +3498,16 @@ class HapsicController(hass.Hass):
 
         next_voltage = max(0.0, min(9.5, next_voltage))
 
-        # 15-second predictive RH taper and 80% early brake at minimum fire
-        if math.isfinite(last_raw) and 0 < self.dt <= 10.0:
+        # 15-second predictive RH taper and 80% early brake at minimum fire.
+        # In boiled cruise below the 76% taper knee, skip the 15s slope extrapolation so
+        # post-refill rebounds (e.g. 56% -> 68%) do not falsely project 85% RH and slam to 3.5 V.
+        skip_slope_projection = (
+            self.boil_achieved
+            and not self.stasis_active
+            and math.isfinite(raw_rh)
+            and raw_rh < 76.0
+        )
+        if not skip_slope_projection and math.isfinite(last_raw) and 0 < self.dt <= 10.0:
             projected_rh = min(100.0, raw_rh + 15.0 * max(0.0, raw_rh - last_raw) / self.dt)
         else:
             projected_rh = raw_rh

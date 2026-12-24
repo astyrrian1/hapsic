@@ -495,6 +495,74 @@ def test_integration_fan_switch_and_deliberate_downshift_do_not_false_freeze(tmp
     assert app2.refill_peak_rh <= 78.0
 
 
+def test_refill_rebound_below_76_rh_does_not_sawtooth_voltage(tmp_path):
+    """Reproduces Dec 24 01:23 & 01:39 live sawtooth: refill rebound in 55-75% RH must NOT slam to 3.5 V."""
+    app = make_controller(tmp_path)
+    app.boiler_curve = [2.87, 3.60, 4.15, 4.77]
+    app.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    app.boil_achieved = True
+    app.ever_fired = True
+    app.supply_flow = 355.0
+    app.supply_t = 59.4
+    app.supply_rh = 44.0
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+    app.duct_ema_t = 62.1
+    app.target_duct_dp = 60.0
+    app.steam_voltage = 6.0
+    app.integrator_b = 20.0
+
+    # Actual Dec 24 01:38-01:40 5-second sampled raw duct RH trace across a full refill dip & rebound
+    rh_trace = [
+        74.0, 73.8, 73.4, 71.1, 65.8, 59.8, 56.0, 56.2,
+        61.7, 67.5, 70.6, 73.4, 75.4, 76.2, 76.9, 77.7,
+    ]
+    min_v = 9.5
+    voltages = []
+    for raw_rh in rh_trace:
+        app.raw_duct_rh = raw_rh
+        app.duct_rh = 0.8 * app.duct_rh + 0.2 * raw_rh
+        app.duct_dp, app.duct_w = app.calc_psychrometrics(app.duct_ema_t, app.duct_rh)
+        app.execute_loop_b()
+        voltages.append(app.steam_voltage)
+        min_v = min(min_v, app.steam_voltage)
+
+    # Pre-fix slammed 6.0 -> 3.5 V at 67.5% RH; post-fix holds 6.0 V through 76.9% and trims gently to >= 5.0 V at 77.7%
+    assert min_v >= 5.0, f"Sawtooth false taper during refill rebound! voltages={voltages}"
+    assert all(v == pytest.approx(6.0) for v in voltages[:-1]), f"Unexpected drop below 77% RH: {voltages}"
+
+    # Safety invariant 1: Startup/stasis (not boiled yet) MUST keep full 15s slope projection even below 76% RH!
+    app_stasis = make_controller(tmp_path)
+    app_stasis.boil_achieved = False
+    app_stasis.stasis_active = True
+    app_stasis.stasis_voltage = 7.5
+    app_stasis.stasis_timer = 100
+    app_stasis.steam_voltage = 7.5
+    app_stasis.raw_duct_rh = 63.0
+    app_stasis.duct_rh = 63.0
+    app_stasis.duct_dp, _ = app_stasis.calc_psychrometrics(app_stasis.duct_ema_t, 63.0)
+    app_stasis.execute_loop_b()
+    # Huge +6% jump in 5s during startup stasis (63 -> 69 -> projected 87%) MUST still curtail stasis!
+    app_stasis.raw_duct_rh = 69.0
+    app_stasis.duct_rh = 65.0
+    app_stasis.duct_dp, _ = app_stasis.calc_psychrometrics(app_stasis.duct_ema_t, 65.0)
+    app_stasis.execute_loop_b()
+    assert app_stasis.steam_voltage == pytest.approx(3.5)
+    assert app_stasis.stasis_active is False
+
+    # Safety invariant 2: Boiled cruise rapid overshoot AT/ABOVE 76% RH still tapers immediately!
+    app_hi = make_controller(tmp_path)
+    app_hi.boil_achieved = True
+    app_hi.ever_fired = True
+    app_hi.steam_voltage = 7.0
+    app_hi.raw_duct_rh = 74.0
+    app_hi.duct_rh = 74.0
+    app_hi.execute_loop_b()
+    app_hi.raw_duct_rh = 76.5  # >= 76%, +2.5%/5s -> projected 84.0% -> taper to 3.5 V
+    app_hi.duct_rh = 75.0
+    app_hi.execute_loop_b()
+    assert app_hi.steam_voltage == pytest.approx(3.5)
+
+
 def test_python_and_native_cpp_anti_cycling_parity(tmp_path):
     """Compile and execute native C++ HapsicController against Python across all v2.12.0 rules."""
     binary = tmp_path / "anti-cycling-native"

@@ -597,8 +597,20 @@ bool HapsicController::read_sensors() {
   if (total_m3h > 0.1f) {
     float incoming_w = ((supply_flow_ * supply_w_) + ((total_loss_cfm_ / 0.5886f) * outdoor_w_)) / total_m3h;
 
-    // Use learned max delivery rate (lbs/hr → kg/h) for realistic feasibility
-    float effective_max_kg_hr = get_effective_max_capacity() * 0.453592f;
+    // Use min(learned boiler max, 78%-RH duct absorption cap) for realistic feasibility
+    float achievable_lb_hr = get_effective_max_capacity();
+    if (std::isfinite(supply_t_)) {
+      double duct_t_c = static_cast<double>(supply_t_) + (1.5 / 1.8);
+      if (std::isfinite(ema_duct_temp_))
+        duct_t_c = std::max(static_cast<double>(ema_duct_temp_), duct_t_c);
+      auto cap_psych = MagnusTetens::calculate(static_cast<float>(duct_t_c), 78.0f, P_ATM);
+      if (cap_psych.is_valid) {
+        float vent_dry_air_lb_hr = supply_flow_ * 0.5886f * 60.0f * RHO_IMP;
+        float duct_cap_lb_hr = vent_dry_air_lb_hr * std::max(0.0f, cap_psych.mixing_ratio_g_kg - supply_w_) / 1000.0f;
+        achievable_lb_hr = std::min(achievable_lb_hr, duct_cap_lb_hr);
+      }
+    }
+    float effective_max_kg_hr = achievable_lb_hr * 0.453592f;
     float dry_air_kg_hr = total_m3h * 0.5886f * 60.0f * RHO_IMP * 0.453592f;
     float delta_w = (effective_max_kg_hr * 1000.0f) / dry_air_kg_hr;
 
@@ -1408,9 +1420,12 @@ void HapsicController::execute_loop_b() {
   }
   next_voltage = std::clamp(next_voltage, 0.0f, 9.5f);
 
-  // 15-second predictive RH taper and 80% early brake at minimum fire
+  // 15-second predictive RH taper and 80% early brake at minimum fire.
+  // In boiled cruise below the 76% taper knee, skip the 15s slope extrapolation so
+  // post-refill rebounds (e.g. 56% -> 68%) do not falsely project 85% RH and slam to 3.5 V.
+  const bool skip_slope_projection = boil_achieved_ && !stasis_active_ && std::isfinite(raw_rh) && raw_rh < 76.0f;
   float projected_rh = raw_rh;
-  if (std::isfinite(last_raw) && dt_ > 0.0f && dt_ <= 10.0f) {
+  if (!skip_slope_projection && std::isfinite(last_raw) && dt_ > 0.0f && dt_ <= 10.0f) {
     projected_rh = std::min(100.0f, raw_rh + 15.0f * std::max(0.0f, raw_rh - last_raw) / dt_);
   }
   last_raw_duct_rh_ = raw_rh;
@@ -1695,7 +1710,8 @@ void HapsicController::update_adaptive_leakage() {
     const double q_win =
         std::max(static_cast<double>(ADAPTIVE_LEAKAGE_WIN_CLIP_LO),
                  std::min(static_cast<double>(ADAPTIVE_LEAKAGE_WIN_CLIP_HI), (leak_kg / window_h) / mean_grad));
-    const double alpha = std::min(1.0, window_h / static_cast<double>(ADAPTIVE_LEAKAGE_TAU_H));
+    const double alpha_steady = std::min(1.0, window_h / static_cast<double>(ADAPTIVE_LEAKAGE_TAU_H));
+    const double alpha = std::max(alpha_steady, 1.0 / static_cast<double>(adaptive_leakage_windows_ + 4));
     ema_leak_num_ = (1.0 - alpha) * ema_leak_num_ + alpha * (q_win * mean_grad);
     ema_leak_grad_ = (1.0 - alpha) * ema_leak_grad_ + alpha * mean_grad;
     if (ema_leak_grad_ > 1e-6) {

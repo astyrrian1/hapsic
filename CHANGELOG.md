@@ -3,6 +3,14 @@
 All notable changes to the HAPSIC Controller are documented here.
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## [v2.17.1] — 2026-12-24
+
+### Fix refill-rebound voltage sawtooth, duct-capped feasibility horizon & adaptive leakage persistence (Python + ESPHome parity)
+
+- **Eliminate post-refill `3.5 V` voltage sawtooth (`execute_loop_b`, Python + C++):** In boiled cruise below the `76%` RH predictive taper knee, skip the 15-second linear slope extrapolation (`projected_rh`) so rapid post-refill rebounds from `55–68%` RH back toward steady cruise no longer falsely project `84–85%` RH and slam voltage down to `3.5 V` every ~15 minutes. Full 15-second predictive projection remains active during cold-start stasis (at any RH) and whenever `raw_duct_rh >= 76%` in boiled cruise.
+- **Duct-capped `max_achievable_dp` ("Model limit", Python + C++):** Bound the delivery term in `max_achievable_dp` by `min(boiler_max, duct_cap_78)` (using `max(duct_ema_t, supply_t + 1.5°F)` at `78%` RH) so `sensor.hapsic_max_achievable_dp` reflects physically absorbable delivery at current airflow and duct temperature rather than uncapped `boiler_curve[3]`.
+- **Faster cold-start adaptive leakage convergence & restart survival:** Use adaptive cold-start gain `max(window_h / 72h, 1 / (windows + 4))` (Python + C++) so envelope leakage converges within ~8 hours instead of 50+ hours while handing off smoothly to the `72h` steady-state EMA; in Python AppDaemon, checkpoint partial 2-hour leakage accumulators every 10 minutes (`envelope-leakage-v1.json`) and resume across short restarts (`≤ 15 min`), while clearing partial state on `FAULT` or invalid sensor resets.
+
 ## [v2.17.0] — 2026-12-24
 
 ### Refill-dip freeze, near-ceiling upward slew & cruise anti-windup (Python + ESPHome parity)
