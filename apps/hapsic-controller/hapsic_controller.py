@@ -1508,13 +1508,18 @@ class HapsicController(hass.Hass):
     REFILL_FREEZE_TICKS = 24                    # Up to 120s freeze across fill + re-boil recovery
     NEAR_CEILING_RH = 74.0                      # Slow upward slew & bound integrator near 78% RH cap
     NEAR_CEILING_UP_SLEW_TICKS = 36             # 180s per +0.5 V step near ceiling (vs 60s below 74%)
-    ECO_TARGET_MARGIN_F = 1.0                   # Target 1.0F below max_achievable_dp for sustainable cruise
+    ECO_TARGET_MARGIN_F = 0.0                   # Target max_achievable_dp directly (already duty-discounted)
     ECO_TARGET_FLOOR_F = 35.0                   # Safety floor (wood/instruments)
     ECO_TARGET_STEP_HYSTERESIS_F = 0.5          # Minimum move before adjusting active eco target
     ECO_TARGET_ENGAGE_TICKS = 60                # 5 min sustained infeasibility before shedding target
     ECO_TARGET_REVERT_TICKS = 60                # 5 min sustained feasibility before restoring user goal
     ECO_TARGET_HIGH_INFIL_M3H = 90.0            # Threshold to attribute shedding to high infiltration
-    SUSTAINED_DUTY_FACTOR = 0.85                # Canister drain/refill & 78% RH backoff allowance (~15% dead-time)
+    ECO_ANTI_DRYOUT_MARGIN_F = 1.1              # Anti-dryout floor above room_dp while below goal (>1.0F deadband)
+    SUSTAINED_DUTY_FACTOR = 0.90                # Canister drain/refill & 78% RH backoff allowance (~10% dead-time)
+    ERV_ETA_L_DEFAULT = 0.55                    # Fallback ERV latent recovery effectiveness when gradient <= 1.5 g/kg
+    ERV_ETA_L_MIN = 0.35                        # Lower clamp on live ERV latent effectiveness (enthalpy/ERV core)
+    ERV_ETA_L_MAX = 0.70                        # Upper clamp on live ERV latent effectiveness (enthalpy/ERV core)
+    ERV_ETA_L_MIN_GRAD_GR_LB = 10.5             # 1.5 g/kg * 7.0 gr/lb per g/kg minimum indoor-outdoor gradient
 
     def _restore_learning(self, restore=True):
         """Restore counted learning; never infer training from a positive rate."""
@@ -1976,7 +1981,7 @@ class HapsicController(hass.Hass):
         self.is_target_infeasible = False
         self._last_boiler_max_lb_h = math.nan
         self._last_duct_cap_78_lb_h = math.nan
-        self.eco_auto_target_enabled = bool(cfg.get("eco_auto_target_enabled", True))
+        self.eco_auto_target_enabled = bool(cfg.get("eco_auto_target_enabled", False))
         self.effective_target_dp = 0.0
         self.eco_target_active = False
         self.eco_target_reason = "NONE"
@@ -2536,8 +2541,26 @@ class HapsicController(hass.Hass):
             total_mass_factor = vent_mass_factor + infil_mass_factor
 
             if total_mass_factor > 0:
+                # Estimate live ERV latent recovery effectiveness (eta_l) so steady-state equilibrium
+                # is solved directly from exogenous outdoor_w and stays invariant to room_w drift in STANDBY.
+                if (
+                    math.isfinite(self.room_w)
+                    and math.isfinite(self.outdoor_w)
+                    and math.isfinite(self.supply_w)
+                    and (self.room_w - self.outdoor_w) > self.ERV_ETA_L_MIN_GRAD_GR_LB
+                ):
+                    eta_l = max(
+                        self.ERV_ETA_L_MIN,
+                        min(self.ERV_ETA_L_MAX, (self.supply_w - self.outdoor_w) / (self.room_w - self.outdoor_w)),
+                    )
+                else:
+                    eta_l = self.ERV_ETA_L_DEFAULT
+
+                eff_loss_factor = vent_mass_factor * (1.0 - eta_l) + infil_mass_factor
                 boiler_max = self.get_effective_max_capacity()
-                achievable_steam = boiler_max
+                sustained_boiler = boiler_max * self.SUSTAINED_DUTY_FACTOR
+                max_room_w = self.outdoor_w + (sustained_boiler / eff_loss_factor)
+
                 duct_cap_78 = math.nan
                 if math.isfinite(self.supply_t):
                     duct_t_est = self.supply_t + 1.5
@@ -2545,13 +2568,21 @@ class HapsicController(hass.Hass):
                         duct_t_est = max(self.duct_ema_t, duct_t_est)
                     w_78 = self.calc_psychrometrics(duct_t_est, 78.0)[1]
                     if w_78 is not None and math.isfinite(w_78):
-                        duct_cap_78 = vent_mass_factor * max(0.0, w_78 - self.supply_w)
-                        achievable_steam = min(achievable_steam, duct_cap_78)
+                        # Closed-form steady-state equilibrium under 78%-RH duct cap at sustained duty D
+                        duct_denom = (
+                            vent_mass_factor * (1.0 - (1.0 - self.SUSTAINED_DUTY_FACTOR) * eta_l)
+                            + infil_mass_factor
+                        )
+                        max_room_w_duct = self.outdoor_w + (
+                            self.SUSTAINED_DUTY_FACTOR * vent_mass_factor * max(0.0, w_78 - self.outdoor_w)
+                        ) / duct_denom
+                        duct_cap_78 = (
+                            eff_loss_factor * max(0.0, max_room_w_duct - self.outdoor_w)
+                        ) / self.SUSTAINED_DUTY_FACTOR
+                        max_room_w = min(max_room_w, max_room_w_duct)
+
                 self._last_boiler_max_lb_h = boiler_max
                 self._last_duct_cap_78_lb_h = duct_cap_78
-                sustained_steam = achievable_steam * self.SUSTAINED_DUTY_FACTOR
-                steam_plus_supply = sustained_steam + (vent_mass_factor * self.supply_w)
-                max_room_w = (steam_plus_supply + (infil_mass_factor * self.outdoor_w)) / total_mass_factor
                 self.max_achievable_dp = self.calc_dp_from_w(max_room_w)
             else:
                 self._last_boiler_max_lb_h = math.nan
@@ -2858,7 +2889,7 @@ class HapsicController(hass.Hass):
         Never mutates self.target_room_dp (the human's input_number goal).
         """
         if (
-            not getattr(self, "eco_auto_target_enabled", True)
+            not getattr(self, "eco_auto_target_enabled", False)
             or not math.isfinite(self.target_room_dp)
             or not math.isfinite(self.max_achievable_dp)
         ):
@@ -2872,10 +2903,25 @@ class HapsicController(hass.Hass):
             self.eco_feasible_ticks = 0
             return
 
-        proposed = round(
-            max(self.ECO_TARGET_FLOOR_F, min(self.target_room_dp, self.max_achievable_dp - self.ECO_TARGET_MARGIN_F)),
-            1,
+        base_proposed = min(
+            self.target_room_dp,
+            round(
+                max(
+                    self.ECO_TARGET_FLOOR_F,
+                    min(self.target_room_dp, self.max_achievable_dp - self.ECO_TARGET_MARGIN_F),
+                ),
+                1,
+            ),
         )
+        # Hard anti-dryout floor: never allow eco shedding to drop effective_target_dp below
+        # room_dp + ECO_ANTI_DRYOUT_MARGIN_F (smoothly saturates at target_room_dp when satisfied).
+        anti_dryout_floor = base_proposed
+        if math.isfinite(self.room_dp):
+            anti_dryout_floor = min(
+                self.target_room_dp,
+                round(min(self.target_room_dp, self.room_dp + self.ECO_ANTI_DRYOUT_MARGIN_F), 1),
+            )
+        proposed = max(base_proposed, anti_dryout_floor)
 
         # If the user manually lowers their goal to or below the active eco target, revert cleanly.
         if self.eco_target_active and self.target_room_dp <= self.effective_target_dp:
@@ -2937,8 +2983,31 @@ class HapsicController(hass.Hass):
             self.eco_feasible_ticks = 0
 
         self.eco_target_reason = self._classify_eco_target_reason()
+        anti_dryout_lift = math.isfinite(self.room_dp) and self.effective_target_dp < (anti_dryout_floor - 0.01)
+        new_target = None
         if self.is_target_infeasible and abs(proposed - self.effective_target_dp) >= self.ECO_TARGET_STEP_HYSTERESIS_F:
-            self.effective_target_dp = proposed
+            new_target = proposed
+        elif anti_dryout_lift:
+            # During revert debounce (not is_target_infeasible), lift only to anti_dryout_floor
+            # so a small humidity bump cannot bypass the 5-minute revert debounce.
+            new_target = proposed if self.is_target_infeasible else anti_dryout_floor
+
+        if new_target is not None:
+            if new_target >= (self.target_room_dp - 0.05):
+                self.eco_target_prev_dp = self.effective_target_dp
+                self.eco_target_active = False
+                self.effective_target_dp = self.target_room_dp
+                self.eco_target_reason = "NONE"
+                self.eco_target_last_transition = "REVERTED"
+                self.eco_infeasible_ticks = 0
+                self.eco_feasible_ticks = 0
+                self.log(
+                    f"ECO TARGET REVERTED: Anti-dryout floor reached human goal {self.target_room_dp:.1f}F "
+                    f"(was eco {self.eco_target_prev_dp:.1f}F).",
+                    level="INFO",
+                )
+            else:
+                self.effective_target_dp = new_target
 
     def evaluate_fsm(self):
         if self.fsm_state in ["ACTIVE_CRUISE", "ACTIVE_TURBO"]:
@@ -3110,7 +3179,11 @@ class HapsicController(hass.Hass):
         # Strict Directional Freezing (Feasibility & Hardware Clamps)
         freeze_integrator = False
 
-        if self.is_target_infeasible and not getattr(self, "eco_target_active", False) and error > 0:
+        if (
+            self.is_target_infeasible
+            and (not getattr(self, "eco_target_active", False) or active_target_dp > (self.max_achievable_dp + 0.1))
+            and error > 0
+        ):
             freeze_integrator = True
         elif ideal_output < min_clamp and error < 0:
             freeze_integrator = True

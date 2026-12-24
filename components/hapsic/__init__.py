@@ -127,6 +127,8 @@ CONFIG_SCHEMA = (
             # Text sensors for HA visibility
             cv.Required(CONF_FSM_TEXT): cv.use_id(text_sensor.TextSensor),
             cv.Required(CONF_FAULT_TEXT): cv.use_id(text_sensor.TextSensor),
+            # Optional opt-in eco target shedding (default False / advisory-only)
+            cv.Optional("eco_auto_target_enabled", default=False): cv.boolean,
         }
     )
 )
@@ -235,6 +237,8 @@ async def to_code(config):
     cg.add(var.set_fsm_text(ts))
     ts = await cg.get_variable(config[CONF_FAULT_TEXT])
     cg.add(var.set_fault_text(ts))
+
+    cg.add(var.set_eco_auto_target_enabled(config["eco_auto_target_enabled"]))
 
     # Opt-in Telemetry Mapping
     for t in TELEMETRY_SENSORS:

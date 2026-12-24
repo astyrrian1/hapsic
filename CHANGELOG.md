@@ -3,6 +3,14 @@
 All notable changes to the HAPSIC Controller are documented here.
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## [v2.18.2] — 2026-12-24
+
+### Fix eco-target positive-feedback dryout spiral, exogenous coupled-ERV feasibility & opt-in eco shedding (Python + ESPHome parity)
+
+- **Eliminate circular `supply_w` positive feedback in `max_achievable_dp` (Python + C++):** Solve steady-state equilibrium directly from exogenous `outdoor_w` using live ERV latent recovery effectiveness `eta_l = clamp((supply_w - outdoor_w) / (room_w - outdoor_w), 0.35, 0.70)` when `(room_w - outdoor_w) > 1.5 g/kg` (else `0.55`), with exact closed-form solutions for both boiler-limited (`eff_loss_factor = vent_mass_factor * (1 - eta_l) + infil_mass_factor`) and 78%-RH duct-limited (`duct_denom = vent_mass_factor * (1 - (1 - D) * eta_l) + infil_mass_factor`) ceilings. `max_achievable_dp` is now mathematically invariant to `room_w` drifting during `STANDBY`, eliminating the runaway positive-feedback loop where drying air pulled `supply_w`, `max_achievable_dp`, and `effective_target_dp` downward together.
+- **Remove double-discounting (`SUSTAINED_DUTY_FACTOR = 0.90`, `ECO_TARGET_MARGIN_F = 0.0`):** Replace the overly pessimistic stacked haircut (`0.85` duty factor plus `-1.0°F` eco margin) with a realistic ~10% canister refill/drain duty factor (`0.90`) and zero redundant eco margin.
+- **Hard anti-dryout guardrail & safe opt-in default (`eco_auto_target_enabled = False`, Python + C++):** Default automatic eco target shedding to `False` (advisory-only unless explicitly opted in) so infeasible conditions never silently override the human's setpoint. When explicitly enabled (`eco_auto_target_enabled: true`), enforce an anti-dryout floor (`effective_target_dp >= min(target_room_dp, room_dp + 1.1°F)`, bypassing downward step hysteresis on upward room humidity bumps) so eco shedding never forces `ACTIVE_CRUISE → STANDBY` lockout (`0.0 V`) while the human's goal is unmet, and freeze `integrator_a` whenever the anti-dryout floor holds `effective_target_dp` above `max_achievable_dp`.
+
 ## [v2.18.1] — 2026-12-24
 
 ### Sustained canister duty-cycle feasibility ceiling & eco-target-aware moisture forecast (Python + ESPHome parity)

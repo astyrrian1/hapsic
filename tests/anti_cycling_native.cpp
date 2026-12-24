@@ -368,14 +368,63 @@ int main() {
   fd.boiler_curve_counts_[3] = 1000;
   assert(fd.read_sensors());
   const float dp_477_f = fd.max_achievable_dp_ * 1.8f + 32.0f;
-  // 4.21 lb/h 78%-RH duct cap * 0.85 sustained duty factor = ~3.58 lb/h -> ~49.9F
-  assert(dp_477_f >= 49.3f && dp_477_f <= 50.5f);
+  // Coupled-ERV closed-form 78%-RH duct cap at D=0.90 sustained duty -> ~50.7F (strictly below 55.0F duct 78% DP)
+  assert(dp_477_f >= 50.2f && dp_477_f <= 51.3f);
   // Raising boiler capacity to 8.0 lb/h cannot push max_achievable_dp_ past the 78%-RH duct ceiling
   fd.boiler_curve_[3] = 8.0f;
   s_cap.state = 8.0f * 0.453592f;
   assert(fd.read_sensors());
   const float dp_800_f = fd.max_achievable_dp_ * 1.8f + 32.0f;
   assert(std::abs(dp_800_f - dp_477_f) < 0.05f);
+
+  // 12. Coupled-ERV invariance: max_achievable_dp_ must not drift when room_dp drops during STANDBY
+  s_sf.state = 353.0f;
+  s_ef.state = 353.0f;
+  s_ot.state = (41.7f - 32.0f) * 5.0f / 9.0f;
+  s_orh.state = 25.0f;
+  s_st.state = (61.3f - 32.0f) * 5.0f / 9.0f;
+  s_dt.state = (62.8f - 32.0f) * 5.0f / 9.0f;
+  s_drh.state = 55.0f;
+  s_rt.state = (70.0f - 32.0f) * 5.0f / 9.0f;
+  s_rrh.state = 46.2f;
+  s_cap.state = 4.61f * 0.453592f;
+  fd.boiler_curve_[3] = 4.61f;
+  fd.natural_infiltration_cfm_ = 82.0f * 0.5886f;
+  auto out_p = MagnusTetens::calculate(s_ot.state, s_orh.state, fd.P_ATM);
+  auto rm_hi = MagnusTetens::calculate(s_rt.state, 46.2f, fd.P_ATM);
+  auto sup_sat = MagnusTetens::calculate(s_st.state, 100.0f, fd.P_ATM);
+  const float eta_true = 0.50f;
+  s_srh.state = 100.0f * (out_p.mixing_ratio_g_kg + eta_true * (rm_hi.mixing_ratio_g_kg - out_p.mixing_ratio_g_kg)) /
+                sup_sat.mixing_ratio_g_kg;
+  assert(fd.read_sensors());
+  const float inv_hi_f = fd.max_achievable_dp_ * 1.8f + 32.0f;
+
+  // Room dries from 46.2% -> 39.0% RH with coupled ERV supply drop
+  s_rrh.state = 39.0f;
+  auto rm_lo = MagnusTetens::calculate(s_rt.state, 39.0f, fd.P_ATM);
+  s_srh.state = 100.0f * (out_p.mixing_ratio_g_kg + eta_true * (rm_lo.mixing_ratio_g_kg - out_p.mixing_ratio_g_kg)) /
+                sup_sat.mixing_ratio_g_kg;
+  assert(fd.read_sensors());
+  const float inv_lo_f = fd.max_achievable_dp_ * 1.8f + 32.0f;
+  assert(std::abs(inv_hi_f - inv_lo_f) < 0.05f);
+
+  // 13. Loop A anti-windup freeze when eco anti-dryout lifts effective_target_dp_ above max_achievable_dp_
+  HapsicController la;
+  la.fsm_state_ = HapsicController::ACTIVE_CRUISE;
+  la.is_target_infeasible_ = true;
+  la.eco_target_active_ = true;
+  la.max_achievable_dp_ = (46.5f - 32.0f) / 1.8f;
+  la.effective_target_dp_ = (48.1f - 32.0f) / 1.8f;
+  la.room_dp_ = (47.0f - 32.0f) / 1.8f;
+  la.supply_dp_ = (35.0f - 32.0f) / 1.8f;
+  la.integrator_a_ = 0.0f;
+  la.execute_loop_a();
+  assert(std::abs(la.integrator_a_) < 1e-5f);
+  // Conversely, when effective_target_dp_ <= max_achievable_dp_, Loop A integrates normally
+  la.effective_target_dp_ = (46.5f - 32.0f) / 1.8f;
+  la.room_dp_ = (45.0f - 32.0f) / 1.8f;
+  la.execute_loop_a();
+  assert(la.integrator_a_ > 0.5f);
 
   std::cout << "PARITY_OK\n";
   return 0;

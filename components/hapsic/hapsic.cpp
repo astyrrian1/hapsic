@@ -596,11 +596,22 @@ bool HapsicController::read_sensors() {
   float total_m3h = supply_flow_ + (total_loss_cfm_ / 0.5886f);
 
   if (total_m3h > 0.1f) {
-    float incoming_w = ((supply_flow_ * supply_w_) + ((total_loss_cfm_ / 0.5886f) * outdoor_w_)) / total_m3h;
+    // Estimate live ERV latent recovery effectiveness (eta_l) so steady-state equilibrium is solved
+    // directly from exogenous outdoor_w_ and stays invariant to room_w_ drift during STANDBY.
+    float eta_l = ERV_ETA_L_DEFAULT;
+    if (std::isfinite(room_w_) && std::isfinite(outdoor_w_) && std::isfinite(supply_w_) &&
+        (room_w_ - outdoor_w_) > ERV_ETA_L_MIN_GRAD_G_KG) {
+      eta_l = std::max(ERV_ETA_L_MIN, std::min(ERV_ETA_L_MAX, (supply_w_ - outdoor_w_) / (room_w_ - outdoor_w_)));
+    }
 
-    // Use min(learned boiler max, 78%-RH duct absorption cap) for realistic feasibility
+    float vent_dry_air_kg_hr = supply_flow_ * 0.5886f * 60.0f * RHO_IMP * 0.453592f;
+    float infil_dry_air_kg_hr = total_loss_cfm_ * 60.0f * RHO_IMP * 0.453592f;
+    float eff_dry_air_kg_hr = vent_dry_air_kg_hr * (1.0f - eta_l) + infil_dry_air_kg_hr;
+
     float boiler_max_lb_hr = get_effective_max_capacity();
-    float achievable_lb_hr = boiler_max_lb_hr;
+    float sustained_boiler_kg_hr = (boiler_max_lb_hr * SUSTAINED_DUTY_FACTOR) * 0.453592f;
+    float max_room_w = outdoor_w_ + ((sustained_boiler_kg_hr * 1000.0f) / eff_dry_air_kg_hr);
+
     float duct_cap_lb_hr = NAN;
     if (std::isfinite(supply_t_)) {
       double duct_t_c = static_cast<double>(supply_t_) + (1.5 / 1.8);
@@ -608,18 +619,20 @@ bool HapsicController::read_sensors() {
         duct_t_c = std::max(static_cast<double>(ema_duct_temp_), duct_t_c);
       auto cap_psych = MagnusTetens::calculate(static_cast<float>(duct_t_c), 78.0f, P_ATM);
       if (cap_psych.is_valid) {
-        float vent_dry_air_lb_hr = supply_flow_ * 0.5886f * 60.0f * RHO_IMP;
-        duct_cap_lb_hr = vent_dry_air_lb_hr * std::max(0.0f, cap_psych.mixing_ratio_g_kg - supply_w_) / 1000.0f;
-        achievable_lb_hr = std::min(achievable_lb_hr, duct_cap_lb_hr);
+        // Closed-form steady-state equilibrium under 78%-RH duct cap at sustained duty D
+        float duct_denom_kg_hr =
+            vent_dry_air_kg_hr * (1.0f - (1.0f - SUSTAINED_DUTY_FACTOR) * eta_l) + infil_dry_air_kg_hr;
+        float max_room_w_duct = outdoor_w_ + (SUSTAINED_DUTY_FACTOR * vent_dry_air_kg_hr *
+                                              std::max(0.0f, cap_psych.mixing_ratio_g_kg - outdoor_w_)) /
+                                                 duct_denom_kg_hr;
+        duct_cap_lb_hr = (eff_dry_air_kg_hr * std::max(0.0f, max_room_w_duct - outdoor_w_) / 1000.0f) /
+                         (SUSTAINED_DUTY_FACTOR * 0.453592f);
+        max_room_w = std::min(max_room_w, max_room_w_duct);
       }
     }
     last_boiler_max_lb_h_ = boiler_max_lb_hr;
     last_duct_cap_78_lb_h_ = duct_cap_lb_hr;
-    float effective_max_kg_hr = (achievable_lb_hr * SUSTAINED_DUTY_FACTOR) * 0.453592f;
-    float dry_air_kg_hr = total_m3h * 0.5886f * 60.0f * RHO_IMP * 0.453592f;
-    float delta_w = (effective_max_kg_hr * 1000.0f) / dry_air_kg_hr;
-
-    max_achievable_dp_ = MagnusTetens::target_dp_from_w(incoming_w + delta_w, P_ATM);
+    max_achievable_dp_ = MagnusTetens::target_dp_from_w(max_room_w, P_ATM);
   } else {
     last_boiler_max_lb_h_ = NAN;
     last_duct_cap_78_lb_h_ = NAN;
@@ -758,11 +771,17 @@ void HapsicController::update_eco_target() {
     return;
   }
 
-  // Quantize to 0.1 F increments for exact parity with Python Digital Twin.
-  float raw_proposed_c =
-      std::max(ECO_TARGET_FLOOR_C, std::min(target_room_dp_, max_achievable_dp_ - ECO_TARGET_MARGIN_C));
-  float proposed_f = roundf(((raw_proposed_c * 1.8f) + 32.0f) * 10.0f) / 10.0f;
-  float proposed_c = (proposed_f - 32.0f) / 1.8f;
+  // Quantize to 0.1 F increments (clamped <= target_room_dp_) for exact parity with Python Digital Twin.
+  float raw_base_c = std::max(ECO_TARGET_FLOOR_C, std::min(target_room_dp_, max_achievable_dp_ - ECO_TARGET_MARGIN_C));
+  float base_f = roundf(((raw_base_c * 1.8f) + 32.0f) * 10.0f) / 10.0f;
+  float base_c = std::min(target_room_dp_, (base_f - 32.0f) / 1.8f);
+  float anti_dryout_c = base_c;
+  if (std::isfinite(room_dp_)) {
+    float raw_floor_c = std::min(target_room_dp_, room_dp_ + ECO_ANTI_DRYOUT_MARGIN_C);
+    float anti_dryout_f = roundf(((raw_floor_c * 1.8f) + 32.0f) * 10.0f) / 10.0f;
+    anti_dryout_c = std::min(target_room_dp_, (anti_dryout_f - 32.0f) / 1.8f);
+  }
+  float proposed_c = std::max(base_c, anti_dryout_c);
 
   if (eco_target_active_ && target_room_dp_ <= effective_target_dp_) {
     eco_target_prev_dp_ = effective_target_dp_;
@@ -817,8 +836,29 @@ void HapsicController::update_eco_target() {
   }
 
   eco_target_reason_ = classify_eco_target_reason();
+  bool anti_dryout_lift = std::isfinite(room_dp_) && effective_target_dp_ < (anti_dryout_c - (0.01f / 1.8f));
+  bool has_new_target = false;
+  float new_target_c = effective_target_dp_;
   if (is_target_infeasible_ && std::abs(proposed_c - effective_target_dp_) >= ECO_TARGET_STEP_HYSTERESIS_C) {
-    effective_target_dp_ = proposed_c;
+    new_target_c = proposed_c;
+    has_new_target = true;
+  } else if (anti_dryout_lift) {
+    new_target_c = is_target_infeasible_ ? proposed_c : anti_dryout_c;
+    has_new_target = true;
+  }
+  if (has_new_target) {
+    if (new_target_c >= (target_room_dp_ - (0.05f / 1.8f))) {
+      eco_target_prev_dp_ = effective_target_dp_;
+      eco_target_active_ = false;
+      effective_target_dp_ = target_room_dp_;
+      eco_target_reason_ = "NONE";
+      eco_target_last_transition_ = "REVERTED";
+      eco_infeasible_ticks_ = 0;
+      eco_feasible_ticks_ = 0;
+      ESP_LOGI("hapsic", "ECO TARGET REVERTED: Anti-dryout floor reached human goal %.1fC", target_room_dp_);
+    } else {
+      effective_target_dp_ = new_target_c;
+    }
   }
 }
 
@@ -983,7 +1023,8 @@ void HapsicController::execute_loop_a() {
     // Freeze
   } else if (saturated_low && error < 0) {
     // Freeze
-  } else if (is_target_infeasible_ && !eco_target_active_ && error > 0) {
+  } else if (is_target_infeasible_ &&
+             (!eco_target_active_ || active_target_dp > (max_achievable_dp_ + (0.1f / 1.8f))) && error > 0) {
     // Feasibility Freeze
   } else if (recovery_.record.mode == RecoveryMode::NORMAL) {
     integrator_a_ += error;

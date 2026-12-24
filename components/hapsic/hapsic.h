@@ -325,13 +325,18 @@ class HapsicController : public PollingComponent {
   static constexpr int REFILL_FREEZE_TICKS = 24;
   static constexpr float NEAR_CEILING_RH = 74.0f;
   static constexpr int NEAR_CEILING_UP_SLEW_TICKS = 36;
-  static constexpr float ECO_TARGET_MARGIN_C = 1.0f / 1.8f;
+  static constexpr float ECO_TARGET_MARGIN_C = 0.0f;
   static constexpr float ECO_TARGET_FLOOR_C = (35.0f - 32.0f) / 1.8f;
   static constexpr float ECO_TARGET_STEP_HYSTERESIS_C = 0.5f / 1.8f;
   static constexpr int ECO_TARGET_ENGAGE_TICKS = 60;
   static constexpr int ECO_TARGET_REVERT_TICKS = 60;
   static constexpr float ECO_TARGET_HIGH_INFIL_M3H = 90.0f;
-  static constexpr float SUSTAINED_DUTY_FACTOR = 0.85f;
+  static constexpr float ECO_ANTI_DRYOUT_MARGIN_C = 1.1f / 1.8f;
+  static constexpr float SUSTAINED_DUTY_FACTOR = 0.90f;
+  static constexpr float ERV_ETA_L_DEFAULT = 0.55f;
+  static constexpr float ERV_ETA_L_MIN = 0.35f;  // Enthalpy/ERV core lower bound
+  static constexpr float ERV_ETA_L_MAX = 0.70f;  // Enthalpy/ERV core upper bound
+  static constexpr float ERV_ETA_L_MIN_GRAD_G_KG = 1.5f;
 
   // =========================================================================
   // STATE VARIABLES
@@ -367,7 +372,7 @@ class HapsicController : public PollingComponent {
   float total_loss_cfm_ = 0.0f;
   float last_boiler_max_lb_h_ = NAN;
   float last_duct_cap_78_lb_h_ = NAN;
-  bool eco_auto_target_enabled_ = true;
+  bool eco_auto_target_enabled_ = false;
   float effective_target_dp_ = DEFAULT_TARGET_DP;
   bool eco_target_active_ = false;
   std::string eco_target_reason_ = "NONE";
