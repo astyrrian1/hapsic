@@ -243,6 +243,19 @@ int main() {
   c.run_fan_optimizer();
   assert(!c.fan_optimizer_owned_high_);
 
+  // Case 14: Doubt-review regression — STANDBY during 60s ramp grace (flow still <=420) must still hand back Medium
+  actuated.clear();
+  c.fan_optimizer_owned_high_ = true;
+  c.fan_optimizer_last_switch_ticks_ = 1500;
+  c.tick_counter_ = 1502;
+  c.supply_flow_ = 380.0f;
+  c.extract_flow_ = 380.0f;
+  c.fsm_state_ = HapsicController::STANDBY;
+  c.run_fan_optimizer();
+  assert(actuated == "Medium");
+  assert(!c.fan_optimizer_owned_high_);
+  assert(c.fan_optimizer_reason_ == "HANDBACK");
+
   std::cout << "FAN_OPTIMIZER_PARITY_OK\n";
   return 0;
 }

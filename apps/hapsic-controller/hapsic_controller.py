@@ -2964,8 +2964,9 @@ class HapsicController(hass.Hass):
         mode = self.get_state("sensor.zehnder_comfoair_q_a4cb9c_operating_mode")
         balance = self.get_state("sensor.zehnder_comfoair_q_a4cb9c_balance_mode")
         policy = self.get_state("sensor.zehnder_occupancy_policy")
+        in_ramp_grace = (self.tick_counter - self.fan_optimizer_last_switch_ticks) < 12
         if (
-            speed == "High"
+            (speed == "High" or (in_ramp_grace and speed in ("Low", "Medium")))
             and mode in ("Manual (limited)", "Manual (permanent)")
             and balance == "Balanced"
             and policy in (None, "unknown", "unavailable", "Manual")
@@ -3201,7 +3202,12 @@ class HapsicController(hass.Hass):
 
         # Downshifting while duct is already warm/moist: cap steam to minimum fire first.
         speed_rank = {"Low": 0, "Medium": 1, "High": 2}
-        if speed_rank.get(choice, 1) < speed_rank.get(speed, 1) and self.steam_voltage > 3.5 and duct_rh >= 68.0:
+        if (
+            speed_rank.get(choice, 1) < speed_rank.get(speed, 1)
+            and self.steam_voltage > 3.5
+            and math.isfinite(effective_rh)
+            and effective_rh >= 68.0
+        ):
             self.steam_voltage = 3.5
             self.upward_rate_ticks = 0
 
