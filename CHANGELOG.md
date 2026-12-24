@@ -3,6 +3,15 @@
 All notable changes to the HAPSIC Controller are documented here.
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## [v2.18.0] — 2026-12-24
+
+### Transient economic target shedding with automatic revert & 200 m³/h adaptive leakage ceiling (Python + ESPHome parity)
+
+- **Transient economic target adjustment (`_update_eco_target` / `update_eco_target`, Python + C++):** When the human's desired dew point (`input_number.target_dew_point`) remains infeasible for 5 minutes (`60` ticks), HAPSIC smoothly sheds its active `effective_target_dp` to `max(35.0°F, max_achievable_dp - 1.0°F)` with `0.5°F` step hysteresis — without ever mutating the human's goal — so the controller coasts cleanly instead of hammering the 78% duct RH ceiling or wasting resistive steam during cold supply / windy infiltration events.
+- **Automatic revert & safety guardrails:** Once conditions recover and the human goal remains feasible for 5 minutes (`60` ticks), HAPSIC automatically restores `effective_target_dp = target_room_dp` and publishes `eco_target_last_transition = "REVERTED"` (plus `eco_target_prev_dp`). `HYGIENIC_PURGE` always evaluates against the human's desired goal (never a shed eco target), so dropping the eco target below current room DP coasts gently to `STANDBY` and never purges moisture the user wants.
+- **Cause attribution & MQTT telemetry:** Publishes `effective_target`, `eco_target_active`, `eco_target_delta_f`, `eco_target_reason` (`COLD_SUPPLY_AND_INFILTRATION`, `COLD_SUPPLY_DUCT_CAP`, `HIGH_INFILTRATION`, `BOILER_CAPACITY`, or `NONE`), `eco_target_last_transition` (`REDUCED`, `REVERTED`, `DISABLED`, `NONE`), and `eco_target_prev_dp`.
+- **Raise adaptive envelope leakage ceiling to `200.0 m³/h`:** Raised `ADAPTIVE_LEAKAGE_MAX_M3H` (`140 → 200.0 m³/h`) and `ADAPTIVE_LEAKAGE_WIN_CLIP_HI` (`200 → 260.0 m³/h`) across Python and C++ to match the house's HERS blower-door envelope (`2.21 ACH50`, `75.7 in² ELA`) during windy winter nights.
+
 ## [v2.17.1] — 2026-12-24
 
 ### Fix refill-rebound voltage sawtooth, duct-capped feasibility horizon & adaptive leakage persistence (Python + ESPHome parity)

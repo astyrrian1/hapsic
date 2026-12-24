@@ -219,6 +219,7 @@ class HapsicController : public PollingComponent {
   void set_fan_optimizer_enabled(bool enabled) { fan_optimizer_enabled_ = enabled; }
   void set_fan_high_enabled(bool enabled) { fan_high_enabled_ = enabled; }
   void set_fan_high_m3h(float flow_m3h) { fan_high_m3h_ = flow_m3h; }
+  void set_eco_auto_target_enabled(bool enabled) { eco_auto_target_enabled_ = enabled; }
 
   // Text sensors for HA visibility
   void set_fsm_text(text_sensor::TextSensor *s) { fsm_text_ = s; }
@@ -306,7 +307,7 @@ class HapsicController : public PollingComponent {
   static constexpr int NVS_PERSIST_TICKS = 60;
   static constexpr float ADAPTIVE_LEAKAGE_DEFAULT_CFM = 30.0f;
   static constexpr float ADAPTIVE_LEAKAGE_MIN_M3H = 20.0f;
-  static constexpr float ADAPTIVE_LEAKAGE_MAX_M3H = 140.0f;
+  static constexpr float ADAPTIVE_LEAKAGE_MAX_M3H = 200.0f;
   static constexpr float ADAPTIVE_LEAKAGE_WINDOW_H = 2.0f;
   static constexpr float ADAPTIVE_LEAKAGE_TAU_H = 72.0f;
   static constexpr float ADAPTIVE_LEAKAGE_VOLUME_M3 = 1060.5f;
@@ -314,7 +315,7 @@ class HapsicController : public PollingComponent {
   static constexpr float ADAPTIVE_LEAKAGE_MIN_GRAD = 1.041f * 0.0012f;
   static constexpr float ADAPTIVE_LEAKAGE_MIN_STEAM_KG_H = 0.30f;
   static constexpr float ADAPTIVE_LEAKAGE_WIN_CLIP_LO = 0.0f;
-  static constexpr float ADAPTIVE_LEAKAGE_WIN_CLIP_HI = 200.0f;
+  static constexpr float ADAPTIVE_LEAKAGE_WIN_CLIP_HI = 260.0f;
   static constexpr float ADAPTIVE_LEAKAGE_PRIOR_GRAD = 0.004f;
   static constexpr float BOILER_CURVE_RAMP_UP_SETTLE_SEC = 300.0f;
   static constexpr float BOILER_CURVE_STEP_DOWN_SETTLE_SEC = 1800.0f;
@@ -324,6 +325,12 @@ class HapsicController : public PollingComponent {
   static constexpr int REFILL_FREEZE_TICKS = 24;
   static constexpr float NEAR_CEILING_RH = 74.0f;
   static constexpr int NEAR_CEILING_UP_SLEW_TICKS = 36;
+  static constexpr float ECO_TARGET_MARGIN_C = 1.0f / 1.8f;
+  static constexpr float ECO_TARGET_FLOOR_C = (35.0f - 32.0f) / 1.8f;
+  static constexpr float ECO_TARGET_STEP_HYSTERESIS_C = 0.5f / 1.8f;
+  static constexpr int ECO_TARGET_ENGAGE_TICKS = 60;
+  static constexpr int ECO_TARGET_REVERT_TICKS = 60;
+  static constexpr float ECO_TARGET_HIGH_INFIL_M3H = 90.0f;
 
   // =========================================================================
   // STATE VARIABLES
@@ -353,10 +360,20 @@ class HapsicController : public PollingComponent {
   std::string fault_reason_ = "NONE";
   std::string pending_sensor_fault_reason_ = "Sensor Failure";
 
-  // Feasibility Horizon
+  // Feasibility Horizon & Transient Eco Target
   bool is_target_infeasible_ = false;
   float max_achievable_dp_ = 0.0f;
   float total_loss_cfm_ = 0.0f;
+  float last_boiler_max_lb_h_ = NAN;
+  float last_duct_cap_78_lb_h_ = NAN;
+  bool eco_auto_target_enabled_ = true;
+  float effective_target_dp_ = DEFAULT_TARGET_DP;
+  bool eco_target_active_ = false;
+  std::string eco_target_reason_ = "NONE";
+  std::string eco_target_last_transition_ = "NONE";
+  float eco_target_prev_dp_ = NAN;
+  int eco_infeasible_ticks_ = 0;
+  int eco_feasible_ticks_ = 0;
 
   // Batch Sequencer (Loop B)
   uint32_t zero_volt_ticks_ = 0;
@@ -677,6 +694,8 @@ class HapsicController : public PollingComponent {
   void force_safe_outputs();
   void reset_control_state();
   void evaluate_fsm();
+  std::string classify_eco_target_reason() const;
+  void update_eco_target();
   void execute_loop_a();
   void execute_loop_b();
   void write_output();
