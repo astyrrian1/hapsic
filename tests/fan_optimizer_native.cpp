@@ -59,6 +59,93 @@ int main() {
   c.run_fan_optimizer();
   assert(actuated == "Medium");
 
+  // Case 4: Live Dec 23 18:44 bug — cool inlet (59.4F, 44% RH) cannot absorb 3.68 lb/h at 3.5 V on Low
+  actuated.clear();
+  c.boiler_curve_[0] = 3.68f;
+  c.supply_flow_ = 360.0f;
+  c.extract_flow_ = 360.0f;
+  c.supply_t_ = (59.4f - 32.0f) * 5.0f / 9.0f;
+  c.supply_rh_ = 44.0f;
+  c.ema_duct_temp_ = (61.5f - 32.0f) * 5.0f / 9.0f;
+  c.supply_w_ = MagnusTetens::calculate(c.supply_t_, c.supply_rh_, c.P_ATM).mixing_ratio_g_kg;
+  c.fan_optimizer_last_switch_ticks_ = -1000;
+  c.tick_counter_ = 200;
+  std::string rec4 = c.evaluate_optimal_fan_speed("Medium");
+  assert(rec4 == "Medium");
+  assert(c.fan_optimizer_reason_ == "LOW_MIN_FIRE_CHOKED");
+  c.run_fan_optimizer();
+  assert(actuated.empty());
+
+  // Case 5: Proactive LOW_MIN_FIRE_RESCUE when steaming on Low at >=76% RH inside dwell
+  c.supply_flow_ = 290.0f;
+  c.extract_flow_ = 290.0f;
+  c.steam_voltage_ = 3.5f;
+  c.duct_rh_ = 77.0f;
+  c.fan_optimizer_last_switch_ticks_ = 190;
+  c.tick_counter_ = 200;
+  c.run_fan_optimizer();
+  assert(actuated == "Medium");
+  assert(c.fan_optimizer_reason_ == "LOW_MIN_FIRE_RESCUE");
+
+  // Case 6: 60-min LOW_BRAKE_COOLDOWN after LOW_EARLY_BRAKE blocks warm/dry retry at 20 min
+  actuated.clear();
+  c.boiler_curve_[0] = 2.64f;
+  c.supply_t_ = (66.0f - 32.0f) * 5.0f / 9.0f;
+  c.supply_rh_ = 35.0f;
+  c.ema_duct_temp_ = (68.0f - 32.0f) * 5.0f / 9.0f;
+  c.supply_w_ = MagnusTetens::calculate(c.supply_t_, c.supply_rh_, c.P_ATM).mixing_ratio_g_kg;
+  c.supply_flow_ = 290.0f;
+  c.extract_flow_ = 290.0f;
+  c.anti_cycle_braked_ = true;
+  c.tick_counter_ = 200;
+  c.run_fan_optimizer();
+  assert(actuated == "Medium");
+  assert(c.fan_optimizer_reason_ == "LOW_EARLY_BRAKE");
+  actuated.clear();
+  c.anti_cycle_braked_ = false;
+  c.supply_flow_ = 355.0f;
+  c.extract_flow_ = 355.0f;
+  c.duct_rh_ = 65.0f;
+  c.tick_counter_ = 440;  // 20 min later (< 60 min cooldown)
+  c.run_fan_optimizer();
+  assert(actuated.empty());
+  assert(c.fan_optimizer_reason_ == "LOW_BRAKE_COOLDOWN");
+  c.tick_counter_ = 920;  // 60 min later -> allowed
+  c.run_fan_optimizer();
+  assert(actuated == "Low");
+
+  // Case 7: HOLD_MED_LIVE_LOAD blocks downshift during 3.5V live refill surge
+  actuated.clear();
+  c.supply_flow_ = 355.0f;
+  c.extract_flow_ = 355.0f;
+  c.supply_t_ = (61.5f - 32.0f) * 5.0f / 9.0f;
+  c.supply_rh_ = 40.0f;
+  c.ema_duct_temp_ = (63.0f - 32.0f) * 5.0f / 9.0f;
+  c.supply_w_ = MagnusTetens::calculate(c.supply_t_, c.supply_rh_, c.P_ATM).mixing_ratio_g_kg;
+  c.steam_voltage_ = 3.5f;
+  c.boil_achieved_ = true;
+  c.duct_rh_ = 74.0f;
+  c.duct_w_ = c.supply_w_ + static_cast<float>((4.5 / ((1.041 / 0.45359237) * 355.0)) * 1000.0);
+  c.fan_optimizer_last_switch_ticks_ = -1000;
+  c.tick_counter_ = 1200;
+  c.run_fan_optimizer();
+  assert(actuated.empty());
+  assert(c.fan_optimizer_reason_ == "HOLD_MED_LIVE_LOAD");
+
+  // Case 8: Raw RH spike (80% raw while EMA lags at 73%) blocks Medium -> Low immediately
+  actuated.clear();
+  c.supply_t_ = (66.0f - 32.0f) * 5.0f / 9.0f;
+  c.supply_rh_ = 35.0f;
+  c.ema_duct_temp_ = (68.0f - 32.0f) * 5.0f / 9.0f;
+  c.supply_w_ = MagnusTetens::calculate(c.supply_t_, c.supply_rh_, c.P_ATM).mixing_ratio_g_kg;
+  c.duct_w_ = c.supply_w_;
+  c.duct_rh_ = 73.0f;
+  c.raw_duct_rh_ = 80.0f;
+  c.steam_voltage_ = 3.5f;
+  c.run_fan_optimizer();
+  assert(actuated.empty());
+  assert(c.fan_optimizer_reason_ == "HOLD_MED_HIGH_RH");
+
   std::cout << "FAN_OPTIMIZER_PARITY_OK\n";
   return 0;
 }

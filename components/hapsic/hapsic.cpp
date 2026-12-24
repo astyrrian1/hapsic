@@ -735,7 +735,13 @@ void HapsicController::evaluate_fsm() {
         fsm_state_ = ACTIVE_CRUISE;
         reset_control_state();
         fan_voltage_ = 5.0f;
+        const int old_tick = static_cast<int>(tick_counter_);
         tick_counter_ = ((tick_counter_ / 12) * 12);
+        const int new_tick = static_cast<int>(tick_counter_);
+        const int elapsed = std::max(0, old_tick - fan_optimizer_last_switch_ticks_);
+        fan_optimizer_last_switch_ticks_ = new_tick - elapsed;
+        const int rem = fan_low_lockout_until_ticks_ - old_tick;
+        fan_low_lockout_until_ticks_ = (rem > 0) ? (new_tick + rem) : -1;
       }
       break;
 
@@ -896,6 +902,13 @@ bool HapsicController::startup_plume_saturates() const {
   return startup_plume_saturates_at(supply_flow_);
 }
 
+float HapsicController::get_min_fire_steam_rate() const {
+  if (boiler_curve_counts_[0] >= BOILER_CURVE_MIN_SAMPLES && boiler_curve_[0] > 0.0f) {
+    return boiler_curve_[0];
+  }
+  return 0.35f * (max_capacity_ / 0.453592f);
+}
+
 std::string HapsicController::evaluate_optimal_fan_speed(const std::string &current_speed) {
   constexpr double k_lb_m3 = 1.041 / 0.45359237;
   const double q_cur = supply_flow_;
@@ -904,6 +917,7 @@ std::string HapsicController::evaluate_optimal_fan_speed(const std::string &curr
   const double w_out = outdoor_w_ / 1000.0;
   if (!std::isfinite(q_cur) || q_cur < 20.0 || !std::isfinite(supply_t_) || !std::isfinite(w_in) ||
       !std::isfinite(w_room) || !std::isfinite(w_out)) {
+    fan_optimizer_reason_ = "INVALID_INPUTS";
     return current_speed;
   }
 
@@ -911,8 +925,10 @@ std::string HapsicController::evaluate_optimal_fan_speed(const std::string &curr
   if (std::isfinite(ema_duct_temp_))
     duct_t_c = std::max(static_cast<double>(ema_duct_temp_), duct_t_c);
   auto cap_psych = MagnusTetens::calculate(static_cast<float>(duct_t_c), 78.0f, P_ATM);
-  if (!cap_psych.is_valid)
+  if (!cap_psych.is_valid) {
+    fan_optimizer_reason_ = "INVALID_INPUTS";
     return current_speed;
+  }
   const double w_78 = cap_psych.mixing_ratio_g_kg / 1000.0;
   const double boiler_max = get_effective_max_capacity();
 
@@ -920,21 +936,32 @@ std::string HapsicController::evaluate_optimal_fan_speed(const std::string &curr
   const bool has_eta = delta_w > 0.0005;
   const double eta_cur = has_eta ? std::clamp((w_in - w_out) / delta_w, 0.0, 0.90) : 0.0;
 
-  auto net_at = [&](double q_target) {
+  auto eval_at = [&](double q_target, double &duct_cap_out) {
     double w_q = w_in;
     if (has_eta) {
       double eta_q = std::clamp(eta_cur - 0.000527 * (q_target - q_cur), 0.0, 0.90);
       w_q = w_out + eta_q * delta_w;
     }
-    double cap = std::max(0.0, std::min(boiler_max, k_lb_m3 * q_target * std::max(0.0, w_78 - w_q)));
+    duct_cap_out = std::max(0.0, k_lb_m3 * q_target * std::max(0.0, w_78 - w_q));
+    double cap = std::min(boiler_max, duct_cap_out);
     double loss = k_lb_m3 * q_target * std::max(0.0, w_room - w_q);
     return cap - loss;
   };
 
-  const double net_lo = net_at(fan_low_m3h_);
-  const double net_med = net_at(fan_medium_m3h_);
+  double cap_lo_78 = 0.0, cap_med_78 = 0.0;
+  const double net_lo = eval_at(fan_low_m3h_, cap_lo_78);
+  const double net_med = eval_at(fan_medium_m3h_, cap_med_78);
   fan_net_low_lb_h_ = static_cast<float>(net_lo);
   fan_net_medium_lb_h_ = static_cast<float>(net_med);
+  fan_low_cap_lb_h_ = static_cast<float>(cap_lo_78);
+
+  const double min_fire = get_min_fire_steam_rate();
+  const double threshold = (current_speed == "Low") ? (min_fire - fan_optimizer_margin_lb_h_) : min_fire;
+  if (cap_lo_78 < threshold) {
+    fan_optimizer_recommended_ = "Medium";
+    fan_optimizer_reason_ = "LOW_MIN_FIRE_CHOKED";
+    return "Medium";
+  }
 
   std::string choice;
   if (current_speed == "Low") {
@@ -943,6 +970,7 @@ std::string HapsicController::evaluate_optimal_fan_speed(const std::string &curr
     choice = (net_lo >= net_med - fan_optimizer_margin_lb_h_) ? "Low" : "Medium";
   }
   fan_optimizer_recommended_ = choice;
+  fan_optimizer_reason_ = "MASS_BALANCE";
   return choice;
 }
 
@@ -962,23 +990,62 @@ void HapsicController::run_fan_optimizer() {
   const float midpoint = 0.5f * (fan_low_m3h_ + fan_medium_m3h_);
   const std::string current = (supply_flow_ < midpoint) ? "Low" : "Medium";
   std::string choice = evaluate_optimal_fan_speed(current);
+  const bool low_min_fire_choked = (fan_optimizer_reason_ == "LOW_MIN_FIRE_CHOKED");
   const bool low_startup_blocked =
       (steam_voltage_ < SOLENOID_MIN) && (startup_screen_blocked_ || startup_plume_saturates_at(fan_low_m3h_));
   const bool low_braked = (current == "Low") && anti_cycle_braked_;
+  const float effective_rh = (std::isfinite(duct_rh_) && std::isfinite(raw_duct_rh_))
+                                 ? std::max(duct_rh_, raw_duct_rh_)
+                                 : (std::isfinite(raw_duct_rh_) ? raw_duct_rh_ : duct_rh_);
   bool urgent_medium = false;
-  if (low_braked || (current == "Low" && low_startup_blocked)) {
+  if (low_braked) {
     choice = "Medium";
     fan_optimizer_recommended_ = "Medium";
+    fan_low_lockout_until_ticks_ = static_cast<int>(tick_counter_) + fan_low_brake_lockout_ticks_;
+    fan_optimizer_reason_ = "LOW_EARLY_BRAKE";
     urgent_medium = true;
-  } else if (current == "Medium" && choice == "Low" && low_startup_blocked) {
+  } else if (current == "Low" && low_startup_blocked) {
     choice = "Medium";
     fan_optimizer_recommended_ = "Medium";
+    fan_optimizer_reason_ = "LOW_STARTUP_BLOCKED";
+    urgent_medium = true;
+  } else if (current == "Low" && low_min_fire_choked && steam_voltage_ >= SOLENOID_MIN && std::isfinite(effective_rh) &&
+             effective_rh >= 76.0f) {
+    choice = "Medium";
+    fan_optimizer_recommended_ = "Medium";
+    fan_optimizer_reason_ = "LOW_MIN_FIRE_RESCUE";
+    urgent_medium = true;
+  } else if (current == "Medium" && choice == "Low") {
+    if (low_startup_blocked) {
+      choice = "Medium";
+      fan_optimizer_recommended_ = "Medium";
+      fan_optimizer_reason_ = "HOLD_MED_FOR_START";
+    } else if (static_cast<int>(tick_counter_) < fan_low_lockout_until_ticks_) {
+      choice = "Medium";
+      fan_optimizer_recommended_ = "Medium";
+      fan_optimizer_reason_ = "LOW_BRAKE_COOLDOWN";
+    } else if (steam_voltage_ >= SOLENOID_MIN && std::isfinite(effective_rh) && effective_rh >= 78.0f) {
+      choice = "Medium";
+      fan_optimizer_recommended_ = "Medium";
+      fan_optimizer_reason_ = "HOLD_MED_HIGH_RH";
+    } else if (steam_voltage_ > 0.0f && steam_voltage_ <= SOLENOID_MIN && boil_achieved_ && std::isfinite(duct_w_) &&
+               std::isfinite(supply_w_) && std::isfinite(supply_flow_) && duct_w_ > supply_w_) {
+      const double live_lb_h =
+          (1.041 / 0.45359237) * static_cast<double>(supply_flow_) * static_cast<double>(duct_w_ - supply_w_) / 1000.0;
+      if (live_lb_h > static_cast<double>(fan_low_cap_lb_h_)) {
+        choice = "Medium";
+        fan_optimizer_recommended_ = "Medium";
+        fan_optimizer_reason_ = "HOLD_MED_LIVE_LOAD";
+      }
+    }
   }
   if (choice == current)
     return;
   if (!urgent_medium &&
-      (static_cast<int>(tick_counter_) - fan_optimizer_last_switch_ticks_) < fan_optimizer_dwell_ticks_)
+      (static_cast<int>(tick_counter_) - fan_optimizer_last_switch_ticks_) < fan_optimizer_dwell_ticks_) {
+    fan_optimizer_reason_ = "DWELL_HOLD";
     return;
+  }
   if (current == "Medium" && choice == "Low" && steam_voltage_ > SOLENOID_MIN && duct_rh_ >= 68.0f) {
     steam_voltage_ = SOLENOID_MIN;
     upward_rate_ticks_ = 0;
@@ -987,8 +1054,8 @@ void HapsicController::run_fan_optimizer() {
   if (fan_speed_callback_) {
     fan_speed_callback_(choice.c_str());
   }
-  ESP_LOGI("hapsic", "FAN OPTIMIZER: %s -> %s (net_low=%.2f lb/h, net_med=%.2f lb/h)", current.c_str(), choice.c_str(),
-           fan_net_low_lb_h_, fan_net_medium_lb_h_);
+  ESP_LOGI("hapsic", "FAN OPTIMIZER: %s -> %s (net_low=%.2f lb/h, net_med=%.2f lb/h, reason=%s)", current.c_str(),
+           choice.c_str(), fan_net_low_lb_h_, fan_net_medium_lb_h_, fan_optimizer_reason_.c_str());
 }
 
 void HapsicController::update_anti_cycle_state(bool was_firing) {

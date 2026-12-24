@@ -3,6 +3,16 @@
 All notable changes to the HAPSIC Controller are documented here.
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## [v2.15.2] — 2026-12-23
+
+### Comprehensive Low-speed minimum-fire & anti-brake protection (Python + ESPHome parity)
+
+- Prevent `Medium → Low (290 m³/h)` → 80% early brake sawtooth cycling when cool/moist incoming air cannot continuously absorb the boiler's real `3.5 V` minimum firing output (`boiler_curve[0]`, or `0.35 × MAX_CAPACITY` fallback) at `≤ 78%` duct RH (`LOW_MIN_FIRE_CHOKED` with `0.15 lb/h` hysteresis).
+- Proactively rescue `Low → Medium` immediately (`LOW_MIN_FIRE_RESCUE`) if incoming air cools while already steaming on `Low` and duct RH reaches `≥ 76%`, avoiding an avoidable 5-minute brake shutdown.
+- Block `Medium → Low` downshifts whenever even `Medium` is already at `≥ 78%` duct RH (`HOLD_MED_HIGH_RH`), or when live measured steam at `3.5 V` already exceeds `Low`'s 78%-RH capacity (`HOLD_MED_LIVE_LOAD`, catching post-refill surges even before `boiler_curve[0]` updates).
+- Add a 60-minute `Low` cooldown lockout (`LOW_BRAKE_COOLDOWN`, 720 ticks) after any real `LOW_EARLY_BRAKE` escalation so the optimizer never retries `Low` 15 minutes later under identical conditions.
+- Implemented identically in both Python (`HapsicController`) and ESPHome C++ (`components/hapsic/hapsic.cpp`) with full unit, native C++ parity, and 353-hour real-winter simulated verification.
+
 ## [v2.15.1] — 2026-12-23
 
 ### Live delivery visibility & updated Calibration and Model Details view

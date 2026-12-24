@@ -218,6 +218,151 @@ def test_can_be_disabled_via_config(tmp_path):
     assert not [kw for svc, kw in app.calls if svc == "select/select_option"]
 
 
+def test_blocks_low_when_min_fire_output_exceeds_low_78_rh_capacity(tmp_path):
+    """Reproduces Dec 23 18:44 live bug: 59.4F/44% RH cannot absorb 3.68 lb/h at 3.5 V on Low(290)."""
+    curve = '{"v":2,"curve":[3.68,3.63,3.66,3.77],"counts":[11803,87320,89077,226662]}'
+    app = make_app(tmp_path, states_override={"input_text.hapsic_boiler_curve": curve})
+    app.supply_flow = 360.0
+    app.supply_t = 59.4
+    app.supply_rh = 44.0
+    app.duct_ema_t = 61.5
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+    choice, _, _ = app.evaluate_optimal_fan_speed("Medium")
+    assert choice == "Medium"
+    assert app.fan_optimizer_reason == "LOW_MIN_FIRE_CHOKED"
+
+    app._run_fan_optimizer()
+    assert not [kw for svc, kw in app.calls if svc == "select/select_option"]
+
+    # If a new canister / 0-10V DIP setting drops 3.5V output to 2.0 lb/h, Low becomes feasible again.
+    app.boiler_curve[0] = 2.0
+    choice_mod, _, _ = app.evaluate_optimal_fan_speed("Medium")
+    assert choice_mod == "Low"
+
+
+def test_proactively_rescues_low_when_supply_cools_and_duct_rh_climbs(tmp_path):
+    """If already steaming on Low and supply cools below min-fire capacity at >=76% RH, rescue immediately."""
+    curve = '{"v":2,"curve":[3.68,3.63,3.66,3.77],"counts":[11803,87320,89077,226662]}'
+    app = make_app(
+        tmp_path,
+        states_override={
+            "input_text.hapsic_boiler_curve": curve,
+            "sensor.zehnder_comfoair_q_a4cb9c_fan_level": "Low",
+        },
+    )
+    app.supply_flow = 290.0
+    app.supply_t = 59.4
+    app.supply_rh = 44.0
+    app.duct_ema_t = 61.5
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+    app.steam_voltage = 3.5
+    app.duct_rh = 77.0
+    # Inside 15-min dwell window -> still must rescue immediately before hitting 80% early brake!
+    app.fan_optimizer_last_switch_ticks = 190
+    app.tick_counter = 200
+    app._run_fan_optimizer()
+    assert [kw["option"] for svc, kw in app.calls if svc == "select/select_option"] == ["Medium"]
+    assert app.fan_optimizer_reason == "LOW_MIN_FIRE_RESCUE"
+
+
+def test_low_early_brake_enforces_60min_cooldown_before_retrying_low(tmp_path):
+    app = make_app(tmp_path, states_override={"sensor.zehnder_comfoair_q_a4cb9c_fan_level": "Low"})
+    app.supply_flow = 290.0
+    app.supply_t = 66.0
+    app.supply_rh = 35.0
+    app.duct_ema_t = 68.0
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+    app.anti_cycle_braked = True
+    app.tick_counter = 200
+    app._run_fan_optimizer()
+    assert [kw["option"] for svc, kw in app.calls if svc == "select/select_option"] == ["Medium"]
+    assert app.fan_optimizer_reason == "LOW_EARLY_BRAKE"
+
+    # 20 min later (240 ticks > 180 dwell, < 720 cooldown) on warm/dry air -> still held on Medium!
+    app.calls.clear()
+    app.anti_cycle_braked = False
+    app.states["sensor.zehnder_comfoair_q_a4cb9c_fan_level"] = "Medium"
+    app.supply_flow = 355.0
+    app.tick_counter = 440
+    app._run_fan_optimizer()
+    assert not [kw for svc, kw in app.calls if svc == "select/select_option"]
+    assert app.fan_optimizer_reason == "LOW_BRAKE_COOLDOWN"
+
+    # At 60 min (920 ticks) -> Low downshift permitted again.
+    app.tick_counter = 920
+    app._run_fan_optimizer()
+    assert [kw["option"] for svc, kw in app.calls if svc == "select/select_option"] == ["Low"]
+
+
+def test_blocks_medium_to_low_on_high_rh_or_live_surge_at_min_fire(tmp_path):
+    # 1. Medium already at >=78% RH while steaming -> never shrink airflow.
+    app = make_app(tmp_path)
+    app.supply_t = 66.0
+    app.supply_rh = 35.0
+    app.duct_ema_t = 68.0
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+    app.steam_voltage = 3.5
+    app.duct_rh = 79.0
+    app._run_fan_optimizer()
+    assert not [kw for svc, kw in app.calls if svc == "select/select_option"]
+    assert app.fan_optimizer_reason == "HOLD_MED_HIGH_RH"
+
+    # 2. Live refill surge at 3.5 V exceeds Low's 78%-RH capacity even though boiler_curve[0]=2.64.
+    app2 = make_app(tmp_path)
+    app2.supply_t = 61.5
+    app2.supply_rh = 40.0
+    app2.duct_ema_t = 63.0
+    _, app2.supply_w = app2.calc_psychrometrics(app2.supply_t, app2.supply_rh)
+    app2.steam_voltage = 3.5
+    app2.boil_achieved = True
+    app2.duct_rh = 74.0
+    # Inject live 4.5 lb/h differential at 355 m³/h (> cap_low_78 ~3.4 lb/h)
+    app2.duct_w = app2.supply_w + (4.5 / ((1.041 / 0.45359237) * 355.0)) * 7000.0
+    app2._run_fan_optimizer()
+    assert not [kw for svc, kw in app2.calls if svc == "select/select_option"]
+    assert app2.fan_optimizer_reason == "HOLD_MED_LIVE_LOAD"
+
+    # 3. Raw RH spike (80% raw while EMA lags at 73%) must also block Medium -> Low immediately.
+    app3 = make_app(tmp_path)
+    app3.supply_t = 66.0
+    app3.supply_rh = 35.0
+    app3.duct_ema_t = 68.0
+    _, app3.supply_w = app3.calc_psychrometrics(app3.supply_t, app3.supply_rh)
+    app3.steam_voltage = 3.5
+    app3.duct_rh = 73.0
+    app3.raw_duct_rh = 80.0
+    app3._run_fan_optimizer()
+    assert not [kw for svc, kw in app3.calls if svc == "select/select_option"]
+    assert app3.fan_optimizer_reason == "HOLD_MED_HIGH_RH"
+
+
+def test_standby_tick_counter_reset_preserves_dwell_and_cooldown(tmp_path):
+    """Doubt-review regression: STANDBY -> ACTIVE_CRUISE resets tick_counter=1; must NOT create multi-day lockout."""
+    app = make_app(tmp_path)
+    app.supply_t = 66.0
+    app.supply_rh = 35.0
+    app.duct_ema_t = 68.0
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+    # Simulate 3 days of uptime (50,000 ticks), expired old lockout, recent switch 200 ticks ago
+    app.tick_counter = 50000
+    app.fan_optimizer_last_switch_ticks = 49800
+    app.fan_low_lockout_until_ticks = 20000  # already expired long ago!
+    app.fsm_state = "STANDBY"
+    app.dt = 5.0
+    app.room_dp = 45.0
+    app.target_room_dp = 50.0
+    app.evaluate_fsm()
+    assert app.fsm_state == "ACTIVE_CRUISE"
+    assert app.tick_counter == 1
+    assert app.fan_low_lockout_until_ticks == -1
+    assert app.tick_counter - app.fan_optimizer_last_switch_ticks == 200
+
+    # Must NOT be stuck in multi-day DWELL_HOLD or LOW_BRAKE_COOLDOWN!
+    app.calls.clear()
+    app._run_fan_optimizer()
+    assert [kw["option"] for svc, kw in app.calls if svc == "select/select_option"] == ["Low"]
+
+
 def test_python_and_native_cpp_fan_optimizer_parity(tmp_path):
     binary = tmp_path / "fan-optimizer-native"
     subprocess.run(
