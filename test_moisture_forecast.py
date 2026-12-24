@@ -353,8 +353,8 @@ def test_python_and_native_cpp_adaptive_leakage_parity(monkeypatch, tmp_path):
         (120, 60.0, 0, 300.0, 0.0, 5.0, 1, 0, 8.0, 5.0, 3.0, 8.0, steam_for(300.0, 8.0, 5.0, 3.0, 45.0)),
         # 4h summer low-gradient gate (room - out = 0.5 g/kg < 1.2 g/kg -> ignored)
         (120 * 2, 60.0, 0, 300.0, 0.0, 0.0, 0, 0, 8.0, 7.8, 7.5, 7.8, 0.0),
-        # 24h extreme clamp check (true = 250 m3/h -> clamped <= 140 m3/h)
-        (120 * 12, 60.0, 0, 300.0, 0.0, 9.0, 1, 0, 8.0, 5.0, 3.0, 8.0, steam_for(300.0, 8.0, 5.0, 3.0, 250.0)),
+        # 144h extreme clamp check (true = 300 m3/h -> rises past old 140 cap, clamped at 200 m3/h)
+        (120 * 72, 60.0, 0, 300.0, 0.0, 9.0, 1, 0, 8.0, 5.0, 3.0, 8.0, steam_for(300.0, 8.0, 5.0, 3.0, 300.0)),
     ]
 
     stdin_lines = []
@@ -391,7 +391,7 @@ def test_python_and_native_cpp_adaptive_leakage_parity(monkeypatch, tmp_path):
         assert py_row[2] == cpp["windows"], f"Window count mismatch at step {idx}: {py_row} vs {cpp}"
         assert py_row[0] == pytest.approx(cpp["leakage_m3_h"], abs=0.05), f"Step {idx}: {py_row} vs {cpp}"
         assert py_row[1] == pytest.approx(cpp["cfm"], abs=0.05), f"Step {idx}: {py_row} vs {cpp}"
-    assert 20.0 <= py_outputs[-1][0] <= 140.0
+    assert 140.0 < py_outputs[-1][0] <= 200.0
 
 
 def test_e2e_adaptive_leakage_through_diagnostics_to_dashboard(monkeypatch, tmp_path):

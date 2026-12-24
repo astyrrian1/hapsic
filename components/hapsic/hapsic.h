@@ -306,7 +306,7 @@ class HapsicController : public PollingComponent {
   static constexpr int NVS_PERSIST_TICKS = 60;
   static constexpr float ADAPTIVE_LEAKAGE_DEFAULT_CFM = 30.0f;
   static constexpr float ADAPTIVE_LEAKAGE_MIN_M3H = 20.0f;
-  static constexpr float ADAPTIVE_LEAKAGE_MAX_M3H = 140.0f;
+  static constexpr float ADAPTIVE_LEAKAGE_MAX_M3H = 200.0f;
   static constexpr float ADAPTIVE_LEAKAGE_WINDOW_H = 2.0f;
   static constexpr float ADAPTIVE_LEAKAGE_TAU_H = 72.0f;
   static constexpr float ADAPTIVE_LEAKAGE_VOLUME_M3 = 1060.5f;
@@ -314,7 +314,7 @@ class HapsicController : public PollingComponent {
   static constexpr float ADAPTIVE_LEAKAGE_MIN_GRAD = 1.041f * 0.0012f;
   static constexpr float ADAPTIVE_LEAKAGE_MIN_STEAM_KG_H = 0.30f;
   static constexpr float ADAPTIVE_LEAKAGE_WIN_CLIP_LO = 0.0f;
-  static constexpr float ADAPTIVE_LEAKAGE_WIN_CLIP_HI = 200.0f;
+  static constexpr float ADAPTIVE_LEAKAGE_WIN_CLIP_HI = 260.0f;
   static constexpr float ADAPTIVE_LEAKAGE_PRIOR_GRAD = 0.004f;
   static constexpr float BOILER_CURVE_RAMP_UP_SETTLE_SEC = 300.0f;
   static constexpr float BOILER_CURVE_STEP_DOWN_SETTLE_SEC = 1800.0f;

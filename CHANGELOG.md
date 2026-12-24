@@ -3,6 +3,12 @@
 All notable changes to the HAPSIC Controller are documented here.
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## [v2.17.2] — 2026-12-24
+
+### Raise adaptive envelope leakage ceiling to 200 m³/h for cold windy conditions (Python + ESPHome parity)
+
+- Raise `ADAPTIVE_LEAKAGE_MAX_M3H` from `140.0` to **`200.0 m³/h`** and single-window clip `ADAPTIVE_LEAKAGE_WIN_CLIP_HI` from `200.0` to **`260.0 m³/h`** across both Python (`HapsicController`) and ESPHome C++ (`components/hapsic/hapsic.h`) so cold windy nights on a `2.21 ACH50` / `75.7 in² ELA` envelope (where natural infiltration reaches `160–200 m³/h`) are tracked accurately instead of pinning at `140 m³/h`.
+
 ## [v2.17.1] — 2026-12-24
 
 ### Fix refill-rebound voltage sawtooth, duct-capped feasibility horizon & adaptive leakage persistence (Python + ESPHome parity)
