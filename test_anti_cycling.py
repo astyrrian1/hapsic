@@ -82,10 +82,11 @@ def test_ceiling_curtailing_stasis_marks_boil_achieved(tmp_path):
     app.boil_achieved = False
     app.ever_fired = False
     app.steam_voltage = 0.0
+    app.duct_w = app.supply_w  # Cold duct (no pre-existing steam) -> enters stasis, then ceiling clips to 6.3 V
     app.duct_rh = 84.0  # ceiling_volts = 9.5 - 2*1.6 = 6.3 V (clips 9.5 V strike to 6.3 V)
     app.raw_duct_rh = 84.0
     app.execute_loop_b()
-    assert app.steam_voltage >= 3.5
+    assert app.steam_voltage == pytest.approx(6.3)
     assert app.stasis_active is False
     assert app.boil_achieved is True
 
@@ -190,7 +191,7 @@ def test_soft_start_ignition_caps_tight_duct_and_keeps_9_5_on_open_duct(tmp_path
     _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
     app.duct_rh = 50.0
     app.raw_duct_rh = 50.0
-    app.duct_dp, _ = app.calc_psychrometrics(app.duct_ema_t, 50.0)
+    app.duct_dp, app.duct_w = app.calc_psychrometrics(app.duct_ema_t, 50.0)
     app.execute_loop_b()
     assert app.stasis_active is True
     assert 4.5 <= app.steam_voltage <= 6.0
@@ -217,7 +218,7 @@ def test_soft_start_ignition_caps_tight_duct_and_keeps_9_5_on_open_duct(tmp_path
     _, app2.supply_w = app2.calc_psychrometrics(app2.supply_t, app2.supply_rh)
     app2.duct_rh = 35.0
     app2.raw_duct_rh = 35.0
-    app2.duct_dp, _ = app2.calc_psychrometrics(app2.duct_ema_t, 35.0)
+    app2.duct_dp, app2.duct_w = app2.calc_psychrometrics(app2.duct_ema_t, 35.0)
     app2.execute_loop_b()
     assert app2.stasis_active is True
     assert app2.steam_voltage == pytest.approx(9.5)
@@ -561,6 +562,203 @@ def test_refill_rebound_below_76_rh_does_not_sawtooth_voltage(tmp_path):
     app_hi.duct_rh = 75.0
     app_hi.execute_loop_b()
     assert app_hi.steam_voltage == pytest.approx(3.5)
+
+
+def test_warm_restart_resumes_at_min_fire_without_cold_9_5v_blast(tmp_path):
+    """Reproduces Dec 24 16:05 HA/AppDaemon reload while canister is already boiling hot."""
+    app = make_controller(tmp_path)
+    app.boiler_curve = [2.64, 3.60, 4.15, 4.77]
+    app.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    app.boil_achieved = False
+    app.ever_fired = False
+    app.stasis_active = False
+    app.steam_voltage = 0.0
+    app.supply_flow = 355.0
+    app.supply_t = 62.6
+    app.supply_rh = 32.0
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+    app.duct_ema_t = 64.0
+    app.duct_rh = 60.6
+    app.raw_duct_rh = 60.6
+    app.duct_dp, app.duct_w = app.calc_psychrometrics(app.duct_ema_t, app.duct_rh)
+    app.target_duct_dp = 58.0
+
+    # Tick 1 after reload: duct already carries ~2.2 lb/h live steam at 60.6% RH -> warm-resume at 3.5 V!
+    app.execute_loop_b()
+    assert app.steam_voltage == pytest.approx(3.5)
+    assert app.boil_achieved is True
+    assert app.stasis_active is False
+
+    # Boundary 1: Genuinely cold start (duct_rh=35%, duct_w ≈ supply_w) MUST still enter stasis preheat!
+    cold = make_controller(tmp_path)
+    cold.boiler_curve = [2.64, 3.60, 4.15, 4.77]
+    cold.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    cold.boil_achieved = False
+    cold.ever_fired = False
+    cold.steam_voltage = 0.0
+    cold.supply_flow = 450.0
+    cold.supply_t = 68.0
+    cold.supply_rh = 30.0
+    _, cold.supply_w = cold.calc_psychrometrics(cold.supply_t, cold.supply_rh)
+    cold.duct_ema_t = 68.0
+    cold.duct_rh = 31.0
+    cold.raw_duct_rh = 31.0
+    cold.duct_dp, cold.duct_w = cold.calc_psychrometrics(cold.duct_ema_t, cold.duct_rh)
+    cold.execute_loop_b()
+    assert cold.stasis_active is True
+    assert cold.steam_voltage == pytest.approx(9.5)
+
+    # Boundary 2: Humid shoulder air with NO steam (duct_w == supply_w at 58% RH) MUST still enter stasis!
+    humid = make_controller(tmp_path)
+    humid.boiler_curve = [2.64, 3.60, 4.15, 4.77]
+    humid.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    humid.boil_achieved = False
+    humid.ever_fired = False
+    humid.steam_voltage = 0.0
+    humid.supply_flow = 355.0
+    humid.supply_t = 62.0
+    humid.supply_rh = 58.0
+    _, humid.supply_w = humid.calc_psychrometrics(humid.supply_t, humid.supply_rh)
+    humid.duct_ema_t = 62.0
+    humid.duct_rh = 58.0
+    humid.raw_duct_rh = 58.0
+    humid.duct_dp, humid.duct_w = humid.calc_psychrometrics(humid.duct_ema_t, humid.duct_rh)
+    humid.execute_loop_b()
+    assert humid.stasis_active is True
+    assert humid.boil_achieved is False
+
+    # Boundary 3: Dry duct below 45% RH even with sensor offset MUST still enter stasis!
+    dry_off = make_controller(tmp_path)
+    dry_off.boiler_curve = [2.64, 3.60, 4.15, 4.77]
+    dry_off.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    dry_off.boil_achieved = False
+    dry_off.ever_fired = False
+    dry_off.steam_voltage = 0.0
+    dry_off.supply_flow = 355.0
+    dry_off.supply_t = 66.0
+    dry_off.supply_rh = 20.0
+    _, dry_off.supply_w = dry_off.calc_psychrometrics(dry_off.supply_t, dry_off.supply_rh)
+    dry_off.duct_ema_t = 66.0
+    dry_off.duct_rh = 40.0
+    dry_off.raw_duct_rh = 40.0
+    dry_off.duct_dp, dry_off.duct_w = dry_off.calc_psychrometrics(dry_off.duct_ema_t, dry_off.duct_rh)
+    dry_off.execute_loop_b()
+    assert dry_off.stasis_active is True
+    assert dry_off.boil_achieved is False
+
+    # Boundary 4: duct_temp_fallback_active (70 F synthetic duct temp) MUST NOT false-trigger warm restart!
+    fb = make_controller(tmp_path)
+    fb.boiler_curve = [2.64, 3.60, 4.15, 4.77]
+    fb.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    fb.boil_achieved = False
+    fb.ever_fired = False
+    fb.steam_voltage = 0.0
+    fb.supply_flow = 355.0
+    fb.supply_t = 58.0
+    fb.supply_rh = 48.0
+    _, fb.supply_w = fb.calc_psychrometrics(fb.supply_t, fb.supply_rh)
+    fb.duct_ema_t = 70.0
+    fb.duct_temp_fallback_active = True
+    fb.duct_rh = 48.0
+    fb.raw_duct_rh = 48.0
+    fb.duct_dp, fb.duct_w = fb.calc_psychrometrics(70.0, 48.0)
+    fb.execute_loop_b()
+    assert fb.stasis_active is True
+    assert fb.boil_achieved is False
+
+    # Boundary 5: Wet reload (duct_rh=86%, ceiling=3.1V -> 0.0V) rolls back boil_achieved so Tick 2 does NOT hit ASCT!
+    wet = make_controller(tmp_path)
+    wet.boiler_curve = [2.64, 3.60, 4.15, 4.77]
+    wet.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    wet.boil_achieved = False
+    wet.ever_fired = False
+    wet.steam_voltage = 0.0
+    wet.supply_flow = 355.0
+    wet.supply_t = 62.6
+    wet.supply_rh = 32.0
+    _, wet.supply_w = wet.calc_psychrometrics(wet.supply_t, wet.supply_rh)
+    wet.duct_ema_t = 64.0
+    wet.duct_rh = 86.0
+    wet.raw_duct_rh = 86.0
+    wet.duct_dp, wet.duct_w = wet.calc_psychrometrics(wet.duct_ema_t, wet.duct_rh)
+    wet.execute_loop_b()
+    assert wet.steam_voltage == pytest.approx(0.0)
+    assert wet.boil_achieved is False
+    assert wet.fan_ignition_settle_until_ticks == -1
+    # Tick 2 after RH clears to 70% -> immediately resumes warmly at 3.5 V (no 5-min ASCT lockout!)
+    wet.duct_rh = 70.0
+    wet.raw_duct_rh = 70.0
+    wet.duct_dp, wet.duct_w = wet.calc_psychrometrics(wet.duct_ema_t, wet.duct_rh)
+    wet.execute_loop_b()
+    assert wet.steam_voltage == pytest.approx(3.5)
+    assert wet.boil_achieved is True
+
+
+def test_closed_loop_warm_reload_holds_medium_protects_curve_and_ramps_smoothly(tmp_path):
+    """Multi-tick closed-loop Dec 24 16:04 reload simulation: no 9.5 V spike, no early Med->Low, no curve poisoning."""
+    app = make_controller(tmp_path)
+    app.states.update(
+        {
+            "sensor.zehnder_comfoair_q_a4cb9c_fan_level": "Medium",
+            "sensor.zehnder_comfoair_q_a4cb9c_operating_mode": "Manual (limited)",
+            "sensor.zehnder_comfoair_q_a4cb9c_balance_mode": "Balanced",
+            "sensor.zehnder_comfoair_q_a4cb9c_bypass_state": "0.0",
+            "sensor.zehnder_occupancy_policy": "Manual",
+        }
+    )
+    calls = []
+    app.call_service = lambda svc, **kw: calls.append((svc, kw))
+    app.boiler_curve = [2.64, 3.60, 4.15, 4.77]
+    app.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    app.boil_achieved = False
+    app.ever_fired = False
+    app.stasis_active = False
+    app.steam_voltage = 0.0
+    app.tick_counter = 1
+    app.fan_optimizer_last_switch_ticks = -180
+    app.supply_flow = 355.0
+    app.supply_t = 66.0
+    app.supply_rh = 32.0
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+    app.room_t = 70.0
+    app.room_rh = 44.0
+    _, app.room_w = app.calc_psychrometrics(app.room_t, app.room_rh)
+    app.outdoor_t = 38.0
+    app.outdoor_rh = 30.0
+    _, app.outdoor_w = app.calc_psychrometrics(app.outdoor_t, app.outdoor_rh)
+    app.duct_ema_t = 67.5
+    app.duct_rh = 60.6
+    app.raw_duct_rh = 60.6
+    app.duct_dp, app.duct_w = app.calc_psychrometrics(app.duct_ema_t, app.duct_rh)
+    app.target_duct_dp = 60.0
+
+    # Run 24 ticks (120s) post-reload: must hold Medium, stay smooth (3.5 -> 4.0 V, never 9.5 or 0.0),
+    # and never corrupt boiler_curve[0] during the 30-min step-down settle window.
+    voltages = []
+    for tick in range(1, 25):
+        app.tick_counter = tick
+        was_firing = app.steam_voltage >= 3.5
+        app.execute_loop_b()
+        app._update_anti_cycle_state(was_firing)
+        app._run_fan_optimizer()
+        app.run_diagnostics()
+        voltages.append(app.steam_voltage)
+
+    assert voltages[0] == pytest.approx(3.5)
+    assert max(voltages) <= 4.5, f"Unexpected preheat spike after warm reload: {voltages}"
+    assert min(voltages) >= 3.5, f"Unexpected 0V early-brake trip after warm reload: {voltages}"
+    assert not [
+        kw for svc, kw in calls if svc == "select/select_option"
+    ], "Must hold Medium during 120s post-reload settle"
+    assert app.fan_optimizer_reason == "HOLD_MED_FOR_IGNITION"
+    assert app.boiler_curve[0] == pytest.approx(2.64)
+    assert app.boiler_curve_counts[0] == 1000
+
+    # Tick 25 (after 120s settle expires, derivative settled) -> Low downshift is now allowed cleanly.
+    app.tick_counter = 25
+    app.duct_derivative = 0.2
+    app._run_fan_optimizer()
+    assert [kw["option"] for svc, kw in calls if svc == "select/select_option"] == ["Low"]
 
 
 def test_python_and_native_cpp_anti_cycling_parity(tmp_path):

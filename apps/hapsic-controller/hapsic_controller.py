@@ -1503,6 +1503,10 @@ class HapsicController(hass.Hass):
     BOILER_CURVE_RAMP_UP_SETTLE_SEC = 300.0     # 5 min after OFF/stasis or upward bin step
     BOILER_CURVE_STEP_DOWN_SETTLE_SEC = 1800.0  # 30 min after downward bin step (electrode boil-down)
     STASIS_MIN_IGNITION_VOLTS = 4.5
+    WARM_RESTART_STEAM_LB_H = 1.0               # Live duct steam confirming boiler is already hot on reload
+    WARM_RESTART_MIN_DUCT_RH = 45.0             # Minimum duct RH before accepting warm-restart bypass
+    LOW_DOWNSHIFT_MAX_DUCT_DERIV_F = 1.0        # Block Med->Low downshift while plume rises >=1.0 F/min
+    IGNITION_FAN_SETTLE_TICKS = 24              # 120s post-shatter / warm-restart Medium settle before Low
     REFILL_DIP_STEP_RH = 4.0                    # Single-tick raw RH plunge indicating cold fill water
     REFILL_DIP_DROP_RH = 6.0                    # Drop from recent cruising peak while firing
     REFILL_FREEZE_TICKS = 24                    # Up to 120s freeze across fill + re-boil recovery
@@ -1947,6 +1951,7 @@ class HapsicController(hass.Hass):
         self.fan_low_brake_lockout_ticks = int(cfg.get("fan_low_brake_lockout_ticks", 720))  # 60 min @ 5s
         self.fan_optimizer_last_switch_ticks = -self.fan_optimizer_dwell_ticks
         self.fan_low_lockout_until_ticks = -1
+        self.fan_ignition_settle_until_ticks = -1
         self.fan_optimizer_recommended = "Medium"
         self.fan_net_low_lb_h = 0.0
         self.fan_net_medium_lb_h = 0.0
@@ -3049,6 +3054,11 @@ class HapsicController(hass.Hass):
                 if hasattr(self, "fan_low_lockout_until_ticks"):
                     remaining = self.fan_low_lockout_until_ticks - old_tick
                     self.fan_low_lockout_until_ticks = (self.tick_counter + remaining) if remaining > 0 else -1
+                if hasattr(self, "fan_ignition_settle_until_ticks"):
+                    remaining_ign = self.fan_ignition_settle_until_ticks - old_tick
+                    self.fan_ignition_settle_until_ticks = (
+                        (self.tick_counter + remaining_ign) if remaining_ign > 0 else -1
+                    )
                 self.execute_loop_a()
 
         elif self.fsm_state == "ACTIVE_CRUISE":
@@ -3233,6 +3243,24 @@ class HapsicController(hass.Hass):
         if counts and curve and counts[0] >= min_samples and curve[0] > 0:
             return float(curve[0])
         return 0.35 * float(getattr(self, "MAX_CAPACITY", 4.61))
+
+    def _duct_is_already_steaming(self):
+        """Return True when live duct psychrometrics confirm active boiling (e.g. after HA/AppDaemon reload)."""
+        if getattr(self, "duct_temp_fallback_active", False):
+            return False
+        q_cur = getattr(self, "supply_flow", math.nan)
+        duct_w = getattr(self, "duct_w", math.nan)
+        supply_w = getattr(self, "supply_w", math.nan)
+        duct_rh = getattr(self, "duct_rh", math.nan)
+        if (
+            not all(math.isfinite(v) for v in (q_cur, duct_w, supply_w, duct_rh))
+            or q_cur < 20.0
+            or duct_rh < self.WARM_RESTART_MIN_DUCT_RH
+            or duct_w <= supply_w
+        ):
+            return False
+        live_lb_h = (1.041 / 0.45359237) * q_cur * (duct_w - supply_w) / 7000.0
+        return live_lb_h >= self.WARM_RESTART_STEAM_LB_H
 
     def _stasis_ignition_voltage(self):
         """Soft-start Phase 1/2 voltage capped to warmed-duct 78%-RH capacity (floored at 4.5 V)."""
@@ -3434,8 +3462,18 @@ class HapsicController(hass.Hass):
                 return "HOLD_MED_FOR_START"
             if self.tick_counter < getattr(self, "fan_low_lockout_until_ticks", -1):
                 return "LOW_BRAKE_COOLDOWN"
+            if getattr(self, "stasis_active", False) or self.tick_counter < getattr(
+                self, "fan_ignition_settle_until_ticks", -1
+            ):
+                return "HOLD_MED_FOR_IGNITION"
             if self.steam_voltage >= 3.5 and math.isfinite(effective_rh) and effective_rh >= 78.0:
                 return "HOLD_MED_HIGH_RH"
+            if (
+                self.steam_voltage >= 3.5
+                and math.isfinite(getattr(self, "duct_derivative", 0.0))
+                and self.duct_derivative >= self.LOW_DOWNSHIFT_MAX_DUCT_DERIV_F
+            ):
+                return "HOLD_MED_RISING_PLUME"
             if (
                 0.0 < self.steam_voltage <= 3.5
                 and getattr(self, "boil_achieved", False)
@@ -3640,6 +3678,8 @@ class HapsicController(hass.Hass):
 
         next_voltage = prev_voltage
         shattered_this_tick = False
+        warm_restarted_this_tick = False
+        pre_boil = self.boil_achieved
         anti_short_cycle_active = False
 
         # =========================================================
@@ -3652,13 +3692,30 @@ class HapsicController(hass.Hass):
                 anti_short_cycle_active = True
                 next_voltage = 0.0
             elif not self.boil_achieved:
-                # Phase 1: Soft-Start Ignition (capped to warmed-duct 78%-RH capacity, >=4.5 V)
-                self.stasis_voltage = self._stasis_ignition_voltage()
-                next_voltage = self.stasis_voltage
-                self.stasis_active = True
-                self.stasis_timer = 180
-                self.upward_rate_ticks = 0
-                self.downward_rate_ticks = 0
+                if not getattr(self, "ever_fired", False) and self._duct_is_already_steaming():
+                    # Warm reload while canister is already boiling: resume gently at min fire
+                    # instead of cold-blasting 9.5 V ignition into a hot canister.
+                    next_voltage = 3.5
+                    self.stasis_active = False
+                    self.stasis_timer = 0
+                    self.boil_achieved = True
+                    shattered_this_tick = True
+                    warm_restarted_this_tick = True
+                    self.integrator_b = max(0.0, (3.5 - v_ff - (Kp_b * error)) / Ki_b)
+                    self.upward_rate_ticks = 0
+                    self.downward_rate_ticks = 0
+                    self._curve_last_bin = 0
+                    self._curve_bin_dwell_sec = 0.0
+                    self._curve_settle_required_sec = self.BOILER_CURVE_STEP_DOWN_SETTLE_SEC
+                    self.fan_ignition_settle_until_ticks = self.tick_counter + self.IGNITION_FAN_SETTLE_TICKS
+                else:
+                    # Phase 1: Soft-Start Ignition (capped to warmed-duct 78%-RH capacity, >=4.5 V)
+                    self.stasis_voltage = self._stasis_ignition_voltage()
+                    next_voltage = self.stasis_voltage
+                    self.stasis_active = True
+                    self.stasis_timer = 180
+                    self.upward_rate_ticks = 0
+                    self.downward_rate_ticks = 0
             elif self.zero_volt_ticks >= 60:
                 # Phase 3 warm restart
                 next_voltage = 3.5
@@ -3681,6 +3738,7 @@ class HapsicController(hass.Hass):
                 shattered_this_tick = True
                 # BUMPLESS HANDOFF PRIME: Seed the PID instantly using the stasis ignition voltage
                 self.integrator_b = max(0.0, (stasis_v - v_ff - (Kp_b * error)) / Ki_b)
+                self.fan_ignition_settle_until_ticks = self.tick_counter + self.IGNITION_FAN_SETTLE_TICKS
         # Phase 3: Glide-Path Asymmetric Limiting (Modulation Phase)
         elif prev_voltage != quantized_target:
             if quantized_target > prev_voltage:
@@ -3771,6 +3829,17 @@ class HapsicController(hass.Hass):
                 self.stasis_timer = 0
                 startup_screen_blocked = True
         self.startup_screen_blocked = startup_screen_blocked
+
+        # If warm restart was blocked to 0 V by safety ceiling or startup screen, roll back boil state
+        # so the controller never leaks boil_achieved=True (spurious 5-min ASCT lockout) at 0 V.
+        if warm_restarted_this_tick and next_voltage < 3.5:
+            self.boil_achieved = pre_boil
+            shattered_this_tick = False
+            self.integrator_b = pre_integrator_b
+            self._curve_last_bin = -2
+            self._curve_bin_dwell_sec = 0.0
+            self._curve_settle_required_sec = 0.0
+            self.fan_ignition_settle_until_ticks = -1
 
         # Universal Directional Freezing Rule & Taper Integrator Rebasing
         if anti_short_cycle_active or startup_screen_blocked or refill_freeze_active:

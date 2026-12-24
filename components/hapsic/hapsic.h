@@ -320,6 +320,10 @@ class HapsicController : public PollingComponent {
   static constexpr float BOILER_CURVE_RAMP_UP_SETTLE_SEC = 300.0f;
   static constexpr float BOILER_CURVE_STEP_DOWN_SETTLE_SEC = 1800.0f;
   static constexpr float STASIS_MIN_IGNITION_VOLTS = 4.5f;
+  static constexpr float WARM_RESTART_STEAM_LB_H = 1.0f;
+  static constexpr float WARM_RESTART_MIN_DUCT_RH = 45.0f;
+  static constexpr float LOW_DOWNSHIFT_MAX_DUCT_DERIV_C = 1.0f / 1.8f;  // 1.0 F/min in C/min
+  static constexpr int IGNITION_FAN_SETTLE_TICKS = 24;                  // 120s post-shatter / warm-restart settle
   static constexpr float REFILL_DIP_STEP_RH = 4.0f;
   static constexpr float REFILL_DIP_DROP_RH = 6.0f;
   static constexpr int REFILL_FREEZE_TICKS = 24;
@@ -544,6 +548,7 @@ class HapsicController : public PollingComponent {
   float baseline_startup_pulse() const;
   bool startup_plume_saturates_at(float flow_m3h) const;
   bool startup_plume_saturates() const;
+  bool duct_is_already_steaming() const;
   float stasis_ignition_voltage();
   void update_anti_cycle_state(bool was_firing);
 
@@ -558,6 +563,7 @@ class HapsicController : public PollingComponent {
   int fan_low_brake_lockout_ticks_ = 720;
   int fan_optimizer_last_switch_ticks_ = -180;
   int fan_low_lockout_until_ticks_ = -1;
+  int fan_ignition_settle_until_ticks_ = -1;
   std::string fan_optimizer_recommended_ = "Medium";
   std::string fan_optimizer_reason_ = "UNINITIALIZED";
   float fan_net_low_lb_h_ = 0.0f;

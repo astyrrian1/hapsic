@@ -256,6 +256,59 @@ int main() {
   assert(!c.fan_optimizer_owned_high_);
   assert(c.fan_optimizer_reason_ == "HANDBACK");
 
+  // Case 15: Ignition stasis and rising plume (>=1.0 F/min = 0.556 C/min) block Medium -> Low downshift
+  actuated.clear();
+  c.fsm_state_ = HapsicController::ACTIVE_CRUISE;
+  c.fan_optimizer_owned_high_ = false;
+  c.supply_flow_ = 355.0f;
+  c.extract_flow_ = 355.0f;
+  c.supply_t_ = (66.0f - 32.0f) / 1.8f;
+  c.supply_w_ = MagnusTetens::calculate(c.supply_t_, 35.0f, c.P_ATM).mixing_ratio_g_kg;
+  c.ema_duct_temp_ = (68.0f - 32.0f) / 1.8f;
+  c.duct_rh_ = 60.0f;
+  c.raw_duct_rh_ = 60.0f;
+  c.fan_low_lockout_until_ticks_ = -1;
+  c.fan_optimizer_last_switch_ticks_ = 0;
+  c.tick_counter_ = 2000;
+  c.stasis_active_ = true;
+  c.boil_achieved_ = false;
+  c.steam_voltage_ = 9.5f;
+  c.run_fan_optimizer();
+  assert(actuated.empty());
+  assert(c.fan_optimizer_reason_ == "HOLD_MED_FOR_IGNITION");
+
+  c.stasis_active_ = false;
+  c.boil_achieved_ = true;
+  c.steam_voltage_ = 3.5f;
+  c.duct_derivative_ = 1.5f / 1.8f;  // 1.5 F/min in C/min at min-fire 3.5 V
+  c.run_fan_optimizer();
+  assert(actuated.empty());
+  assert(c.fan_optimizer_reason_ == "HOLD_MED_RISING_PLUME");
+
+  c.duct_derivative_ = 0.3f / 1.8f;
+  c.fan_ignition_settle_until_ticks_ = static_cast<int>(c.tick_counter_) + 10;
+  c.run_fan_optimizer();
+  assert(actuated.empty());
+  assert(c.fan_optimizer_reason_ == "HOLD_MED_FOR_IGNITION");
+
+  c.fan_ignition_settle_until_ticks_ = -1;
+  c.run_fan_optimizer();
+  assert(actuated == "Low");
+
+  // Case 16: Owned High stepping down during stasis_active_ caps at Medium (never plunges to Low)
+  actuated.clear();
+  c.fan_optimizer_owned_high_ = true;
+  c.supply_flow_ = 547.0f;
+  c.extract_flow_ = 547.0f;
+  c.stasis_active_ = true;
+  c.steam_voltage_ = 9.5f;
+  c.duct_rh_ = 55.0f;
+  c.raw_duct_rh_ = 55.0f;
+  c.fan_optimizer_last_switch_ticks_ = 0;
+  c.tick_counter_ = 2500;
+  c.run_fan_optimizer();
+  assert(actuated == "Medium");
+
   std::cout << "FAN_OPTIMIZER_PARITY_OK\n";
   return 0;
 }
