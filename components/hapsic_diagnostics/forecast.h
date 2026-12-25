@@ -43,15 +43,17 @@ inline std::string forecast_json(const ForecastInput &x) {
     const double a = std::log(pressure * w / (0.62198 + w) / 0.61121);
     return 243.04 * a / (17.625 - a);
   };
-  const auto air_only = [&](double rate) { return air_tau * std::log1p((needed - loss) / (rate - needed)); };
-  const auto arrival = [&](double rate) {
-    double left = air_only(rate), right = left * x.uptake;
+  const auto air_only_for = [&](double rate, double target_needed) {
+    return air_tau * std::log1p((target_needed - loss) / (rate - target_needed));
+  };
+  const auto arrival_for = [&](double rate, double target_needed) {
+    double left = air_only_for(rate, target_needed), right = left * x.uptake;
     if (x.exchange_h == 0 || x.uptake == 1)
       return right;
     const double a = 1 / air_tau, total = a + x.uptake / x.exchange_h;
     const double fast = (total + std::sqrt(std::fmax(0.0, total * total - 4 * a / x.exchange_h))) / 2;
     const double slow = a / (x.exchange_h * fast), weight = (a - slow) / (fast - slow);
-    const double fraction = (needed - loss) / (rate - loss);
+    const double fraction = (target_needed - loss) / (rate - loss);
     for (int i = 0; i < 40; ++i) {
       const double mid = (left + right) / 2;
       const double rise = -weight * std::expm1(-fast * mid) - (1 - weight) * std::expm1(-slow * mid);
@@ -62,6 +64,9 @@ inline std::string forecast_json(const ForecastInput &x) {
     }
     return right;
   };
+  const auto air_only = [&](double rate) { return air_only_for(rate, needed); };
+  const auto arrival = [&](double rate) { return arrival_for(rate, needed); };
+  const double limit_c = equilibrium(x.delivery_kg_h);
   const char *status;
   double eta = NAN;
   std::ostringstream s;
@@ -74,7 +79,7 @@ inline std::string forecast_json(const ForecastInput &x) {
       s << "null";
     s << ',';
   };
-  field("limit_c", equilibrium(x.delivery_kg_h));
+  field("limit_c", limit_c);
   field("loss_kg_h", loss);
   field("required_kg_h", needed);
   field("net_kg_h", x.delivery_kg_h - loss);
@@ -103,6 +108,27 @@ inline std::string forecast_json(const ForecastInput &x) {
       field("earliest_h", arrival(x.upper_kg_h));
       field("latest_h", arrival(x.lower_kg_h));
     }
+  }
+  const bool shortfall_status = (std::string(status) == "above_estimate" || std::string(status) == "unreachable" ||
+                                 std::string(status) == "uncertain");
+  if (shortfall_status && x.delivery_kg_h <= needed + 1e-9) {
+    field("target_shortfall_kg_h", std::fmax(0.0, needed - x.delivery_kg_h));
+    double approach_eta_h = NAN;
+    double approach_dp_c = NAN;
+    if (std::isfinite(limit_c) && (x.delivery_kg_h - loss) > 0.02 && (limit_c - x.room_c) >= 0.25) {
+      const double cand_c = x.room_c + 0.85 * (limit_c - x.room_c);
+      const double cand_w = ratio(cand_c);
+      const double cand_needed = vent * (cand_w - inlet) + leak * (cand_w - outside);
+      if (cand_needed > loss + 1e-9 && x.delivery_kg_h > cand_needed + 1e-9) {
+        const double t_app = arrival_for(x.delivery_kg_h, cand_needed);
+        if (std::isfinite(t_app) && t_app > 0.0 && t_app <= 72.0) {
+          approach_eta_h = t_app;
+          approach_dp_c = cand_c;
+        }
+      }
+    }
+    field("approach_eta_h", approach_eta_h);
+    field("approach_dp_c", approach_dp_c);
   }
   field("eta_h", eta);
   s << "\"status\":\"" << status << "\"}";

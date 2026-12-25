@@ -138,3 +138,17 @@ def test_mission_control_forecast_eco_target_labels():
     assert "to 46.4°F eco target" in rendered_eta
     assert "Margin vs eco target" in rendered_eta
 
+    # Case 3: Above estimate while net gaining surfaces equilibrium approach ETA + shortfall
+    approaching = {
+        "status": "above_estimate", "eta_h": None, "source": "duct_estimate", "seconds": 1800,
+        "limit_c": 9.9, "approach_eta_h": 3.25, "approach_dp_c": 9.6,
+        "target_shortfall_kg_h": 0.34, "delivery_kg_h": 1.80, "loss_kg_h": 1.35,
+        "required_kg_h": 2.14, "net_kg_h": 0.45, "erv_loss_kg_h": 0.90, "leak_loss_kg_h": 0.45,
+        "leakage_m3_h": 135.0, "leakage_source": "adaptive", "paused_seconds": 0.0,
+    }
+    rendered_approach = template.render(states=lambda _: "QUALIFIED", state_attr=lambda *_: approaching)
+    assert "Above the current estimate" in rendered_approach
+    assert "Climbing toward **49.3°F** (~3 h 15 min to 85% of climb)" in rendered_approach
+    assert "**0.75 lb/h** short of goal" in rendered_approach
+    assert "None" not in rendered_approach and "nan" not in rendered_approach
+

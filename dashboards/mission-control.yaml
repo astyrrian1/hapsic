@@ -72,6 +72,11 @@ views:
               {% if f.get('limit_c') is number %}
 
               At this rate the room approaches **{{ '%.1f' | format(32 + 1.8 * f.limit_c) }}°F** dew point.
+              {% if status in ['above_estimate', 'unreachable', 'uncertain'] and f.get('approach_eta_h') is number and f.get('approach_dp_c') is number %}
+              Climbing toward **{{ '%.1f' | format(32 + 1.8 * f.approach_dp_c) }}°F** (~{{ duration(f.approach_eta_h) }} to 85% of climb){% if f.get('target_shortfall_kg_h') is number and f.target_shortfall_kg_h > 0.01 %}, **{{ '%.2f' | format(f.target_shortfall_kg_h / 0.45359237) }} lb/h** short of goal{% endif %}.
+              {% elif status in ['above_estimate', 'unreachable', 'uncertain'] and f.get('target_shortfall_kg_h') is number and f.target_shortfall_kg_h > 0.01 %}
+              **{{ '%.2f' | format(f.target_shortfall_kg_h / 0.45359237) }} lb/h** short of holding target at steady state.
+              {% endif %}
               {% if f.get('lower_c') is number and f.get('upper_c') is number %}
               Delivery range implies {{ '%.1f–%.1f°F' | format(32 + 1.8 * f.lower_c, 32 + 1.8 * f.upper_c) }}.
               {% elif status == 'above_estimate' %}

@@ -158,6 +158,7 @@ class HapsicController : public PollingComponent {
     outdoor_temp_sensor_ = t;
     outdoor_rh_sensor_ = rh;
   }
+  void set_wind_speed_sensor(sensor::Sensor *s) { wind_speed_sensor_ = s; }
 
   // -------------------------------------------------------------------------
   // 1. House Averaged (from HA — Primary)
@@ -337,6 +338,22 @@ class HapsicController : public PollingComponent {
   static constexpr float ECO_TARGET_HIGH_INFIL_M3H = 90.0f;
   static constexpr float ECO_ANTI_DRYOUT_MARGIN_C = 1.1f / 1.8f;
   static constexpr float SUSTAINED_DUTY_FACTOR = 0.90f;
+  static constexpr int DUTY_OBS_MIN_TICKS = 360;
+  static constexpr int DUTY_OBS_WINDOW_TICKS = 720;
+  static constexpr float DUTY_OBS_MIN_FACTOR = 0.65f;
+  static constexpr int DUTY_IDLE_RESET_TICKS = 180;
+  static constexpr float WIND_STACK_CS = 0.0299f;
+  static constexpr float WIND_STACK_CW = 0.0086f;
+  static constexpr float WIND_STACK_REF_DT_F = 25.0f;
+  static constexpr float WIND_STACK_REF_WIND_MPH = 5.0f;
+  static constexpr float WIND_SPEED_MAX_VALID_MPH = 150.0f;
+  static constexpr float WIND_FACTOR_MIN = 0.55f;
+  static constexpr float WIND_FACTOR_MAX = 2.50f;
+  static constexpr float VELOCITY_SAMPLE_INTERVAL_SEC = 60.0f;
+  static constexpr int VELOCITY_MIN_SAMPLES = 15;
+  static constexpr double VELOCITY_MIN_SPAN_SEC = 840.0;
+  static constexpr double VELOCITY_WINDOW_SEC = 3600.0;
+  static constexpr int VELOCITY_MAX_SAMPLES = 64;
   static constexpr float ERV_ETA_L_DEFAULT = 0.55f;
   static constexpr float ERV_ETA_L_MIN = 0.35f;  // Enthalpy/ERV core lower bound
   static constexpr float ERV_ETA_L_MAX = 0.70f;  // Enthalpy/ERV core upper bound
@@ -430,6 +447,7 @@ class HapsicController : public PollingComponent {
   float supply_w_ = 0.0f;
   uint32_t last_valid_supply_w_time_ = 0;
 
+  float outdoor_t_ = NAN;
   float outdoor_dp_ = 0.0f;
   float outdoor_w_ = 0.0f;
   float supply_flow_ = 0.0f;
@@ -500,6 +518,19 @@ class HapsicController : public PollingComponent {
   double leak_int_steam_kg_ = 0.0;
   double leak_int_vent_kg_ = 0.0;
   double leak_int_grad_ = 0.0;
+  double leak_int_grad_wf_ = 0.0;
+  float wind_speed_mph_ = NAN;
+  float leakage_wind_factor_ = 1.0f;
+  float effective_leakage_m3_h_ = ADAPTIVE_LEAKAGE_DEFAULT_CFM / 0.5886f;
+  float effective_duty_factor_ = SUSTAINED_DUTY_FACTOR;
+  float duty_ratios_[DUTY_OBS_WINDOW_TICKS] = {};
+  int duty_ratio_head_ = 0;
+  int duty_ratio_count_ = 0;
+  int duty_idle_ticks_ = 0;
+  double vel_sample_t_[VELOCITY_MAX_SAMPLES] = {};
+  float vel_sample_dp_[VELOCITY_MAX_SAMPLES] = {};
+  int vel_sample_head_ = 0;
+  int vel_sample_count_ = 0;
 
   // Economy advisory (observe-only; never changes target)
   float economy_negative_streak_sec_ = 0.0f;
@@ -617,6 +648,7 @@ class HapsicController : public PollingComponent {
   // Outdoor
   sensor::Sensor *outdoor_temp_sensor_{nullptr};
   sensor::Sensor *outdoor_rh_sensor_{nullptr};
+  sensor::Sensor *wind_speed_sensor_{nullptr};
 
   // Tier 1: House Avg (Home Assistant)
   sensor::Sensor *house_temp_sensor_{nullptr};
@@ -708,6 +740,14 @@ class HapsicController : public PollingComponent {
   void evaluate_fsm();
   std::string classify_eco_target_reason() const;
   void update_eco_target();
+  static float calc_wind_leakage_factor(float wind_mph, float room_t_c, float outdoor_t_c);
+  float effective_leakage_m3_h() const;
+  float effective_infiltration_cfm() const;
+  float expected_steam_at_voltage(float voltage);
+  void reset_observed_duty_factor();
+  void update_observed_duty_factor();
+  void record_velocity_sample(float room_dp_c, double now_sec);
+  float calc_structure_velocity() const;
   void execute_loop_a();
   void execute_loop_b();
   void write_output();
