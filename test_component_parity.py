@@ -117,9 +117,14 @@ class ComponentParityTest(HapsicTestHarness):
                            f"{prefix}: duct_derivative")
 
         # 10. Loop A Error Direction
-        py_user_target = prod.get("process", {}).get("user_target", 0.0)
+        proc = prod.get("process", {})
+        py_active_target = (
+            proc.get("effective_target", proc.get("user_target", 0.0))
+            if proc.get("eco_target_active")
+            else proc.get("user_target", 0.0)
+        )
         py_room_dp_ = prod.get("psychrometrics", {}).get("room_dp", 0.0)
-        py_loop_a_err = py_user_target - py_room_dp_
+        py_loop_a_err = py_active_target - py_room_dp_
         cpp_loop_a_err = desk.get("loop_a", {}).get("error", 0.0)
         # Convert C++ error from C to F scale for sign comparison
         cpp_loop_a_err_f = cpp_loop_a_err * 9.0 / 5.0

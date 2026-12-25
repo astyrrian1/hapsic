@@ -131,6 +131,8 @@ CONFIG_SCHEMA = (
             cv.Required(CONF_FAULT_TEXT): cv.use_id(text_sensor.TextSensor),
             # Optional opt-in eco target shedding (default False / advisory-only)
             cv.Optional("eco_auto_target_enabled", default=False): cv.boolean,
+            # Optional pinned baseline natural infiltration (CFM); disables adaptive leakage overwrites
+            cv.Optional("natural_infiltration_cfm"): cv.positive_float,
         }
     )
 )
@@ -244,6 +246,9 @@ async def to_code(config):
     cg.add(var.set_fault_text(ts))
 
     cg.add(var.set_eco_auto_target_enabled(config["eco_auto_target_enabled"]))
+    if "natural_infiltration_cfm" in config:
+        cg.add(var.set_natural_infiltration_cfm(config["natural_infiltration_cfm"]))
+        cg.add(var.set_adaptive_leakage_pinned(True))
 
     # Opt-in Telemetry Mapping
     for t in TELEMETRY_SENSORS:

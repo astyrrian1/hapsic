@@ -111,7 +111,7 @@ def _owned_state(app):
         "fsm_state", "fault_reason", "steam_voltage", "integrator_a", "integrator_b",
         "chi_ema", "chi_instant", "boiler_curve", "boiler_curve_counts", "stasis_active",
         "stasis_timer", "boil_achieved", "zero_volt_ticks", "upward_rate_ticks",
-        "downward_rate_ticks", "room_dp_buffer", "duct_dp_buffer", "sensor_value_cache",
+        "downward_rate_ticks", "_room_dp_vel_samples", "duct_dp_buffer", "sensor_value_cache",
     )
     return {field: copy.deepcopy(getattr(app, field)) for field in fields}
 

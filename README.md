@@ -42,8 +42,8 @@ Personal production dashboards should live in your own Home Assistant config rep
 **Dashboard entity contract:**
 - State and faults: `sensor.hapsic_fsm_state`, `sensor.hapsic_duct_recovery`, `sensor.hapsic_fault_reason`, `sensor.hapsic_boil_status`
 - User inputs/storage: `input_number.target_dew_point`, `input_number.humidifier_max_capacity`, `input_number.hapsic_chi_ema`, `input_text.hapsic_boiler_curve`
-- Physics and control: `sensor.hapsic_steam_voltage`, `sensor.hapsic_steam_mass`, `sensor.hapsic_ventilation_loss`, `sensor.hapsic_net_flux`, `sensor.hapsic_structure_velocity`, `sensor.hapsic_room_deficit`, `sensor.hapsic_target_duct_dp`, `sensor.hapsic_max_achievable_dp`, `sensor.hapsic_is_target_infeasible`
-- Psychrometrics and duct safety: `sensor.hapsic_room_dew_point`, `sensor.hapsic_room_average_temp`, `sensor.hapsic_room_average_rh`, `sensor.hapsic_pre_steam_dp`, `sensor.hapsic_duct_dp`, `sensor.hapsic_cleansed_supply_temp`, `sensor.hapsic_cleansed_supply_rh`, `sensor.hapsic_cleansed_post_steam_temp`, `sensor.hapsic_cleansed_post_steam_rh`, `sensor.hapsic_supply_flow`, `sensor.hapsic_cleansed_airflow`, `binary_sensor.hapsic_shelly_offline`, `binary_sensor.hapsic_duct_temp_fallback_active`
+- Physics and control: `sensor.hapsic_steam_voltage`, `sensor.hapsic_steam_mass`, `sensor.hapsic_effective_steam`, `sensor.hapsic_ventilation_loss`, `sensor.hapsic_infiltration_loss`, `sensor.hapsic_net_flux`, `sensor.hapsic_structure_velocity`, `sensor.hapsic_room_deficit`, `sensor.hapsic_target_duct_dp`, `sensor.hapsic_effective_target_dp`, `sensor.hapsic_max_achievable_dp`, `sensor.hapsic_is_target_infeasible`, `binary_sensor.hapsic_eco_target_active`
+- Psychrometrics and duct safety: `sensor.hapsic_room_dew_point`, `sensor.hapsic_room_average_temp`, `sensor.hapsic_room_average_rh`, `sensor.hapsic_pre_steam_dp`, `sensor.hapsic_duct_dp`, `sensor.hapsic_outdoor_dp`, `sensor.hapsic_cleansed_supply_temp`, `sensor.hapsic_cleansed_supply_rh`, `sensor.hapsic_cleansed_post_steam_temp`, `sensor.hapsic_cleansed_post_steam_rh`, `sensor.hapsic_supply_flow`, `sensor.hapsic_cleansed_airflow`, `binary_sensor.hapsic_shelly_offline`, `binary_sensor.hapsic_duct_temp_fallback_active`
 - Health: `sensor.hapsic_chi_instant`, `sensor.hapsic_health_measured_steam`, `sensor.hapsic_health_production_efficiency`
 - Economy advisory: `binary_sensor.hapsic_economy_advisory_active`, `binary_sensor.hapsic_economy_advisory_severe`, `binary_sensor.hapsic_economy_steaming_active`, `binary_sensor.hapsic_passive_import_candidate`, `sensor.hapsic_economy_advisory_reason`, `sensor.hapsic_economy_negative_net_streak`, `sensor.hapsic_economy_severe_net_streak`, `sensor.hapsic_economy_suggested_target_delta`, `sensor.hapsic_passive_import_lbs_hr`, `sensor.hapsic_passive_export_lbs_hr`, `sensor.hapsic_economy_advisory_time_7d`, `sensor.hapsic_economy_advisory_count_7d`, `sensor.hapsic_economy_severe_time_7d`, `sensor.hapsic_economy_steaming_time_7d`
 
@@ -74,7 +74,7 @@ The native firmware compiled by ESPHome:
 - Evaluates the mass balance (translating Target Dewpoint into sensible Grams of Steam per Kg of Air).
 - Utilizes a complex Finite State Machine (FSM) governing anti-short-cycling, proportional bounding, safety relay triggers, and graceful 30-minute sensor-failure fallback mechanics.
 
-### 2. The Python Digital Twin (`apps/hapsic_controller/hapsic_controller.py`)
+### 2. The Python Digital Twin (`apps/hapsic-controller/hapsic_controller.py`)
 A mathematically identical, 1:1 replica of the C++ thermodynamic engine and FSM, executed entirely natively in Python.
 - Instead of taking 20 minutes to flash a microcontroller to test a new proportional threshold, DevOps/engineers can run weeks of simulated time through the Python twin in **milliseconds**.
 

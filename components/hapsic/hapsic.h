@@ -1,5 +1,5 @@
 // =============================================================================
-// HAPSIC 2.2 Gold Master — C++ Soft-PLC Physics Engine
+// HAPSIC v2.19.1 — C++ Soft-PLC Physics Engine
 // Target: M5Stack StamPLC (ESP32-S3) | ESPHome 2026.x External Component
 //
 // Header: class declarations, data structures, constants
@@ -221,6 +221,13 @@ class HapsicController : public PollingComponent {
   void set_fan_high_enabled(bool enabled) { fan_high_enabled_ = enabled; }
   void set_fan_high_m3h(float flow_m3h) { fan_high_m3h_ = flow_m3h; }
   void set_eco_auto_target_enabled(bool enabled) { eco_auto_target_enabled_ = enabled; }
+  void set_adaptive_leakage_pinned(bool pinned) { adaptive_leakage_pinned_ = pinned; }
+  void set_natural_infiltration_cfm(float cfm) {
+    if (std::isfinite(cfm) && cfm > 0.0f) {
+      natural_infiltration_cfm_ = cfm;
+      effective_leakage_m3_h_ = cfm / 0.5886f;
+    }
+  }
 
   // Text sensors for HA visibility
   void set_fsm_text(text_sensor::TextSensor *s) { fsm_text_ = s; }
@@ -288,8 +295,10 @@ class HapsicController : public PollingComponent {
   static constexpr float MAX_DUCT_DP = 15.56f;  // 60F in C
   static constexpr float MIN_DUCT_DP = -1.11f;  // 30F in C
   static constexpr float SLEW_RATE = 0.5f;
-  static constexpr float SOLENOID_MIN = 3.5f;  // v2.3.1 hardware constraint
-  static constexpr float DEADBAND = 0.83f;     // 1.5F in C
+  static constexpr float SOLENOID_MIN = 3.5f;      // v2.3.1 hardware constraint
+  static constexpr float DEADBAND = 1.5f / 1.8f;   // Exact 1.5F in C
+  static constexpr int DUCT_DP_HISTORY_LEN = 13;   // 13 samples = 12 intervals (60s delta)
+  static constexpr int STASIS_DURATION_SEC = 900;  // 15 min = 180 ticks * 5s
   static constexpr float TURBO_STEAM_THRESH = 9.5f;
   static constexpr float TURBO_RH_THRESH = 82.0f;
   static constexpr float TURBO_DEFICIT_THRESH = 1.67f;  // 3.0F in C
@@ -303,7 +312,7 @@ class HapsicController : public PollingComponent {
   static constexpr uint32_t SENSOR_LOSS_GRACE_MS = 60000;
   static constexpr int BOILING_MIN_TICKS = 120;
   static constexpr float BOILING_MIN_VOLTAGE = 1.0f;
-  static constexpr float DEFAULT_TARGET_DP = 4.4f;        // 40F in C default
+  static constexpr float DEFAULT_TARGET_DP = 4.44f;       // 40.0F in C default
   static constexpr float DEFAULT_MAX_CAPACITY = 2.0911f;  // 4.61 lbs/hr in kg/hr
   static constexpr int NVS_PERSIST_TICKS = 60;
   static constexpr float ADAPTIVE_LEAKAGE_DEFAULT_CFM = 30.0f;
@@ -342,6 +351,9 @@ class HapsicController : public PollingComponent {
   static constexpr int DUTY_OBS_WINDOW_TICKS = 720;
   static constexpr float DUTY_OBS_MIN_FACTOR = 0.65f;
   static constexpr int DUTY_IDLE_RESET_TICKS = 180;
+  static constexpr int DUTY_REHEAT_PAUSE_TICKS = 12;
+  static constexpr float DUTY_REHEAT_SETTLE_SEC = 180.0f;
+  static constexpr int FAN_HANDBACK_MAX_RETRIES = 12;
   static constexpr float WIND_STACK_CS = 0.0299f;
   static constexpr float WIND_STACK_CW = 0.0086f;
   static constexpr float WIND_STACK_REF_DT_F = 25.0f;
@@ -369,8 +381,8 @@ class HapsicController : public PollingComponent {
   uint32_t last_tick_ms_ = 0;
   uint32_t last_ha_update_ms_ = 0;
 
-  // Duct DP History for derivative (60s = 12 ticks)
-  float duct_dp_history_[12] = {0.0f};
+  // Duct DP History for derivative (60s = 12 intervals across 13 samples)
+  float duct_dp_history_[DUCT_DP_HISTORY_LEN] = {0.0f};
   int history_idx_ = 0;
   bool history_filled_ = false;
 
@@ -412,10 +424,12 @@ class HapsicController : public PollingComponent {
   int upward_rate_ticks_ = 0;
   int downward_rate_ticks_ = 0;
 
+#if defined(DESK_MODE) || defined(LEGACY_BASELINE)
   // Shadow Integrator (Mode C — Desk Mode only)
   float shadow_prod_voltage_ = -1.0f;
   bool shadow_mode_active_ = false;
   uint32_t shadow_last_update_ms_ = 0;
+#endif
 
   // Physical Metrics & Limiters
   float duct_derivative_ = 0.0f;
@@ -428,7 +442,7 @@ class HapsicController : public PollingComponent {
   float fan_voltage_ = 0.0f;
   float integrator_a_ = 0.0f;
   float integrator_b_ = 0.0f;
-  float target_duct_dp_ = 4.4f;  // Default 40F
+  float target_duct_dp_ = DEFAULT_TARGET_DP;  // Default 40.0F (4.44C)
 
   // =========================================================================
   // PSYCHROMETRIC INTERNAL STATE TRACKING & TIMEOUTS
@@ -472,8 +486,10 @@ class HapsicController : public PollingComponent {
 
   // Cached HA values (survive disconnect)
   float cached_target_dp_ = DEFAULT_TARGET_DP;
+#ifdef LEGACY_BASELINE
   float cached_extract_temp_ = NAN;
   float cached_extract_rh_ = NAN;
+#endif
 
   // Short raw-sensor debounce cache for transient HA/CAN dropouts.
   SensorLossCache duct_temp_cache_;
@@ -519,6 +535,7 @@ class HapsicController : public PollingComponent {
   double leak_int_vent_kg_ = 0.0;
   double leak_int_grad_ = 0.0;
   double leak_int_grad_wf_ = 0.0;
+  bool adaptive_leakage_pinned_ = false;
   float wind_speed_mph_ = NAN;
   float leakage_wind_factor_ = 1.0f;
   float effective_leakage_m3_h_ = ADAPTIVE_LEAKAGE_DEFAULT_CFM / 0.5886f;
@@ -527,6 +544,9 @@ class HapsicController : public PollingComponent {
   int duty_ratio_head_ = 0;
   int duty_ratio_count_ = 0;
   int duty_idle_ticks_ = 0;
+  float duty_last_volts_ = 0.0f;
+  int duty_zero_ticks_ = 0;
+  float duty_reheat_settle_sec_ = 0.0f;
   double vel_sample_t_[VELOCITY_MAX_SAMPLES] = {};
   float vel_sample_dp_[VELOCITY_MAX_SAMPLES] = {};
   int vel_sample_head_ = 0;
@@ -569,6 +589,8 @@ class HapsicController : public PollingComponent {
 
   // Adaptive anti-cycling state (matches Python Digital Twin)
   bool ever_fired_ = false;
+  bool boot_steaming_checked_ = false;
+  bool warm_boot_pending_ = false;
   float last_raw_duct_rh_ = NAN;
   float refill_peak_rh_ = NAN;
   int refill_freeze_ticks_ = 0;
@@ -603,6 +625,7 @@ class HapsicController : public PollingComponent {
   float fan_low_cap_lb_h_ = 0.0f;
   float fan_medium_cap_lb_h_ = 0.0f;
   bool fan_optimizer_owned_high_ = false;
+  int fan_handback_retry_ticks_ = 0;
   std::string fan_optimizer_pre_high_speed_ = "Medium";
   std::function<void(const char *)> fan_speed_callback_;
   float get_min_fire_steam_rate() const;
@@ -751,6 +774,7 @@ class HapsicController : public PollingComponent {
   float calc_structure_velocity() const;
   void execute_loop_a();
   void execute_loop_b();
+  float effective_loop_b_target_dp() const;
   void write_output();
   void run_diagnostics();
   void reset_adaptive_leakage_window();

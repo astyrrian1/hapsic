@@ -528,7 +528,7 @@ class Observer {
     }
     update_ready();
   }
-  std::string json(double utc) {
+  std::string json(double utc, const std::string &forecast_json_str = "") {
     refresh(utc);
     std::ostringstream s;
     s << std::setprecision(16) << "{\"schema_version\":1,\"observed_at\":";
@@ -551,8 +551,10 @@ class Observer {
               ? "valid"
               : "provisional")
       << "\"},\"qualification\":{\"stable\":" << (std::strcmp(reason, "QUALIFIED") == 0 ? "true" : "false")
-      << ",\"reason\":\"" << reason << "\",\"qualified_seconds\":" << qualified_seconds << ",\"cycle_id\":" << cycle
-      << "},\"calibration\":{\"status\":\""
+      << ",\"reason\":\"" << reason << "\",\"qualified_seconds\":" << qualified_seconds << ",\"cycle_id\":" << cycle;
+    if (!forecast_json_str.empty())
+      s << ",\"forecast\":" << forecast_json_str;
+    s << "},\"calibration\":{\"status\":\""
       << (!reference_id    ? "uncalibrated"
           : baseline.known ? "valid"
                            : "provisional")
