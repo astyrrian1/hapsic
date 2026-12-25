@@ -368,6 +368,12 @@ def test_python_and_cpp_native_wind_duty_velocity_parity(tmp_path):
         c_duty._last_measured_steam = 0.1 if in_refill else 4.8
         c_duty._update_observed_duty_factor()
     assert c_duty.effective_duty_factor == pytest.approx(cpp["duty_refill"], abs=1e-4)
+    # Interlock fault must immediately reset duty observer in both C++ and Python
+    c_duty.trigger_fault("Zero Flow")
+    assert c_duty.effective_duty_factor == pytest.approx(0.90, abs=1e-4)
+    assert len(c_duty._duty_ratios) == 0
+    assert cpp["duty_after_interlock_fault"] == pytest.approx(0.90, abs=1e-4)
+    assert cpp["duty_count_after_fault"] == 0
 
     c_step = _make_controller(tmp_path / "step_par")
     c_step.fsm_state = "ACTIVE_CRUISE"

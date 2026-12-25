@@ -43,6 +43,12 @@ int main() {
   }
   float duty_refill = c_duty.effective_duty_factor_;
 
+  // Interlock fault (Zero Flow) must reset duty observer immediately even when update() returns early!
+  c_duty.supply_flow_ = 0.0f;
+  c_duty.execute_interlocks();
+  float duty_after_interlock_fault = c_duty.effective_duty_factor_;
+  int duty_count_after_fault = c_duty.duty_ratio_count_;
+
   // Legitimate voltage step-down (8.5V -> 4.5V at smooth 2.6 lb/h) must stay at 0.90!
   HapsicController c_step;
   c_step.fsm_state_ = HapsicController::ACTIVE_CRUISE;
@@ -62,7 +68,10 @@ int main() {
     c_step.update_observed_duty_factor();
   }
   float duty_stepdown = c_step.effective_duty_factor_;
-  std::printf("\"duty_refill\":%.6f,\"duty_stepdown\":%.6f,", duty_refill, duty_stepdown);
+  std::printf(
+      "\"duty_refill\":%.6f,\"duty_after_interlock_fault\":%.6f,\"duty_count_after_fault\":%d,"
+      "\"duty_stepdown\":%.6f,",
+      duty_refill, duty_after_interlock_fault, duty_count_after_fault, duty_stepdown);
 
   // 3. Timestamped 60-minute OLS structure velocity (cold start, refill ripple, and 20-min outage gap)
   HapsicController c_vel;

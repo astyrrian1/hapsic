@@ -259,7 +259,6 @@ void HapsicController::update() {
     steam_voltage_ = 0.0f;
     if (fsm_state_ != INITIALIZING) {
       trigger_fault(pending_sensor_fault_reason_);
-      reset_observed_duty_factor();
     }
     apply_recovery(false);
     write_output();
@@ -705,6 +704,7 @@ bool HapsicController::execute_interlocks() {
       ESP_LOGE("hapsic", "MAINTENANCE LOCKOUT: Clogged filter > 4 hours");
       fsm_state_ = MAINTENANCE_LOCKOUT;
       fault_reason_ = "Clogged Filter";
+      reset_observed_duty_factor();
       force_safe_outputs();
       return true;
     }
@@ -729,6 +729,7 @@ bool HapsicController::execute_interlocks() {
 
 void HapsicController::trigger_fault(const std::string &reason) {
   reset_adaptive_leakage_window();
+  reset_observed_duty_factor();
   release_owned_high("FAULT_HANDBACK");
   force_safe_outputs();
   if (fsm_state_ != FAULT && fsm_state_ != MAINTENANCE_LOCKOUT) {

@@ -3443,6 +3443,7 @@ class HapsicController(hass.Hass):
         self.upward_rate_ticks = 0
         self.downward_rate_ticks = 0
         self.request_output_off()
+        self._reset_observed_duty_factor()
         self._release_owned_high("FAULT_HANDBACK")
         if hasattr(self, "recovery"):
             self._apply_recovery(False)

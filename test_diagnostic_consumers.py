@@ -152,3 +152,13 @@ def test_mission_control_forecast_eco_target_labels():
     assert "**0.75 lb/h** short of goal" in rendered_approach
     assert "None" not in rendered_approach and "nan" not in rendered_approach
 
+    # Case 4: When eco target is active, shortfall must be labeled "eco target", never "goal"
+    approaching_eco = {
+        **approaching,
+        "target_mode": "eco", "target_dp_f": 47.7, "goal_dp_f": 52.0,
+        "target_shortfall_kg_h": 0.05, "required_kg_h": 1.85, "goal_required_kg_h": 2.49,
+    }
+    rendered_eco_approach = template.render(states=lambda _: "QUALIFIED", state_attr=lambda *_: approaching_eco)
+    assert "**0.11 lb/h** short of eco target" in rendered_eco_approach
+    assert "short of goal" not in rendered_eco_approach
+
