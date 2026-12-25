@@ -3,6 +3,13 @@
 All notable changes to the HAPSIC Controller are documented here.
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## [v2.18.3] — 2026-12-24
+
+### Restart-resilient warm resume & ignition fan-downshift guard (Python + ESPHome parity)
+
+- **Warm-canister reload detection (`_duct_is_already_steaming` / `duct_is_already_steaming`, Python + C++):** When a fresh reload (`ever_fired == False`, `boil_achieved == False`, `prev_voltage == 0.0`) sees `>= 1.0 lb/h` of live steam already in the duct at `>= 45%` RH (and not on synthetic fallback duct temperature), HAPSIC skips the cold `9.5 V` Phase 1 preheat blast and resumes gently at `3.5 V` min-fire (`boil_achieved = True`, bumpless PID seed), priming the 30-minute boiler-curve step-down settle gate so transient reload flow never poisons `boiler_curve[0]`. If Safety Ceiling or Startup Screen clamps `next_voltage < 3.5 V`, boil state rolls back cleanly so a wet reload never causes a spurious 5-minute `ASCT_LOCKOUT`.
+- **Ignition & rising-plume fan-downshift guard (`HOLD_MED_FOR_IGNITION` / `HOLD_MED_RISING_PLUME`, Python + C++):** Blocks `Medium → Low` (and caps `High → Medium`) fan downshifts while `stasis_active`, during a `120s` (`24`-tick) post-shatter / warm-restart settle window (rebased across `STANDBY → ACTIVE_CRUISE`), or whenever firing (`>= 3.5 V`) with a rising duct plume (`dDP/dt >= 1.0 °F/min` = `0.556 °C/min`), preventing HA/AppDaemon reloads from shrinking airflow into a hot canister and triggering `9.5 V → 3.5 V → 0.0 V` bounces.
+
 ## [v2.18.2] — 2026-12-24
 
 ### Fix eco-target positive-feedback dryout spiral, exogenous coupled-ERV feasibility & opt-in eco shedding (Python + ESPHome parity)

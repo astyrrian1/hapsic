@@ -426,6 +426,131 @@ int main() {
   la.execute_loop_a();
   assert(la.integrator_a_ > 0.5f);
 
+  // 14. Warm restart resumes cleanly at 3.5 V when duct already carries >=0.75 lb/h live steam at >=45% RH
+  HapsicController wr;
+  wr.boiler_curve_[0] = 2.64f;
+  wr.boiler_curve_[1] = 3.60f;
+  wr.boiler_curve_[2] = 4.15f;
+  wr.boiler_curve_[3] = 4.77f;
+  for (int i = 0; i < 4; ++i)
+    wr.boiler_curve_counts_[i] = 1000;
+  wr.fsm_state_ = HapsicController::ACTIVE_CRUISE;
+  wr.boil_achieved_ = false;
+  wr.ever_fired_ = false;
+  wr.stasis_active_ = false;
+  wr.steam_voltage_ = 0.0f;
+  wr.supply_flow_ = 355.0f;
+  wr.supply_t_ = (62.6f - 32.0f) / 1.8f;
+  wr.supply_w_ = MagnusTetens::calculate(wr.supply_t_, 32.0f, wr.P_ATM).mixing_ratio_g_kg;
+  wr.ema_duct_temp_ = (64.0f - 32.0f) / 1.8f;
+  wr.duct_rh_ = 60.6f;
+  wr.raw_duct_rh_ = 60.6f;
+  auto wr_duct = MagnusTetens::calculate(wr.ema_duct_temp_, wr.duct_rh_, wr.P_ATM);
+  wr.duct_dp_ = wr_duct.dew_point_c;
+  wr.duct_w_ = wr_duct.mixing_ratio_g_kg;
+  wr.target_duct_dp_ = (58.0f - 32.0f) / 1.8f;
+  wr.dt_ = 5.0f;
+  wr.execute_loop_b();
+  assert(std::abs(wr.steam_voltage_ - 3.5f) < 1e-4f);
+  assert(wr.boil_achieved_);
+  assert(!wr.stasis_active_);
+  assert(wr.fan_ignition_settle_until_ticks_ > 0);
+  // Warm restart primes boiler-curve step-down settle gate so Tick 1 diagnostics cannot poison bin 0
+  wr.run_diagnostics();
+  assert(wr.boiler_curve_counts_[0] == 1000);
+  assert(std::abs(wr.boiler_curve_[0] - 2.64f) < 1e-4f);
+
+  // Fallback duct temp (70 F synthetic) must NOT false-trigger warm restart
+  HapsicController fb;
+  fb.boiler_curve_[0] = 2.64f;
+  fb.boiler_curve_[1] = 3.60f;
+  fb.boiler_curve_[2] = 4.15f;
+  fb.boiler_curve_[3] = 4.77f;
+  for (int i = 0; i < 4; ++i)
+    fb.boiler_curve_counts_[i] = 1000;
+  fb.fsm_state_ = HapsicController::ACTIVE_CRUISE;
+  fb.boil_achieved_ = false;
+  fb.ever_fired_ = false;
+  fb.steam_voltage_ = 0.0f;
+  fb.supply_flow_ = 355.0f;
+  fb.supply_t_ = (58.0f - 32.0f) / 1.8f;
+  fb.supply_w_ = MagnusTetens::calculate(fb.supply_t_, 48.0f, fb.P_ATM).mixing_ratio_g_kg;
+  fb.ema_duct_temp_ = (70.0f - 32.0f) / 1.8f;
+  fb.duct_temp_fallback_active_ = true;
+  fb.duct_rh_ = 48.0f;
+  fb.raw_duct_rh_ = 48.0f;
+  auto fb_duct = MagnusTetens::calculate(fb.ema_duct_temp_, fb.duct_rh_, fb.P_ATM);
+  fb.duct_dp_ = fb_duct.dew_point_c;
+  fb.duct_w_ = fb_duct.mixing_ratio_g_kg;
+  fb.target_duct_dp_ = (58.0f - 32.0f) / 1.8f;
+  fb.dt_ = 5.0f;
+  fb.execute_loop_b();
+  assert(fb.stasis_active_);
+  assert(!fb.boil_achieved_);
+
+  // Wet reload (duct_rh=86%, ceiling=3.1V -> 0.0V) rolls back boil_achieved_ so Tick 2 does NOT hit ASCT
+  HapsicController wet;
+  wet.boiler_curve_[0] = 2.64f;
+  wet.boiler_curve_[1] = 3.60f;
+  wet.boiler_curve_[2] = 4.15f;
+  wet.boiler_curve_[3] = 4.77f;
+  for (int i = 0; i < 4; ++i)
+    wet.boiler_curve_counts_[i] = 1000;
+  wet.fsm_state_ = HapsicController::ACTIVE_CRUISE;
+  wet.boil_achieved_ = false;
+  wet.ever_fired_ = false;
+  wet.steam_voltage_ = 0.0f;
+  wet.supply_flow_ = 355.0f;
+  wet.supply_t_ = (62.6f - 32.0f) / 1.8f;
+  wet.supply_w_ = MagnusTetens::calculate(wet.supply_t_, 32.0f, wet.P_ATM).mixing_ratio_g_kg;
+  wet.ema_duct_temp_ = (64.0f - 32.0f) / 1.8f;
+  wet.duct_rh_ = 86.0f;
+  wet.raw_duct_rh_ = 86.0f;
+  auto wet_duct = MagnusTetens::calculate(wet.ema_duct_temp_, wet.duct_rh_, wet.P_ATM);
+  wet.duct_dp_ = wet_duct.dew_point_c;
+  wet.duct_w_ = wet_duct.mixing_ratio_g_kg;
+  wet.target_duct_dp_ = (58.0f - 32.0f) / 1.8f;
+  wet.dt_ = 5.0f;
+  wet.execute_loop_b();
+  assert(std::abs(wet.steam_voltage_) < 1e-4f);
+  assert(!wet.boil_achieved_);
+  assert(wet.fan_ignition_settle_until_ticks_ == -1);
+  wet.duct_rh_ = 70.0f;
+  wet.raw_duct_rh_ = 70.0f;
+  auto wet2 = MagnusTetens::calculate(wet.ema_duct_temp_, wet.duct_rh_, wet.P_ATM);
+  wet.duct_dp_ = wet2.dew_point_c;
+  wet.duct_w_ = wet2.mixing_ratio_g_kg;
+  wet.execute_loop_b();
+  assert(std::abs(wet.steam_voltage_ - 3.5f) < 1e-4f);
+  assert(wet.boil_achieved_);
+
+  // Genuinely cold start (duct_rh=31%, duct_w ≈ supply_w) still enters stasis preheat at 9.5 V
+  HapsicController cs;
+  cs.boiler_curve_[0] = 2.64f;
+  cs.boiler_curve_[1] = 3.60f;
+  cs.boiler_curve_[2] = 4.15f;
+  cs.boiler_curve_[3] = 4.77f;
+  for (int i = 0; i < 4; ++i)
+    cs.boiler_curve_counts_[i] = 1000;
+  cs.fsm_state_ = HapsicController::ACTIVE_CRUISE;
+  cs.boil_achieved_ = false;
+  cs.ever_fired_ = false;
+  cs.steam_voltage_ = 0.0f;
+  cs.supply_flow_ = 450.0f;
+  cs.supply_t_ = (68.0f - 32.0f) / 1.8f;
+  cs.supply_w_ = MagnusTetens::calculate(cs.supply_t_, 30.0f, cs.P_ATM).mixing_ratio_g_kg;
+  cs.ema_duct_temp_ = cs.supply_t_;
+  cs.duct_rh_ = 31.0f;
+  cs.raw_duct_rh_ = 31.0f;
+  auto cs_duct = MagnusTetens::calculate(cs.ema_duct_temp_, cs.duct_rh_, cs.P_ATM);
+  cs.duct_dp_ = cs_duct.dew_point_c;
+  cs.duct_w_ = cs_duct.mixing_ratio_g_kg;
+  cs.target_duct_dp_ = (58.0f - 32.0f) / 1.8f;
+  cs.dt_ = 5.0f;
+  cs.execute_loop_b();
+  assert(cs.stasis_active_);
+  assert(std::abs(cs.steam_voltage_ - 9.5f) < 1e-4f);
+
   std::cout << "PARITY_OK\n";
   return 0;
 }

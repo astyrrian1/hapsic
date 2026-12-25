@@ -543,6 +543,61 @@ def test_respects_external_high_and_purge_and_high_downshift_guards(tmp_path):
     assert choice3 == "Medium"
 
 
+def test_blocks_medium_to_low_during_ignition_stasis_and_rising_plume(tmp_path):
+    """Reproduces Dec 24 16:05 HA restart bounce: never downshift Medium -> Low during ignition or surging plume."""
+    # 1. Active preheat/stasis (e.g. 9.5 V cold ignition): hold Medium until boil settles.
+    app = make_app(tmp_path)
+    app.supply_t = 66.0
+    app.supply_rh = 35.0
+    app.duct_ema_t = 68.0
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+    app.stasis_active = True
+    app.boil_achieved = False
+    app.steam_voltage = 9.5
+    app.duct_rh = 60.0
+    app._run_fan_optimizer()
+    assert not [kw for svc, kw in app.calls if svc == "select/select_option"]
+    assert app.fan_optimizer_reason == "HOLD_MED_FOR_IGNITION"
+
+    # 2. Rising plume (dDP/dt >= 1.0 F/min) at ANY active firing voltage (>= 3.5 V) -> hold Medium!
+    app.stasis_active = False
+    app.boil_achieved = True
+    app.steam_voltage = 3.5
+    app.duct_derivative = 1.5
+    app._run_fan_optimizer()
+    assert not [kw for svc, kw in app.calls if svc == "select/select_option"]
+    assert app.fan_optimizer_reason == "HOLD_MED_RISING_PLUME"
+
+    # 2b. Post-ignition settle window holds Medium even if derivative momentarily dips < 1.0 F/min.
+    app.duct_derivative = 0.3
+    app.fan_ignition_settle_until_ticks = app.tick_counter + 10
+    app._run_fan_optimizer()
+    assert not [kw for svc, kw in app.calls if svc == "select/select_option"]
+    assert app.fan_optimizer_reason == "HOLD_MED_FOR_IGNITION"
+
+    # 3. Once ignition settle expires and plume settles (dDP/dt < 1.0 F/min) -> Low downshift is permitted.
+    app.fan_ignition_settle_until_ticks = -1
+    app._run_fan_optimizer()
+    assert [kw["option"] for svc, kw in app.calls if svc == "select/select_option"] == ["Low"]
+
+    # 4. Owned High stepping down during stasis_active must stop at Medium, never plunge straight to Low.
+    app_hi = make_app(
+        tmp_path,
+        states_override={"sensor.zehnder_comfoair_q_a4cb9c_fan_level": "High"},
+    )
+    app_hi.fan_optimizer_owned_high = True
+    app_hi.supply_flow = 547.0
+    app_hi.supply_t = 66.0
+    app_hi.supply_rh = 35.0
+    app_hi.duct_ema_t = 68.0
+    _, app_hi.supply_w = app_hi.calc_psychrometrics(app_hi.supply_t, app_hi.supply_rh)
+    app_hi.stasis_active = True
+    app_hi.steam_voltage = 9.5
+    app_hi.duct_rh = 55.0
+    app_hi._run_fan_optimizer()
+    assert [kw["option"] for svc, kw in app_hi.calls if svc == "select/select_option"] == ["Medium"]
+
+
 def test_python_and_native_cpp_fan_optimizer_parity(tmp_path):
     binary = tmp_path / "fan-optimizer-native"
     subprocess.run(

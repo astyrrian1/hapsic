@@ -905,6 +905,8 @@ void HapsicController::evaluate_fsm() {
         fan_optimizer_last_switch_ticks_ = new_tick - elapsed;
         const int rem = fan_low_lockout_until_ticks_ - old_tick;
         fan_low_lockout_until_ticks_ = (rem > 0) ? (new_tick + rem) : -1;
+        const int rem_ign = fan_ignition_settle_until_ticks_ - old_tick;
+        fan_ignition_settle_until_ticks_ = (rem_ign > 0) ? (new_tick + rem_ign) : -1;
       }
       break;
 
@@ -1066,6 +1068,18 @@ bool HapsicController::startup_plume_saturates_at(float flow_m3h) const {
 
 bool HapsicController::startup_plume_saturates() const {
   return startup_plume_saturates_at(supply_flow_);
+}
+
+bool HapsicController::duct_is_already_steaming() const {
+  if (duct_temp_fallback_active_)
+    return false;
+  if (!std::isfinite(supply_flow_) || supply_flow_ < 20.0f || !std::isfinite(duct_w_) || !std::isfinite(supply_w_) ||
+      !std::isfinite(duct_rh_) || duct_rh_ < WARM_RESTART_MIN_DUCT_RH || duct_w_ <= supply_w_) {
+    return false;
+  }
+  const double live_lb_h =
+      (1.041 / 0.45359237) * static_cast<double>(supply_flow_) * static_cast<double>(duct_w_ - supply_w_) / 1000.0;
+  return live_lb_h >= static_cast<double>(WARM_RESTART_STEAM_LB_H);
 }
 
 float HapsicController::stasis_ignition_voltage() {
@@ -1264,8 +1278,13 @@ void HapsicController::run_fan_optimizer() {
       return "HOLD_MED_FOR_START";
     if (static_cast<int>(tick_counter_) < fan_low_lockout_until_ticks_)
       return "LOW_BRAKE_COOLDOWN";
+    if (stasis_active_ || static_cast<int>(tick_counter_) < fan_ignition_settle_until_ticks_)
+      return "HOLD_MED_FOR_IGNITION";
     if (steam_voltage_ >= SOLENOID_MIN && std::isfinite(effective_rh) && effective_rh >= 78.0f)
       return "HOLD_MED_HIGH_RH";
+    if (steam_voltage_ >= SOLENOID_MIN && std::isfinite(duct_derivative_) &&
+        duct_derivative_ >= LOW_DOWNSHIFT_MAX_DUCT_DERIV_C)
+      return "HOLD_MED_RISING_PLUME";
     if (steam_voltage_ > 0.0f && steam_voltage_ <= SOLENOID_MIN && boil_achieved_ && std::isfinite(duct_w_) &&
         std::isfinite(supply_w_) && std::isfinite(supply_flow_) && duct_w_ > supply_w_) {
       const double live_lb_h =
@@ -1475,6 +1494,8 @@ void HapsicController::execute_loop_b() {
 
   float next_voltage = prev_voltage;
   bool shattered_this_tick = false;
+  bool warm_restarted_this_tick = false;
+  const bool pre_boil = boil_achieved_;
   bool anti_short_cycle_active = false;
   active_limit_ = "NONE";
 
@@ -1485,12 +1506,29 @@ void HapsicController::execute_loop_b() {
       next_voltage = 0.0f;
       active_limit_ = "ASCT_LOCKOUT";
     } else if (!boil_achieved_) {
-      stasis_voltage_ = stasis_ignition_voltage();
-      next_voltage = stasis_voltage_;
-      stasis_active_ = true;
-      stasis_timer_sec_ = 180;
-      upward_rate_ticks_ = 0;
-      downward_rate_ticks_ = 0;
+      if (!ever_fired_ && duct_is_already_steaming()) {
+        next_voltage = SOLENOID_MIN;
+        stasis_active_ = false;
+        stasis_timer_sec_ = 0;
+        boil_achieved_ = true;
+        shattered_this_tick = true;
+        warm_restarted_this_tick = true;
+        integrator_b_ = std::max(0.0f, (SOLENOID_MIN - v_ff_ - p_term) / KI_B);
+        upward_rate_ticks_ = 0;
+        downward_rate_ticks_ = 0;
+        curve_last_bin_ = 0;
+        curve_bin_dwell_sec_ = 0.0f;
+        curve_settle_required_sec_ = BOILER_CURVE_STEP_DOWN_SETTLE_SEC;
+        fan_ignition_settle_until_ticks_ = static_cast<int>(tick_counter_) + IGNITION_FAN_SETTLE_TICKS;
+        active_limit_ = "WARM_RESTART";
+      } else {
+        stasis_voltage_ = stasis_ignition_voltage();
+        next_voltage = stasis_voltage_;
+        stasis_active_ = true;
+        stasis_timer_sec_ = 180;
+        upward_rate_ticks_ = 0;
+        downward_rate_ticks_ = 0;
+      }
     } else if (zero_volt_ticks_ >= 60) {
       next_voltage = 3.5f;  // Min-Fire Bypass
       upward_rate_ticks_ = 0;
@@ -1514,6 +1552,7 @@ void HapsicController::execute_loop_b() {
       boil_achieved_ = true;
       shattered_this_tick = true;
       next_voltage = stasis_voltage_;
+      fan_ignition_settle_until_ticks_ = static_cast<int>(tick_counter_) + IGNITION_FAN_SETTLE_TICKS;
       active_limit_ = "STASIS_SHATTER";
     } else {
       active_limit_ = "STASIS_LOCK";
@@ -1618,6 +1657,16 @@ void HapsicController::execute_loop_b() {
     }
   }
   startup_screen_blocked_ = startup_screen_blocked;
+
+  if (warm_restarted_this_tick && next_voltage < SOLENOID_MIN) {
+    boil_achieved_ = pre_boil;
+    shattered_this_tick = false;
+    integrator_b_ = pre_integrator_b;
+    curve_last_bin_ = -2;
+    curve_bin_dwell_sec_ = 0.0f;
+    curve_settle_required_sec_ = 0.0f;
+    fan_ignition_settle_until_ticks_ = -1;
+  }
 
   // Universal Directional Freezing Rule & Taper Integrator Rebasing
   if (anti_short_cycle_active || startup_screen_blocked || refill_freeze_active) {
