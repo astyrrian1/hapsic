@@ -25,14 +25,14 @@ AppDaemon configuration before enabling the corresponding flags. The raw Shelly
 analog RH transformation must be verified physically, not assumed from `%`.
 
 Defaults: air-stream age 120 s, pressure age 900 s, stream skew 30 s, at least three
-independent reports from each stream source in five minutes. Polling cached HA
+independent reports from each stream source in two minutes (`120 s`). Polling cached HA
 state never renews a report. `last_reported` must actually be available in the
 AppDaemon cache, or a binding must name a verified source timestamp attribute via
 `timestamp_field`. Missing provenance cannot contribute calibration or performance.
 A stable value is not evidence of a new measurement.
 
 Only completed nonoverlapping observation intervals contribute. Qualification
-requires five continuous minutes: command range <=0.2 V, flow range <=5% of mean,
+requires two continuous minutes (`120 s`): command range <=0.2 V, flow range <=5% of mean,
 least-squares upstream temperature slope <=0.2 C/min and moisture-difference slope
 <=0.1 g/kg/min. The initial qualification window is never credited retroactively.
 Every interruption resets stability. Missing history, restart or at least 60 s off
@@ -73,8 +73,8 @@ eligible. Reference lower mass must be positive to divide known uncertainty boun
 ## Scores and alerts
 
 Performance is `100 * integrated observed mass / integrated reference mass`, never
-an average of percentages. Current Delivery Performance requires a complete five
-eligible minutes and immediately becomes invalid on qualification loss. Separately
+an average of percentages. Current Delivery Performance requires a complete two
+eligible minutes (`120 s`) and immediately becomes invalid on qualification loss. Separately
 timestamped last-observed results retain their original status, including provisional.
 
 Canister Performance selects the latest two eligible high-demand hours (>=9 V)

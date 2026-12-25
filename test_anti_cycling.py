@@ -337,7 +337,7 @@ def test_refill_dip_freeze_blocks_chasing_quench_and_bounds_to_120s(tmp_path):
 
 
 def test_near_ceiling_upward_slew_and_cruise_anti_windup(tmp_path):
-    """Near >=74% RH upward slew takes 180s (36 ticks) vs 60s (<74%) and bounds integrator windup."""
+    """Fresher Loop B slew: 45s (9 ticks) <74% RH, 180s (36 ticks) in [74%, 76.5%), hold >=76.5%, 20s (4 ticks) down."""
     app = make_controller(tmp_path)
     app.boiler_curve = [2.87, 3.60, 4.15, 4.77]
     app.boiler_curve_counts = [1000, 1000, 1000, 1000]
@@ -354,16 +354,16 @@ def test_near_ceiling_upward_slew_and_cruise_anti_windup(tmp_path):
     # Tick 1 trims carried-over integrator_b near max(prev_voltage, v_ff) + 0.5
     app.execute_loop_b()
     assert app.integrator_b < 200.0
-    # 12 ticks (60s) at 75.5% RH must NOT step up yet (needs 36 ticks = 180s)
+    # 12 ticks (60s) at 75.5% RH must NOT step up yet (needs 36 ticks = 180s near ceiling to preserve 300s bin dwell)
     for _ in range(11):
         app.execute_loop_b()
     assert app.steam_voltage == pytest.approx(5.0)
-    # By 36 ticks total, steps up +0.5 V cleanly
+    # By 36 ticks (180s) total, steps up +0.5 V cleanly
     for _ in range(24):
         app.execute_loop_b()
     assert app.steam_voltage == pytest.approx(5.5)
 
-    # Below 74% RH (65%): 12 ticks (60s) still steps up +0.5 V responsively
+    # Below 74% RH (65%): 9 ticks (45s) steps up +0.5 V responsively (25% fresher than old 60s!)
     app2 = make_controller(tmp_path)
     app2.boiler_curve = [2.87, 3.60, 4.15, 4.77]
     app2.boiler_curve_counts = [1000, 1000, 1000, 1000]
@@ -376,9 +376,31 @@ def test_near_ceiling_upward_slew_and_cruise_anti_windup(tmp_path):
     app2.duct_rh = 65.0
     app2.raw_duct_rh = 65.0
     app2.duct_dp, _ = app2.calc_psychrometrics(62.0, 65.0)
-    for _ in range(12):
+    for _ in range(8):
         app2.execute_loop_b()
+    assert app2.steam_voltage == pytest.approx(5.0)
+    app2.execute_loop_b()
     assert app2.steam_voltage == pytest.approx(5.5)
+
+    # Downward modulation slew steps down -0.5 V in 4 ticks (20s vs old 30s)
+    app_dn = make_controller(tmp_path)
+    app_dn.boiler_curve = [2.87, 3.60, 4.15, 4.77]
+    app_dn.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    app_dn.boil_achieved = True
+    app_dn.ever_fired = True
+    app_dn.supply_flow = 355.0
+    app_dn.duct_ema_t = 62.0
+    app_dn.target_duct_dp = 50.0  # Lower target -> quantized_target < 6.0 V
+    app_dn.steam_voltage = 6.0
+    app_dn.integrator_b = 0.0
+    app_dn.duct_rh = 68.0
+    app_dn.raw_duct_rh = 68.0
+    app_dn.duct_dp, _ = app_dn.calc_psychrometrics(62.0, 68.0)
+    for _ in range(3):
+        app_dn.execute_loop_b()
+    assert app_dn.steam_voltage == pytest.approx(6.0)
+    app_dn.execute_loop_b()
+    assert app_dn.steam_voltage == pytest.approx(5.5)
 
     # Aged canister needing prev_voltage=6.5V (> v_ff) at 75.5% RH must NOT be starved below prev_voltage
     app3 = make_controller(tmp_path)
@@ -759,6 +781,500 @@ def test_closed_loop_warm_reload_holds_medium_protects_curve_and_ramps_smoothly(
     app.duct_derivative = 0.2
     app._run_fan_optimizer()
     assert [kw["option"] for svc, kw in calls if svc == "select/select_option"] == ["Low"]
+
+
+def test_dec25_live_post_refill_reboil_surge_eliminates_3_5v_sawtooth(tmp_path):
+    """Reproduces Dec 25 01:03:25-01:06:15 live sawtooth: +35s/+50s post-freeze ~1.08% re-boil steps
+    into 78.3-79.4% RH must trim smoothly to ~6.0-6.15 V instead of slamming to 3.5 V, while
+    a genuine >1.5%/5s surge inside grace STILL brakes immediately."""
+    app = make_controller(tmp_path / "dec25")
+    app.boiler_curve = [2.878, 3.594, 4.093, 5.119]
+    app.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    app.boil_achieved = True
+    app.ever_fired = True
+    app.supply_flow = 356.17
+    app.supply_t = 60.26
+    app.supply_rh = 42.0
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+    app.duct_ema_t = 62.9
+    app.target_duct_dp = 60.0
+    app.steam_voltage = 6.5
+    app.integrator_b = 0.0
+    app.duct_rh = 72.1
+
+    live_trace = [
+        72.10, 72.10, 72.10, 72.10,
+        67.20, 54.80, 49.90, 51.20, 58.40, 66.10,
+        71.58,  # +0s: exits refill_freeze
+        73.10, 74.60, 76.12, 76.12, 77.25, 77.25,  # +30s
+        78.33,  # +35s: +1.08% Shelly report-on-change step above 77.5%
+        78.33, 78.33,
+        79.35,  # +50s: +1.02% Shelly report-on-change step
+        79.35, 78.30, 77.40, 76.90, 76.90, 76.90,
+    ]
+    voltages = []
+    for raw_rh in live_trace:
+        app.raw_duct_rh = raw_rh
+        app.duct_rh = 0.9 * app.duct_rh + 0.1 * raw_rh
+        app.duct_dp, app.duct_w = app.calc_psychrometrics(app.duct_ema_t, app.duct_rh)
+        app.execute_loop_b()
+        voltages.append(app.steam_voltage)
+
+    # Pre-fix slammed 6.5 -> 3.9 -> 3.5 V; post-fix trims smoothly into 6.0-6.5 V without ever crashing < 5.5 V!
+    assert min(voltages) >= 5.5, f"Post-refill re-boil sawtooth crash still occurred! voltages={voltages}"
+    assert max(voltages) <= 6.5, f"Chased refill quench upward! voltages={voltages}"
+    assert voltages[-1] < 6.5, f"Expected smooth proportional trim at 79.35% RH: voltages={voltages}"
+
+    # Safety boundary: genuine fast surge (+2.5% in 5s > 1.5% quantum) INSIDE post-refill grace MUST brake to 3.5 V!
+    surge = make_controller(tmp_path / "dec25_surge")
+    surge.boiler_curve = [2.878, 3.594, 4.093, 5.119]
+    surge.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    surge.boil_achieved = True
+    surge.ever_fired = True
+    surge.supply_flow = 356.17
+    surge.supply_t = 60.26
+    surge.supply_rh = 42.0
+    _, surge.supply_w = surge.calc_psychrometrics(surge.supply_t, surge.supply_rh)
+    surge.duct_ema_t = 62.9
+    surge.target_duct_dp = 60.0
+    surge.steam_voltage = 6.5
+    surge.duct_rh = 74.0
+    for raw_rh in (74.0, 62.0, 73.0, 76.5):
+        surge.raw_duct_rh = raw_rh
+        surge.duct_rh = 0.9 * surge.duct_rh + 0.1 * raw_rh
+        surge.duct_dp, _ = surge.calc_psychrometrics(surge.duct_ema_t, surge.duct_rh)
+        surge.execute_loop_b()
+    assert surge.refill_rebound_grace_ticks > 0
+    # Sudden +2.5% jump in 5s (76.5 -> 79.0 > 1.5% quantum) -> projected 86.5% -> must brake immediately to 3.5 V!
+    surge.raw_duct_rh = 79.0
+    surge.duct_rh = 77.0
+    surge.duct_dp, _ = surge.calc_psychrometrics(surge.duct_ema_t, 77.0)
+    surge.execute_loop_b()
+    assert surge.steam_voltage == pytest.approx(3.5)
+
+
+def test_shelly_quantized_1pct_rh_step_does_not_slam_taper_voltage(tmp_path):
+    """Reproduces Dec 24 20:06 & 21:02 live Shelly 1%-deadband taper slams while preserving surge brake."""
+    app = make_controller(tmp_path)
+    app.boiler_curve = [2.88, 3.59, 4.15, 5.12]
+    app.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    app.boil_achieved = True
+    app.ever_fired = True
+    app.supply_flow = 355.5
+    app.supply_t = 61.16
+    app.supply_rh = 39.0
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+    app.duct_ema_t = 63.72
+    app.target_duct_dp = 60.0
+    app.steam_voltage = 7.5
+    app.integrator_b = 0.0
+
+    # Shelly holds 75.14% unchanged for 50s (10 ticks), then emits +1.11% deadband step to 76.25%
+    for _ in range(10):
+        app.raw_duct_rh = 75.14
+        app.duct_rh = 75.14
+        app.duct_dp, app.duct_w = app.calc_psychrometrics(app.duct_ema_t, 75.14)
+        app.execute_loop_b()
+    assert app.steam_voltage == pytest.approx(7.5)
+
+    app.raw_duct_rh = 76.25
+    app.duct_rh = 75.25
+    app.duct_dp, app.duct_w = app.calc_psychrometrics(app.duct_ema_t, 75.25)
+    app.execute_loop_b()
+    # True slope is +1.11% / 55s -> 15s projection ~76.55% (taper ~8.95V), must NOT slam 7.5V -> 5.92V!
+    assert app.steam_voltage >= 7.0, f"Quantized 1% step falsely slammed voltage to {app.steam_voltage}V"
+
+    # Safety boundary: genuine rapid +2.5% jump in 5s after a flat spell MUST still use dt=5s and taper immediately!
+    app_surge = make_controller(tmp_path)
+    app_surge.boiler_curve = [2.88, 3.59, 4.15, 5.12]
+    app_surge.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    app_surge.boil_achieved = True
+    app_surge.ever_fired = True
+    app_surge.steam_voltage = 7.5
+    for _ in range(10):
+        app_surge.raw_duct_rh = 75.0
+        app_surge.duct_rh = 75.0
+        app_surge.duct_dp, _ = app_surge.calc_psychrometrics(app_surge.duct_ema_t, 75.0)
+        app_surge.execute_loop_b()
+    app_surge.raw_duct_rh = 77.5  # +2.5% > 1.5% quantum -> genuine fast surge -> projected 85.0% -> 3.5V!
+    app_surge.duct_rh = 75.5
+    app_surge.duct_dp, _ = app_surge.calc_psychrometrics(app_surge.duct_ema_t, 75.5)
+    app_surge.execute_loop_b()
+    assert app_surge.steam_voltage == pytest.approx(3.5)
+
+
+def test_ceiling_78_cap_holds_upward_slew_at_76_5_and_trims_optimistic_vff_without_trap(tmp_path):
+    """Reproduces Dec 24 21:24-21:32 over-fill: holds >=76.5% RH, trims optimistic v_ff above 78.8%, unwinds cleanly."""
+    app = make_controller(tmp_path)
+    app.boiler_curve = [2.88, 3.59, 4.15, 5.12]
+    app.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    app.boil_achieved = True
+    app.ever_fired = True
+    app.supply_flow = 355.5
+    app.supply_t = 61.16
+    app.supply_rh = 39.0
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+    app.duct_ema_t = 63.72
+    app.target_duct_dp = 60.0  # cap_dp_78 ~56.73F -> v_ff ~8.78V (9.0V)
+    app.steam_voltage = 7.5
+    app.integrator_b = 0.0
+
+    # 1. At 76.8% RH (>=76.5% ceiling hold band), Loop B must NOT climb 7.5 -> 8.0 V even after 60 ticks!
+    app.duct_rh = 76.8
+    app.raw_duct_rh = 76.8
+    app.duct_dp, app.duct_w = app.calc_psychrometrics(app.duct_ema_t, 76.8)
+    for _ in range(60):
+        app.execute_loop_b()
+    assert app.steam_voltage == pytest.approx(7.5)
+    assert app.upward_rate_ticks == 0
+
+    # 2. Steady 79.8% RH at 5.0 V with optimistic v_ff (~5.8 V, where taper_limit = 5.7V > 5.0V cannot clamp):
+    # old +/-1.5F deadband + integrator_b>=0 left voltage stuck at 5.0V forever; new ceiling trim steps down to 4.5V!
+    trim = make_controller(tmp_path)
+    trim.boiler_curve = [2.20, 3.00, 4.15, 5.12]
+    trim.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    trim.boil_achieved = True
+    trim.ever_fired = True
+    trim.supply_flow = 355.0
+    trim.supply_t = 61.0
+    trim.supply_rh = 50.0
+    _, trim.supply_w = trim.calc_psychrometrics(trim.supply_t, trim.supply_rh)
+    trim.duct_ema_t = 63.0
+    trim.target_duct_dp = 60.0
+    trim.steam_voltage = 5.0
+    trim.integrator_b = 0.0
+    trim.duct_rh = 79.8
+    trim.raw_duct_rh = 79.8
+    trim.duct_dp, trim.duct_w = trim.calc_psychrometrics(trim.duct_ema_t, 79.8)
+    for _ in range(200):
+        trim.execute_loop_b()
+    assert trim.integrator_b < 0.0
+    assert trim.steam_voltage <= 4.5
+
+    # 3. Doubt boundary: when RH cools to 75.8% (< 77.2% unwind threshold, still inside +1.5F normal deadband),
+    # negative integrator_b unwinds smoothly back to 0.0 (never trapped!) and stops at 0.0 (zero positive windup).
+    trim.duct_rh = 75.8
+    trim.raw_duct_rh = 75.8
+    trim.duct_dp, trim.duct_w = trim.calc_psychrometrics(trim.duct_ema_t, 75.8)
+    for _ in range(360):
+        trim.execute_loop_b()
+    assert trim.integrator_b == pytest.approx(0.0, abs=1e-6)
+
+
+def test_hourly_full_canister_drain_refill_freezes_up_to_360s_and_protects_boiler_curve(tmp_path):
+    """Reproduces Dec 24 19:08 (341s) & 19:59 (305s) deep drain/refills without mid-fill ramp or curve poisoning."""
+    app = make_controller(tmp_path)
+    app.boiler_curve = [2.88, 3.59, 4.70, 5.12]
+    app.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    app.boil_achieved = True
+    app.ever_fired = True
+    app.supply_flow = 355.5
+    app.supply_t = 61.16
+    app.supply_rh = 39.0
+    app.supply_dp, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+    app.room_t, app.room_rh = 69.7, 44.8
+    _, app.room_w = app.calc_psychrometrics(app.room_t, app.room_rh)
+    app.outdoor_t, app.outdoor_rh = 37.8, 39.0
+    _, app.outdoor_w = app.calc_psychrometrics(app.outdoor_t, app.outdoor_rh)
+    app.duct_ema_t = 63.72
+    app.duct_t = 63.72
+    app.target_duct_dp = 60.0
+    app.steam_voltage = 7.0
+    app.integrator_b = 15.0
+
+    # Warm up steady bin-2 (6-8V) curve settle for >5 minutes at 75.0% RH (~4.65 lb/h), staying in bin 2 (7.0->7.5V)
+    for _ in range(70):
+        app.raw_duct_rh = 75.0
+        app.duct_rh = 75.0
+        app.duct_dp, app.duct_w = app.calc_psychrometrics(app.duct_ema_t, 75.0)
+        app.execute_loop_b()
+        app.run_diagnostics()
+    curve_before = app.boiler_curve[2]
+    counts_before = app.boiler_curve_counts[2]
+    assert curve_before >= 4.65
+    assert app.steam_voltage == pytest.approx(7.5)
+    app.upward_rate_ticks = 0
+
+    # Full 300-second (60-tick) drain + cold fill + slow re-boil:
+    # 45 ticks (225s) collapsed at 37.5% RH (~0.15 lb/h), then 15 ticks (75s) re-boiling 41% -> 76.5%
+    drain_trace = [37.5] * 45 + [
+        41.0, 44.0, 47.0, 50.0, 53.5, 57.0, 60.5, 64.0, 67.2, 70.0, 72.4, 74.2, 75.1, 76.2, 76.5
+    ]
+    voltages = []
+    for raw_rh in drain_trace:
+        app.raw_duct_rh = raw_rh
+        app.duct_rh = 0.85 * app.duct_rh + 0.15 * raw_rh
+        app.duct_dp, app.duct_w = app.calc_psychrometrics(app.duct_ema_t, app.duct_rh)
+        app.execute_loop_b()
+        app.run_diagnostics()
+        voltages.append(app.steam_voltage)
+
+    # Must hold 7.5 V flat across the entire 300s drain/refill AND the 76.5% rebound (no 9.0V climb, no 6.0V slam)!
+    assert max(voltages) == pytest.approx(7.5), f"Mid-drain ramp-up occurred: max={max(voltages)}V"
+    assert min(voltages) >= 7.0, f"Post-refill rebound slammed taper: min={min(voltages)}V"
+    assert app.boiler_curve_counts[2] == counts_before, "Boiler curve poisoned during deep drain/refill!"
+    assert app.boiler_curve[2] == pytest.approx(curve_before)
+
+    # During first 30 ticks (150s < 180s post-refill settle) of low transient output, curve remains protected
+    for _ in range(30):
+        app.raw_duct_rh = 65.0
+        app.duct_rh = 65.0
+        app.duct_dp, app.duct_w = app.calc_psychrometrics(app.duct_ema_t, 65.0)
+        app.run_diagnostics()
+    assert app.boiler_curve_counts[2] == counts_before
+
+    # After 180s post-refill settle completes, steady-state learning resumes normally
+    for _ in range(10):
+        app.raw_duct_rh = 75.0
+        app.duct_rh = 75.0
+        app.duct_dp, app.duct_w = app.calc_psychrometrics(app.duct_ema_t, 75.0)
+        app.run_diagnostics()
+    assert app.boiler_curve_counts[2] > counts_before
+
+    # Adversarial open-electrode bound: collapsed steam forever unfreezes at REFILL_DRAIN_MAX_TICKS (72 ticks = 360s)
+    stuck = make_controller(tmp_path)
+    stuck.boiler_curve = [2.88, 3.59, 4.70, 5.12]
+    stuck.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    stuck.boil_achieved = True
+    stuck.ever_fired = True
+    stuck.supply_flow = 355.5
+    stuck.supply_t = 61.16
+    stuck.supply_rh = 39.0
+    _, stuck.supply_w = stuck.calc_psychrometrics(stuck.supply_t, stuck.supply_rh)
+    stuck.duct_ema_t = 63.72
+    stuck.steam_voltage = 7.0
+    stuck.raw_duct_rh = 75.0
+    stuck.duct_rh = 75.0
+    stuck.duct_dp, _ = stuck.calc_psychrometrics(stuck.duct_ema_t, 75.0)
+    stuck.execute_loop_b()
+    stuck.raw_duct_rh = 37.5
+    stuck.duct_rh = 37.5
+    stuck.duct_dp, _ = stuck.calc_psychrometrics(stuck.duct_ema_t, 37.5)
+    for _ in range(73):
+        stuck.execute_loop_b()
+    assert stuck.refill_freeze_ticks == 0
+    stuck.execute_loop_b()
+    assert stuck.refill_freeze_ticks == 0  # Never re-latches after 360s cap!
+
+
+def test_review_regressions_f2_f3_f4_f5_f6_f7_f9(tmp_path):
+    """Covers 3-axis review findings F2-F7 & F9: cap_78 transition, single-decrement _control_tick,
+    9.5V/0V rail anti-windup, recovery!=NORMAL stale RH reset, >78% peak rebound, fallback/reboiled drain, cached RH."""
+    f2 = make_controller(tmp_path / "f2")
+    f2.boiler_curve = [2.20, 3.00, 4.15, 5.12]
+    f2.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    f2.boil_achieved = True
+    f2.ever_fired = True
+    f2.supply_flow = 355.0
+    f2.supply_t, f2.supply_rh = 61.0, 44.0
+    _, f2.supply_w = f2.calc_psychrometrics(f2.supply_t, f2.supply_rh)
+    f2.duct_ema_t = 63.0
+    f2.target_duct_dp = 60.0
+    f2.steam_voltage = 5.0
+    f2.duct_rh = 81.5
+    f2.raw_duct_rh = 81.5
+    f2.duct_dp, f2.duct_w = f2.calc_psychrometrics(63.0, 81.5)
+    for _ in range(220):
+        f2.execute_loop_b()
+    assert f2.integrator_b < -150.0
+    assert f2.steam_voltage == pytest.approx(3.5)
+    f2.target_duct_dp = 53.5
+    f2.duct_rh = 68.0
+    f2.raw_duct_rh = 68.0
+    f2.duct_dp = 52.3
+    for _ in range(240):
+        f2.execute_loop_b()
+        assert f2.steam_voltage >= 3.5, "Negative ceiling trim prematurely shut boiler OFF to 0.0 V!"
+    assert f2.integrator_b == pytest.approx(0.0, abs=1e-5)
+    assert f2.steam_voltage >= 5.5
+
+    f3 = make_controller(tmp_path / "f3")
+    f3._curve_refill_recover_sec = 180.0
+    f3.dt = 5.0
+    for _ in range(35):
+        f3._invalidate_current_diagnostics()
+        f3.run_diagnostics()
+    assert f3._curve_refill_recover_sec == pytest.approx(5.0), "Double-decrement halved 180s shield!"
+    f3._invalidate_current_diagnostics()
+    f3.run_diagnostics()
+    assert f3._curve_refill_recover_sec == pytest.approx(0.0)
+
+    f4_hi = make_controller(tmp_path / "f4_hi")
+    f4_hi.fsm_state = "ACTIVE_TURBO"
+    f4_hi.boil_achieved = True
+    f4_hi.ever_fired = True
+    f4_hi.steam_voltage = 9.5
+    f4_hi.target_duct_dp = 60.0
+    f4_hi.duct_rh = 60.0
+    f4_hi.raw_duct_rh = 60.0
+    f4_hi.duct_dp, _ = f4_hi.calc_psychrometrics(f4_hi.duct_ema_t, 60.0)
+    f4_hi.integrator_b = 50.0
+    for _ in range(50):
+        f4_hi.execute_loop_b()
+    assert f4_hi.integrator_b == pytest.approx(50.0), "Upper 9.5V rail wound up integrator_b!"
+
+    f4_lo = make_controller(tmp_path / "f4_lo")
+    f4_lo.boil_achieved = False
+    f4_lo.ever_fired = True
+    f4_lo.steam_voltage = 0.0
+    f4_lo.zero_volt_ticks = 100
+    f4_lo.target_duct_dp = 38.0
+    f4_lo.duct_dp = 40.0
+    f4_lo.integrator_b = 0.0
+    for _ in range(20):
+        f4_lo.execute_loop_b()
+    assert f4_lo.integrator_b == pytest.approx(0.0), "Lower 0.0V rail wound integrator_b negative!"
+
+    f5 = make_controller(tmp_path / "f5")
+    f5.boiler_curve = [2.88, 3.59, 4.70, 5.12]
+    f5.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    f5.boil_achieved = True
+    f5.ever_fired = True
+    f5.steam_voltage = 5.0
+    f5.raw_duct_rh = 58.0
+    f5.duct_rh = 58.0
+    f5.duct_dp, _ = f5.calc_psychrometrics(f5.duct_ema_t, 58.0)
+    f5.execute_loop_b()
+    assert f5.last_raw_duct_rh == pytest.approx(58.0)
+    f5.recovery.state = "LIMITED_FIRE"
+    f5.raw_duct_rh = 76.8
+    f5.duct_rh = 76.8
+    f5.duct_dp, _ = f5.calc_psychrometrics(f5.duct_ema_t, 76.8)
+    f5.execute_loop_b()
+    f5.recovery.state = "NORMAL"
+    f5.execute_loop_b()
+    assert f5.steam_voltage == pytest.approx(5.0), f"Stale pre-recovery RH slammed voltage to {f5.steam_voltage}V!"
+
+    f6 = make_controller(tmp_path / "f6")
+    f6.boiler_curve = [2.88, 3.59, 4.70, 5.12]
+    f6.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    f6.boil_achieved = True
+    f6.ever_fired = True
+    f6.steam_voltage = 6.5
+    f6.raw_duct_rh = 78.8
+    f6.duct_rh = 77.5
+    f6.duct_dp, _ = f6.calc_psychrometrics(f6.duct_ema_t, 77.5)
+    f6.execute_loop_b()
+    assert f6.steam_voltage == pytest.approx(6.5)
+    for rh in (60.0, 73.2, 76.4):
+        f6.raw_duct_rh = rh
+        f6.duct_rh = 74.0
+        f6.duct_dp, _ = f6.calc_psychrometrics(f6.duct_ema_t, 74.0)
+        f6.execute_loop_b()
+    assert f6.steam_voltage == pytest.approx(6.5), f"Mid-freeze rebound slammed voltage to {f6.steam_voltage}V!"
+
+    f7a = make_controller(tmp_path / "f7a")
+    f7a.boiler_curve = [2.88, 3.59, 4.70, 5.12]
+    f7a.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    f7a.boil_achieved = True
+    f7a.ever_fired = True
+    f7a.supply_flow = 355.5
+    f7a.supply_t, f7a.supply_rh = 61.16, 39.0
+    _, f7a.supply_w = f7a.calc_psychrometrics(f7a.supply_t, f7a.supply_rh)
+    f7a.duct_ema_t = 63.72
+    f7a.steam_voltage = 7.5
+    f7a.raw_duct_rh = 76.0
+    f7a.duct_rh = 76.0
+    f7a.duct_dp, _ = f7a.calc_psychrometrics(63.72, 76.0)
+    f7a.execute_loop_b()
+    f7a.raw_duct_rh = 37.5
+    f7a.duct_rh = 70.0
+    f7a.execute_loop_b()
+    assert f7a.refill_freeze_ticks > 0
+    f7a.duct_ema_t = 65.22
+    f7a.raw_duct_rh = 73.2
+    f7a.duct_rh = 73.2
+    f7a.duct_dp, _ = f7a.calc_psychrometrics(65.22, 73.2)
+    for _ in range(f7a.REFILL_FREEZE_TICKS):
+        f7a.execute_loop_b()
+    assert f7a.refill_freeze_ticks == 0, "Sticky refill_deep latched to 360s despite full 4.55 lb/h steam recovery!"
+
+    f9 = make_controller(tmp_path / "f9")
+    f9.boil_achieved = True
+    f9.ever_fired = True
+    f9.steam_voltage = 7.5
+    f9.duct_rh_cached = True
+    for _ in range(10):
+        f9.raw_duct_rh = 75.0
+        f9.duct_rh = 75.0
+        f9.duct_dp, _ = f9.calc_psychrometrics(f9.duct_ema_t, 75.0)
+        f9.execute_loop_b()
+    assert f9.raw_rh_unchanged_sec == pytest.approx(0.0), "Debounced cached RH accumulated fake unchanged dwell!"
+
+    # f10: Phase 1/2 cold-start stasis or 0V idle must NEVER accumulate raw_rh_unchanged_sec
+    # or dilute the 15s slope projection on the shatter tick
+    f10 = make_controller(tmp_path / "f10")
+    f10.boil_achieved = False
+    f10.stasis_active = True
+    f10.stasis_voltage = 9.5
+    f10.stasis_timer = 12
+    f10.steam_voltage = 9.5
+    f10.target_duct_dp = 60.0
+    for _ in range(11):
+        f10.raw_duct_rh = 75.8
+        f10.duct_rh = 75.8
+        f10.duct_dp, _ = f10.calc_psychrometrics(f10.duct_ema_t, 75.8)
+        f10.execute_loop_b()
+        assert f10.raw_rh_unchanged_sec == pytest.approx(0.0)
+    f10.raw_duct_rh = 77.2
+    f10.duct_rh = 76.1
+    f10.duct_dp, _ = f10.calc_psychrometrics(f10.duct_ema_t, 76.1)
+    f10.execute_loop_b()
+    assert not f10.stasis_active and f10.boil_achieved
+    assert f10.steam_voltage == pytest.approx(4.1), (
+        f"Pre-boil stasis dwell diluted post-shatter slope projection ({f10.steam_voltage}V != 4.1V)!"
+    )
+
+    # f11: Report-on-change flat hold on refill_freeze timeout exit must still grant 90s rebound grace
+    # when RH has genuinely rebounded >=2% above trough, while flat permanent drops get 0 grace
+    f11 = make_controller(tmp_path / "f11")
+    f11.boiler_curve = [2.88, 3.59, 4.70, 5.12]
+    f11.boiler_curve_counts = [1000, 1000, 1000, 1000]
+    f11.boil_achieved = True
+    f11.ever_fired = True
+    f11.supply_flow = 355.5
+    f11.supply_t, f11.supply_rh = 61.16, 39.0
+    _, f11.supply_w = f11.calc_psychrometrics(f11.supply_t, f11.supply_rh)
+    f11.duct_ema_t = 65.22
+    f11.steam_voltage = 6.5
+    f11.target_duct_dp = 60.0
+    f11.raw_duct_rh = 76.5
+    f11.duct_rh = 76.5
+    f11.duct_dp, _ = f11.calc_psychrometrics(f11.duct_ema_t, 76.5)
+    f11.execute_loop_b()
+    f11.raw_duct_rh = 49.9
+    f11.duct_rh = 71.0
+    f11.duct_dp, _ = f11.calc_psychrometrics(f11.duct_ema_t, 71.0)
+    f11.execute_loop_b()
+    assert f11.refill_freeze_ticks == f11.REFILL_FREEZE_TICKS
+    # Rebound midway to 73.2% (< 76.5 - 2.0 = 74.5%) and hold flat (Shelly report-on-change) until timeout
+    f11.raw_duct_rh = 73.2
+    f11.duct_rh = 73.2
+    f11.duct_dp, _ = f11.calc_psychrometrics(f11.duct_ema_t, 73.2)
+    for _ in range(f11.REFILL_FREEZE_TICKS):
+        f11.execute_loop_b()
+    assert f11.refill_freeze_ticks == 0
+    assert f11.refill_rebound_grace_ticks == f11.REFILL_REBOUND_GRACE_TICKS, (
+        "Shelly report-on-change hold on freeze timeout dropped 90s post-refill rebound grace!"
+    )
+    # Flat permanent dry drop (76.5% -> 55.0% held flat) must still get 0 grace
+    f11_flat = make_controller(tmp_path / "f11_flat")
+    f11_flat.boil_achieved = True
+    f11_flat.ever_fired = True
+    f11_flat.steam_voltage = 6.5
+    f11_flat.target_duct_dp = 60.0
+    f11_flat.raw_duct_rh = 76.5
+    f11_flat.duct_rh = 76.5
+    f11_flat.duct_dp, _ = f11_flat.calc_psychrometrics(f11_flat.duct_ema_t, 76.5)
+    f11_flat.execute_loop_b()
+    f11_flat.raw_duct_rh = 55.0
+    f11_flat.duct_rh = 55.0
+    f11_flat.duct_dp, _ = f11_flat.calc_psychrometrics(f11_flat.duct_ema_t, 55.0)
+    f11_flat.execute_loop_b()
+    for _ in range(f11_flat.REFILL_FREEZE_TICKS):
+        f11_flat.execute_loop_b()
+    assert f11_flat.refill_freeze_ticks == 0
+    assert f11_flat.refill_rebound_grace_ticks == 0
 
 
 def test_python_and_native_cpp_anti_cycling_parity(tmp_path):

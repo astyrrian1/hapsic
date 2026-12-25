@@ -595,3 +595,42 @@ def test_acceptance_revision_is_an_integer_identifier_not_a_boolean():
     commission_baseline(observer, accept=False)
     with pytest.raises(ValueError): observer.command("baseline_accept", True)
     assert observer.baseline is None
+
+
+def test_delivery_observer_qualifies_and_scores_in_120s_with_60s_zehnder_reports():
+    """DeliveryObserver defaults to 120s (2-min) qualification & delivery_window scoring under delivery-si-2,
+    which reaches minimum_reports=3 even when Zehnder ComfoAir Q reports arrive every 60s."""
+    assert controller.DeliveryObserver.DEFAULTS["algorithm_version"] == "delivery-si-2"
+    assert controller.DeliveryObserver.DEFAULTS["stable_seconds"] == pytest.approx(120.0)
+    diag_codegen = (
+        pathlib_path := controller.Path(__file__).resolve().parent / "components/hapsic_diagnostics/__init__.py"
+    ).read_text()
+    assert '"delivery-si-2:"' in diag_codegen, f"Expected delivery-si-2 contract in {pathlib_path}"
+
+    observer, now = commissioned(known=True)
+    # Cool off for >900s to start a fresh cycle, then finish 900s warmup
+    advance(observer, now, 905, voltage=0, known=True)
+    now += 910
+    advance(observer, now, 895, voltage=9.5, downstream_rh=50, known=True)
+    now += 900
+
+    # Simulate realistic 60-second air-sensor reporting cadence (t = 0s, 60s, 120s, 180s, 240s)
+    last_air_ts = now
+    for offset in range(0, 245, 5):
+        t = now + offset
+        if offset % 60 == 0:
+            last_air_ts = t
+        snap = inputs(last_air_ts, voltage=9.5, downstream_rh=50, known=True)
+        snap["command"] = sample(9.5, "V", t)
+        res = observer.observe(snap, t, t, synced=True)
+        if offset == 60:
+            # Only 2 distinct 60s reports (0s, 60s) -> still STABILIZING
+            assert res["qualification"]["stable"] is False
+        elif offset == 120:
+            # 3rd distinct 60s report at 120s -> QUALIFIED in 2 minutes (vs old 5 minutes)!
+            assert res["qualification"]["stable"] is True
+        elif offset == 240:
+            # After 120s of qualified blocks (120s -> 240s), delivery performance is already scored & valid!
+            assert res["delivery"]["status"] == "valid"
+            assert res["delivery"]["value"] == pytest.approx(100.0, abs=0.5)
+

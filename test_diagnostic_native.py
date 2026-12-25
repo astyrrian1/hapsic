@@ -173,3 +173,59 @@ def test_native_connection_history_break_restarts_active_warmup(native):
     before, after = native(lines)
     assert before["qualification"]["reason"] == "QUALIFIED"
     assert after["qualification"]["reason"] == "WARMUP"
+
+
+def test_native_qualifies_and_scores_delivery_in_120s_matching_python(native):
+    lines = ["known", "action baseline_start"]
+    observer = engine()
+    observer.command("baseline_start")
+    now = 1000
+    for _ in range(4):
+        stop = now + 1505
+        while now <= stop:
+            observer.observe(inputs(now, 0, 30, known=True), now, now, synced=True)
+            lines.append(f"tick {now} 0 20 30 20 30 200 101325")
+            now += 5
+        observer.observe(inputs(now, 1, 30, known=True), now, now, synced=True)
+        lines.append(f"tick {now} 1 20 30 20 30 200 101325")
+        now += 5
+    observer.command("baseline_accept", 1)
+    lines.append("action baseline_accept 1")
+    observer.command("reference_start", healthy=True)
+    lines.append("action reference_start 0")
+    for _ in range(3):
+        for secs, volts, rh in ((905, 0, 30), (1810, 9.5, 50)):
+            stop = now + secs
+            while now <= stop:
+                observer.observe(inputs(now, volts, rh, known=True), now, now, synced=True)
+                lines.append(f"tick {now} {volts} 20 30 20 {rh} 200 101325")
+                now += 5
+    observer.command("reference_accept", 2)
+    lines.append("action reference_accept 2")
+
+    # New cycle: 905s OFF + 900s warmup + 120s stabilize + 120s delivery scoring = 240s post-warmup (< 300s!)
+    for secs, volts, rh in ((905, 0, 30), (895, 9.5, 50)):
+        stop = now + secs
+        while now <= stop:
+            observer.observe(inputs(now, volts, rh, known=True), now, now, synced=True)
+            lines.append(f"tick {now} {volts} 20 30 20 {rh} 200 101325")
+            now += 5
+
+    # 120s post-warmup -> QUALIFIED; 240s post-warmup -> delivery scored valid (< old 300s requirement!)
+    py_snaps = []
+    for checkpoint in (120, 120):
+        stop = now + checkpoint
+        while now <= stop:
+            observer.observe(inputs(now, 9.5, 50, known=True), now, now, synced=True)
+            lines.append(f"tick {now} 9.5 20 30 20 50 200 101325")
+            now += 5
+        py_snaps.append(observer.telemetry(now - 5))
+        lines.append("snapshot")
+
+    snap_120, snap_240 = native(lines)
+    py_120, py_240 = py_snaps
+    assert snap_120["qualification"]["stable"] == py_120["qualification"]["stable"] is True
+    assert snap_240["delivery"]["status"] == py_240["delivery"]["status"] == "valid"
+    assert snap_240["delivery"]["value"] == pytest.approx(py_240["delivery"]["value"], abs=0.05)
+    assert snap_240["delivery"]["value"] == pytest.approx(100.0, abs=0.5)
+

@@ -20,7 +20,7 @@ cannot stop demand, request a fan speed or override duct protection.
   10% of current flow. The target must require more than both the measured
   and reference upper rates. This is conditional on the air exchange model.
 - **Paused or limited** covers standby, purge, zero command and recovery.
-  **Collecting** requires five continuous minutes. Invalid readings, controller
+  **Collecting** requires one continuous minute (`60 s`). Invalid readings, controller
   faults and expired data make the forecast unavailable.
 
 ## Evidence and assumptions

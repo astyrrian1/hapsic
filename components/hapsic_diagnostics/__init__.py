@@ -56,7 +56,7 @@ async def to_code(config):
     cg.add(var.set_clock(await cg.get_variable(config["clock"])))
     cg.add(var.set_identity(config["producer_id"], config["topic"]))
     cg.add(var.set_inputs(config["input_topic"], config["input_producer"], config["command_source"] == "production"))
-    contract = "delivery-si-1:" + json.dumps(str(config), sort_keys=True)
+    contract = "delivery-si-2:" + json.dumps(str(config), sort_keys=True)
     signature = int(hashlib.sha256(contract.encode()).hexdigest()[:8], 16)
     cg.add(var.set_config(config["airflow_verified"], config["warning"], config["recovery"], signature))
     for index, source in enumerate(config["sources"]):

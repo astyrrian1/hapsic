@@ -614,4 +614,33 @@ def test_forecast_tracks_effective_target_when_eco_active_and_preserves_balance_
     assert "limit_c" in reached and math.isfinite(reached["limit_c"])
 
 
+def test_forecast_fresher_60s_readiness_window_and_2m_rolling_physics(monkeypatch, tmp_path):
+    """MoistureForecast qualifies ETA in 60s (1 min) instead of 300s while keeping 1800s reference window,
+    and HapsicController._physics_rolling uses a fresher 2-minute (24-tick) rolling window."""
+    f = hp.MoistureForecast()
+    assert f.MINIMUM_SECONDS == 60
+    for t in range(0, 56, 5):
+        res_55 = observe(f, t)
+    assert res_55["status"] == "collecting"
+    assert res_55["seconds"] == 55
+    res_60 = observe(f, 60)
+    assert res_60["status"] == "eta"
+    assert res_60["seconds"] == 60
+    assert res_60["eta_h"] is not None and res_60["eta_h"] > 0
+
+    # Custom minimum_seconds override is respected and invalid settings fall back safely to 60s
+    f_custom = hp.MoistureForecast({"minimum_seconds": 120})
+    for t in range(0, 116, 5):
+        assert observe(f_custom, t)["status"] == "collecting"
+    assert observe(f_custom, 120)["status"] == "eta"
+
+    f_bad = hp.MoistureForecast({"minimum_seconds": -5})
+    assert f_bad.minimum_seconds == pytest.approx(60.0)
+
+    # Controller rolling smoothed physics window is 24 ticks (120s = 2 min, not 60 ticks = 5 min)
+    rig = ControllerRig(monkeypatch, args={"leakage_path": str(tmp_path / "roll-leak.json")})
+    assert rig.controller._physics_rolling.maxlen == 24
+
+
+
 

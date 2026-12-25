@@ -24,7 +24,7 @@ inline bool valid_request_id(const std::string &request) {
 
 struct Config {
   bool verified{false};
-  double max_age{120}, pressure_max_age{900}, max_skew{30}, stable_seconds{300}, warmup_seconds{900};
+  double max_age{120}, pressure_max_age{900}, max_skew{30}, stable_seconds{120}, warmup_seconds{900};
   double off_seconds{900}, baseline_seconds{600}, minimum_flow{50};
   double command_range{0.2}, flow_range{0.05}, temperature_slope{0.2}, moisture_slope{0.0001};
   double warning{60}, recovery{65}, site_pressure_pa{88600};
@@ -387,7 +387,7 @@ class Observer {
                       match[2],         cycle,
                       generation};
           delivery_window.push_back(block);
-          trim(delivery_window, 300);
+          trim(delivery_window, config.stable_seconds);
           if (row.m.voltage >= 9 && previous.m.voltage >= 9) {
             evidence.push_back(block);
             trim(evidence, 7200);
@@ -488,7 +488,7 @@ class Observer {
         first.start = cutoff;
       }
     }
-    delivery = std::strcmp(reason, "QUALIFIED") == 0 ? score(delivery_window, 300, 0) : Score{};
+    delivery = std::strcmp(reason, "QUALIFIED") == 0 ? score(delivery_window, config.stable_seconds, 0) : Score{};
     canister = score(evidence, 1800, 3);
     canister.ready = canister.seconds >= 7200 && canister.cycles >= 3;
     if (!canister.ready && std::isfinite(canister.value))
