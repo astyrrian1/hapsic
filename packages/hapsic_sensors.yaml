@@ -201,143 +201,247 @@ mqtt:
   sensor:
     - name: "HAPSIC Duct Recovery"
       unique_id: hapsic_duct_recovery
+      default_entity_id: sensor.hapsic_duct_recovery
       state_topic: "hapsic/telemetry/state"
       value_template: "{{ (value_json.recovery | default({})).state | default('unknown') }}"
       json_attributes_topic: "hapsic/telemetry/state"
       json_attributes_template: "{{ value_json.recovery | default({}) | to_json }}"
       expire_after: 60
       icon: mdi:water-sync
+
     - name: "HAPSIC Is Target Infeasible"
       unique_id: hapsic_is_target_infeasible
+      default_entity_id: sensor.hapsic_is_target_infeasible
       state_topic: "hapsic/telemetry/state"
-      value_template: "{{ value_json.process.is_infeasible }}"
+      value_template: >-
+        {% set v = (value_json.process | default({})).is_infeasible %}
+        {{ v if v is boolean else none }}
+      expire_after: 60
       icon: mdi:alert-circle
+
     - name: "HAPSIC Structure Velocity"
       unique_id: hapsic_structure_velocity
+      default_entity_id: sensor.hapsic_structure_velocity
       state_topic: "hapsic/telemetry/state"
-      value_template: "{{ value_json.process.structure_velocity | round(2) }}"
+      value_template: >-
+        {% set v = (value_json.process | default({})).structure_velocity %}
+        {{ v | round(2) if v is number else none }}
       unit_of_measurement: "°F/hr"
       state_class: measurement
+      expire_after: 60
       icon: mdi:chart-line
-    - name: "HAPSIC Health Measured Steam"
-      unique_id: hapsic_health_measured_steam
+
+    - name: "HAPSIC Effective Target DP"
+      unique_id: hapsic_effective_target_dp
+      default_entity_id: sensor.hapsic_effective_target_dp
       state_topic: "hapsic/telemetry/state"
-      availability_topic: "hapsic/telemetry/state"
-      availability_template: >-
-        {{ 'online' if value_json.health.measured_steam_lbs_hr is number and (value_json.health.get('math_revision', 1) < 2 or value_json.health.get('chi_eligible', false) is sameas true) else 'offline' }}
-      value_template: "{{ (value_json.health.measured_steam_lbs_hr) | round(2) if value_json.health.measured_steam_lbs_hr is number else none }}"
+      value_template: >-
+        {% set v = (value_json.process | default({})).effective_target %}
+        {{ v | round(2) if v is number else none }}
+      unit_of_measurement: "°F"
+      device_class: temperature
+      state_class: measurement
+      expire_after: 60
+      icon: mdi:thermometer-auto
+
+    - name: "HAPSIC Effective Steam"
+      unique_id: hapsic_effective_steam
+      default_entity_id: sensor.hapsic_effective_steam
+      state_topic: "hapsic/telemetry/state"
+      value_template: >-
+        {% set v = (value_json.physics | default({})).effective_steam_lbs_hr %}
+        {{ v | round(2) if v is number else none }}
       unit_of_measurement: "lbs/hr"
       state_class: measurement
-      icon: mdi:gauge-full
-    - name: "HAPSIC Health Production Efficiency"
-      unique_id: hapsic_health_production_efficiency
+      expire_after: 60
+      icon: mdi:kettle-steam
+
+    - name: "HAPSIC Infiltration Loss"
+      unique_id: hapsic_infiltration_loss
+      default_entity_id: sensor.hapsic_infiltration_loss
+      state_topic: "hapsic/telemetry/state"
+      value_template: >-
+        {% set v = (value_json.physics | default({})).loss_infil %}
+        {{ v | round(2) if v is number else none }}
+      unit_of_measurement: "lbs/hr"
+      state_class: measurement
+      expire_after: 60
+      icon: mdi:home-export-outline
+
+    - name: "HAPSIC Outdoor Dew Point"
+      unique_id: hapsic_outdoor_dp
+      default_entity_id: sensor.hapsic_outdoor_dp
+      state_topic: "hapsic/telemetry/state"
+      value_template: >-
+        {% set v = (value_json.psychrometrics | default({})).outdoor_dp %}
+        {{ v | round(2) if v is number else none }}
+      unit_of_measurement: "°F"
+      device_class: temperature
+      state_class: measurement
+      expire_after: 60
+      icon: mdi:weather-partly-cloudy
+
+    - name: "HAPSIC Health Measured Steam"
+      unique_id: hapsic_health_measured_steam
+      default_entity_id: sensor.hapsic_health_measured_steam
       state_topic: "hapsic/telemetry/state"
       availability_topic: "hapsic/telemetry/state"
       availability_template: >-
-        {{ 'online' if value_json.health.production_efficiency is number and (value_json.health.get('math_revision', 1) < 2 or value_json.health.get('chi_eligible', false) is sameas true) else 'offline' }}
-      value_template: "{{ (value_json.health.production_efficiency) | round(1) if value_json.health.production_efficiency is number else none }}"
+        {% set h = value_json.health | default({}) %}
+        {{ 'online' if h.measured_steam_lbs_hr is number and (h.get('math_revision', 1) < 2 or h.get('chi_eligible', false) is sameas true) else 'offline' }}
+      value_template: >-
+        {% set h = value_json.health | default({}) %}
+        {{ (h.measured_steam_lbs_hr) | round(2) if h.measured_steam_lbs_hr is number else none }}
+      unit_of_measurement: "lbs/hr"
+      state_class: measurement
+      expire_after: 60
+      icon: mdi:gauge-full
+
+    - name: "HAPSIC Health Production Efficiency"
+      unique_id: hapsic_health_production_efficiency
+      default_entity_id: sensor.hapsic_health_production_efficiency
+      state_topic: "hapsic/telemetry/state"
+      availability_topic: "hapsic/telemetry/state"
+      availability_template: >-
+        {% set h = value_json.health | default({}) %}
+        {{ 'online' if h.production_efficiency is number and (h.get('math_revision', 1) < 2 or h.get('chi_eligible', false) is sameas true) else 'offline' }}
+      value_template: >-
+        {% set h = value_json.health | default({}) %}
+        {{ (h.production_efficiency) | round(1) if h.production_efficiency is number else none }}
       unit_of_measurement: "%"
+      expire_after: 60
       icon: mdi:percent-circle
 
     - name: "HAPSIC Economy Advisory Reason"
       unique_id: hapsic_economy_advisory_reason
+      default_entity_id: sensor.hapsic_economy_advisory_reason
       state_topic: "hapsic/telemetry/state"
       value_template: >
         {% set adv = value_json.advisory | default({}) %}
-        {{ adv.economy_reason | default('CLEAR') }}
+        {{ adv.economy_reason | default('CLEAR', true) }}
+      expire_after: 60
       icon: mdi:comment-alert-outline
 
     - name: "HAPSIC Economy Negative Net Streak"
       unique_id: hapsic_economy_negative_net_streak
+      default_entity_id: sensor.hapsic_economy_negative_net_streak
       state_topic: "hapsic/telemetry/state"
-      value_template: >
-        {% set adv = value_json.advisory | default({}) %}
-        {{ adv.negative_net_minutes | default(0) | round(1) }}
+      value_template: >-
+        {% set v = (value_json.advisory | default({})).negative_net_minutes %}
+        {{ v | round(1) if v is number else none }}
       unit_of_measurement: "min"
       state_class: measurement
+      expire_after: 60
       icon: mdi:timer-sand
 
     - name: "HAPSIC Economy Severe Net Streak"
       unique_id: hapsic_economy_severe_net_streak
+      default_entity_id: sensor.hapsic_economy_severe_net_streak
       state_topic: "hapsic/telemetry/state"
-      value_template: >
-        {% set adv = value_json.advisory | default({}) %}
-        {{ adv.severe_negative_minutes | default(0) | round(1) }}
+      value_template: >-
+        {% set v = (value_json.advisory | default({})).severe_negative_minutes %}
+        {{ v | round(1) if v is number else none }}
       unit_of_measurement: "min"
       state_class: measurement
+      expire_after: 60
       icon: mdi:timer-alert-outline
 
     - name: "HAPSIC Economy Suggested Target Delta"
       unique_id: hapsic_economy_suggested_target_delta
+      default_entity_id: sensor.hapsic_economy_suggested_target_delta
       state_topic: "hapsic/telemetry/state"
-      value_template: >
-        {% set adv = value_json.advisory | default({}) %}
-        {{ adv.suggested_target_delta | default(0) | round(1) }}
+      value_template: >-
+        {% set v = (value_json.advisory | default({})).suggested_target_delta %}
+        {{ v | round(1) if v is number else none }}
       unit_of_measurement: "°F"
-      device_class: temperature
       state_class: measurement
+      expire_after: 60
       icon: mdi:target-variant
 
     - name: "HAPSIC Passive Import"
       unique_id: hapsic_passive_import_lbs_hr
+      default_entity_id: sensor.hapsic_passive_import_lbs_hr
       state_topic: "hapsic/telemetry/state"
-      value_template: >
-        {% set adv = value_json.advisory | default({}) %}
-        {{ adv.passive_import_lbs_hr | default(0) | round(3) }}
+      value_template: >-
+        {% set v = (value_json.advisory | default({})).passive_import_lbs_hr %}
+        {{ v | round(3) if v is number else none }}
       unit_of_measurement: "lbs/hr"
       state_class: measurement
+      expire_after: 60
       icon: mdi:weather-windy
 
     - name: "HAPSIC Passive Export"
       unique_id: hapsic_passive_export_lbs_hr
+      default_entity_id: sensor.hapsic_passive_export_lbs_hr
       state_topic: "hapsic/telemetry/state"
-      value_template: >
-        {% set adv = value_json.advisory | default({}) %}
-        {{ adv.passive_export_lbs_hr | default(0) | round(3) }}
+      value_template: >-
+        {% set v = (value_json.advisory | default({})).passive_export_lbs_hr %}
+        {{ v | round(3) if v is number else none }}
       unit_of_measurement: "lbs/hr"
       state_class: measurement
+      expire_after: 60
       icon: mdi:weather-windy
 
   binary_sensor:
+    - name: "HAPSIC Eco Target Active"
+      unique_id: hapsic_eco_target_active
+      default_entity_id: binary_sensor.hapsic_eco_target_active
+      state_topic: "hapsic/telemetry/state"
+      value_template: >
+        {% set proc = value_json.process | default({}) %}
+        {{ 'ON' if proc.eco_target_active is sameas true else 'OFF' }}
+      expire_after: 60
+      icon: mdi:leaf
+
     - name: "HAPSIC Economy Advisory Active"
       unique_id: hapsic_economy_advisory_active
+      default_entity_id: binary_sensor.hapsic_economy_advisory_active
       state_topic: "hapsic/telemetry/state"
       value_template: >
         {% set adv = value_json.advisory | default({}) %}
-        {{ 'ON' if adv.economy_active | default(false) else 'OFF' }}
+        {{ 'ON' if adv.economy_active is sameas true else 'OFF' }}
+      expire_after: 60
       icon: mdi:leaf-circle-outline
 
     - name: "HAPSIC Duct Temp Fallback Active"
       unique_id: hapsic_duct_temp_fallback_active
+      default_entity_id: binary_sensor.hapsic_duct_temp_fallback_active
       state_topic: "hapsic/telemetry/state"
       value_template: >
         {% set psy = value_json.psychrometrics | default({}) %}
-        {{ 'ON' if psy.duct_temp_fallback_active | default(false) else 'OFF' }}
+        {{ 'ON' if psy.duct_temp_fallback_active is sameas true else 'OFF' }}
       device_class: problem
+      expire_after: 60
       icon: mdi:thermometer-alert
 
     - name: "HAPSIC Economy Advisory Severe"
       unique_id: hapsic_economy_advisory_severe
+      default_entity_id: binary_sensor.hapsic_economy_advisory_severe
       state_topic: "hapsic/telemetry/state"
       value_template: >
         {% set adv = value_json.advisory | default({}) %}
-        {{ 'ON' if adv.economy_severe | default(false) else 'OFF' }}
+        {{ 'ON' if adv.economy_severe is sameas true else 'OFF' }}
+      expire_after: 60
       icon: mdi:alert-decagram-outline
 
     - name: "HAPSIC Economy Steaming Active"
       unique_id: hapsic_economy_steaming_active
+      default_entity_id: binary_sensor.hapsic_economy_steaming_active
       state_topic: "hapsic/telemetry/state"
       value_template: >
         {% set adv = value_json.advisory | default({}) %}
-        {{ 'ON' if adv.steaming_active | default(false) else 'OFF' }}
+        {{ 'ON' if adv.steaming_active is sameas true else 'OFF' }}
+      expire_after: 60
       icon: mdi:kettle-steam-outline
 
     - name: "HAPSIC Passive Import Candidate"
       unique_id: hapsic_passive_import_candidate
+      default_entity_id: binary_sensor.hapsic_passive_import_candidate
       state_topic: "hapsic/telemetry/state"
       value_template: >
         {% set adv = value_json.advisory | default({}) %}
-        {{ 'ON' if adv.passive_import_candidate | default(false) else 'OFF' }}
+        {{ 'ON' if adv.passive_import_candidate is sameas true else 'OFF' }}
+      expire_after: 60
       icon: mdi:leaf-arrow-up
 
 sensor:

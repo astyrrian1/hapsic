@@ -41,8 +41,8 @@ variables:
   notify_svc: !input 'notify_service'
   weather_ent: !input 'weather_entity'
   fsm_state: '{{ states(''sensor.hapsic_fsm_state'') }}'
-  house_rh: '{{ states(''sensor.hapsic_room_average_rh_broken'') }}'
-  house_temp: '{{ states(''sensor.hapsic_room_average_temp_broken'') }}'
+  house_rh: '{{ states(''sensor.hapsic_room_average_rh'') }}'
+  house_temp: '{{ states(''sensor.hapsic_room_average_temp'') }}'
   house_dp: '{{ states(''sensor.hapsic_room_dew_point'') }}'
   target_dp: '{{ states(''input_number.target_dew_point'') }}'
   room_deficit: '{{ states(''sensor.hapsic_room_deficit'') }}'
@@ -52,20 +52,36 @@ variables:
   power_now_kw: '{{ (power_now_w / 1000) | round(2) }}'
   chi_ema: '{{ states(''input_number.hapsic_chi_ema'') }}'
   chi_instant: '{{ states(''sensor.hapsic_chi_instant'') }}'
-  outdoor_dp: '{{ states(''sensor.hapsic_pre_steam_dp'') }}'
   weather_state: '{{ states(weather_ent) }}'
   weather_temp: '{{ state_attr(weather_ent, ''temperature'') }}'
   weather_humidity: '{{ state_attr(weather_ent, ''humidity'') }}'
   weather_wind: '{{ state_attr(weather_ent, ''wind_speed'') }}'
+  outdoor_dp: >-
+    {% set odp = states('sensor.hapsic_outdoor_dp') %}
+    {% if odp not in ['unavailable', 'unknown', 'none', ''] %}
+      {{ odp }}
+    {% else %}
+      {{ state_attr(weather_ent, 'dew_point') | default('unavailable', true) }}
+    {% endif %}
   is_infeasible: '{{ states(''sensor.hapsic_is_target_infeasible'') }}'
   max_achievable: '{{ states(''sensor.hapsic_max_achievable_dp'') }}'
   boil_status: '{{ states(''sensor.hapsic_boil_status'') }}'
+  diagnostics_status: '{{ states(''sensor.hapsic_diagnostic_calibration'') }}'
+  delivery_performance: '{{ states(''sensor.hapsic_delivery_performance'') }}'
+  canister_performance: '{{ states(''sensor.hapsic_canister_performance'') }}'
+  estimated_steam_delivery: '{{ states(''sensor.hapsic_estimated_steam_delivery'') }}'
+  evidence_status: '{{ state_attr(''sensor.hapsic_canister_performance'', ''status'') }}'
+  measurement_status: '{{ states(''sensor.hapsic_measurement_status'') }}'
+  delivery_status: '{{ state_attr(''sensor.hapsic_delivery_performance'', ''status'') }}'
+  evidence_hours: '{{ states(''sensor.hapsic_canister_evidence_hours'') }}'
+  uncertainty: '{{ dict(lower=state_attr(''sensor.hapsic_canister_performance'', ''lower''), upper=state_attr(''sensor.hapsic_canister_performance'',
+    ''upper'')) }}'
   report_msg: 'HAPSIC Daily Report
 
     State: {{ fsm_state }} | Boil: {{ boil_status }}
 
     House: {{ house_rh }}% RH | {{ house_temp }}°F | DP {{ house_dp }}°F Target: {{ target_dp }}°F DP (deficit: {{ room_deficit
-    }}°F) {% if is_infeasible == ''True'' -%} ⚠ Target infeasible — max achievable: {{ max_achievable }}°F {% endif -%}
+    }}°F) {% if is_infeasible in [''True'', ''true'', ''on''] -%} ⚠ Target infeasible — max achievable: {{ max_achievable }}°F {% endif -%}
 
     Steam: {{ steam_v }}V ({{ ((steam_v | float(0)) / 10.0 * 100) | round(0) }}%) | {{ steam_mass }} lb/h (control model)
     Power: ~{{ power_now_kw }} kW ({{ power_now_w | round(0) }}W of 1984W max)
@@ -81,16 +97,6 @@ variables:
 
     Weather: {{ weather_state | title }} | {{ weather_temp }}°F | {{ weather_humidity }}% RH | Wind {{ weather_wind }} mph
     Outdoor DP: {{ outdoor_dp }}°F'
-  diagnostics_status: '{{ states(''sensor.hapsic_diagnostic_calibration'') }}'
-  delivery_performance: '{{ states(''sensor.hapsic_delivery_performance'') }}'
-  canister_performance: '{{ states(''sensor.hapsic_canister_performance'') }}'
-  estimated_steam_delivery: '{{ states(''sensor.hapsic_estimated_steam_delivery'') }}'
-  evidence_status: '{{ state_attr(''sensor.hapsic_canister_performance'', ''status'') }}'
-  measurement_status: '{{ states(''sensor.hapsic_measurement_status'') }}'
-  delivery_status: '{{ state_attr(''sensor.hapsic_delivery_performance'', ''status'') }}'
-  evidence_hours: '{{ states(''sensor.hapsic_canister_evidence_hours'') }}'
-  uncertainty: '{{ dict(lower=state_attr(''sensor.hapsic_canister_performance'', ''lower''), upper=state_attr(''sensor.hapsic_canister_performance'',
-    ''upper'')) }}'
 mode: single
 triggers:
 - trigger: time

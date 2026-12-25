@@ -1,5 +1,5 @@
 // =============================================================================
-// HAPSIC 2.2 Gold Master — C++ Soft-PLC Physics Engine
+// HAPSIC v2.19.1 — C++ Soft-PLC Physics Engine
 // Target: M5Stack StamPLC (ESP32-S3) | ESPHome 2026.x External Component
 //
 // Implementation file — all method bodies
@@ -35,9 +35,13 @@ namespace hapsic {
 #ifdef USE_ESP32
 using namespace m5gfx;
 #else
+#ifdef HAPSIC_CUSTOM_ESP_TIMER
+uint64_t esp_timer_get_time();
+#else
 inline uint64_t esp_timer_get_time() {
   return millis() * 1000ULL;
 }
+#endif
 #endif
 
 // Native UI Canvas removed for debugging early-boot memory crashes
@@ -104,7 +108,7 @@ float MagnusTetens::target_dp_from_w(float w_g_kg, float pressure_kpa) {
 
 void HapsicController::setup() {
   force_safe_outputs();
-  ESP_LOGI("hapsic", "HAPSIC 2.2 Gold Master — Safety Park Boot");
+  ESP_LOGI("hapsic", "HAPSIC v2.19.1 — Safety Park Boot");
 
   // Allow hardware to settle before probing M5 internal buses
   delay(500);
@@ -132,8 +136,11 @@ void HapsicController::setup() {
   fan_voltage_ = 0.0f;
   integrator_a_ = 0.0f;
   integrator_b_ = 0.0f;
-  target_duct_dp_ = 40.0f;
+  target_duct_dp_ = DEFAULT_TARGET_DP;
   tick_counter_ = 0;
+  history_idx_ = 0;
+  history_filled_ = false;
+  duct_derivative_ = 0.0f;
   last_tick_ms_ = esp_timer_get_time() / 1000;
   last_ha_update_ms_ = esp_timer_get_time() / 1000;
 
@@ -142,9 +149,14 @@ void HapsicController::setup() {
 
   // Reset PRD batch timers
   boil_achieved_ = false;
+  ever_fired_ = false;
+  boot_steaming_checked_ = false;
+  warm_boot_pending_ = false;
   zero_volt_ticks_ = 0;
   stasis_active_ = false;
   stasis_timer_sec_ = 0;
+  upward_rate_ticks_ = 0;
+  downward_rate_ticks_ = 0;
 
   // Register button press callback for manual reset
   if (manual_reset_button_) {
@@ -224,20 +236,6 @@ void HapsicController::update() {
 
   tick_counter_++;
 
-  // Update Duct DP History ring buffer
-  duct_dp_history_[history_idx_] = duct_dp_;
-  history_idx_ = (history_idx_ + 1) % 12;
-  if (history_idx_ == 0)
-    history_filled_ = true;
-
-  // Calculate derivative (1 min apart if filled)
-  if (history_filled_) {
-    int oldest_idx = history_idx_;  // the oldest value is where we will write next
-    duct_derivative_ = duct_dp_ - duct_dp_history_[oldest_idx];
-  } else {
-    duct_derivative_ = 0.0f;
-  }
-
   if (turbo_lockout_ticks_ > 0)
     turbo_lockout_ticks_--;
   if (fsm_state_ == FAULT && fault_clear_ticks_ > 0)
@@ -258,6 +256,15 @@ void HapsicController::update() {
   if (!sensors_ok) {
     reset_adaptive_leakage_window();
     steam_voltage_ = 0.0f;
+    stasis_active_ = false;
+    stasis_timer_sec_ = 0;
+    upward_rate_ticks_ = 0;
+    downward_rate_ticks_ = 0;
+    zero_volt_ticks_++;
+    if (zero_volt_ticks_ >= 180) {
+      boil_achieved_ = false;
+      warm_boot_pending_ = false;
+    }
     if (fsm_state_ != INITIALIZING) {
       trigger_fault(pending_sensor_fault_reason_);
     }
@@ -267,10 +274,42 @@ void HapsicController::update() {
     return;
   }
 
-  record_velocity_sample(room_dp_, static_cast<double>(millis()) / 1000.0);
+  if (!boot_steaming_checked_) {
+    boot_steaming_checked_ = true;
+    const float boot_ceiling = std::clamp(9.5f - ((duct_rh_ - 82.0f) * 1.6f), 0.0f, 9.5f);
+    if (recovery_.record.mode == RecoveryMode::NORMAL && boot_ceiling >= SOLENOID_MIN && !ever_fired_ &&
+        !boil_achieved_ && duct_is_already_steaming()) {
+      boil_achieved_ = true;
+      ever_fired_ = true;
+      warm_boot_pending_ = true;
+    }
+  }
+
+  // Update 13-sample Duct DP History ring buffer (12 intervals = 60s delta) after valid sensor read
+  duct_dp_history_[history_idx_] = duct_dp_;
+  history_idx_ = (history_idx_ + 1) % DUCT_DP_HISTORY_LEN;
+  if (history_idx_ == 0)
+    history_filled_ = true;
+  if (history_filled_) {
+    duct_derivative_ = duct_dp_ - duct_dp_history_[history_idx_];
+  } else {
+    duct_derivative_ = 0.0f;
+  }
+
+  record_velocity_sample(room_dp_, static_cast<double>(esp_timer_get_time()) / 1e6);
   structure_velocity_ = calc_structure_velocity();
 
   if (execute_interlocks()) {
+    steam_voltage_ = 0.0f;
+    stasis_active_ = false;
+    stasis_timer_sec_ = 0;
+    upward_rate_ticks_ = 0;
+    downward_rate_ticks_ = 0;
+    zero_volt_ticks_++;
+    if (zero_volt_ticks_ >= 180 || fsm_state_ == FAULT || fsm_state_ == MAINTENANCE_LOCKOUT) {
+      boil_achieved_ = false;
+      warm_boot_pending_ = false;
+    }
     apply_recovery(false);
     write_output();
     publish_telemetry();
@@ -288,6 +327,15 @@ void HapsicController::update() {
     execute_loop_b();
   } else {
     steam_voltage_ = 0.0f;
+    stasis_active_ = false;
+    stasis_timer_sec_ = 0;
+    upward_rate_ticks_ = 0;
+    downward_rate_ticks_ = 0;
+    zero_volt_ticks_++;
+    if (zero_volt_ticks_ >= 180 || fsm_state_ == FAULT || fsm_state_ == MAINTENANCE_LOCKOUT) {
+      boil_achieved_ = false;
+      warm_boot_pending_ = false;
+    }
     last_raw_duct_rh_ = NAN;
     refill_peak_rh_ = NAN;
     refill_freeze_ticks_ = 0;
@@ -602,7 +650,8 @@ bool HapsicController::read_sensors() {
     const auto unit_ref = wind_speed_sensor_->get_unit_of_measurement_ref();
     wind_speed_mph_ = normalize_wind_speed_mph(wind_speed_sensor_->state, unit_ref.c_str());
   }
-  leakage_wind_factor_ = calc_wind_leakage_factor(wind_speed_mph_, house_temp_avg_, outdoor_t_);
+  leakage_wind_factor_ =
+      adaptive_leakage_pinned_ ? 1.0f : calc_wind_leakage_factor(wind_speed_mph_, house_temp_avg_, outdoor_t_);
   effective_leakage_m3_h_ = effective_leakage_m3_h();
   total_loss_cfm_ = effective_leakage_m3_h_ * 0.5886f;
   float total_m3h = supply_flow_ + effective_leakage_m3_h_;
@@ -701,6 +750,12 @@ bool HapsicController::execute_interlocks() {
       ESP_LOGE("hapsic", "MAINTENANCE LOCKOUT: Clogged filter > 4 hours");
       fsm_state_ = MAINTENANCE_LOCKOUT;
       fault_reason_ = "Clogged Filter";
+      stasis_active_ = false;
+      stasis_timer_sec_ = 0;
+      upward_rate_ticks_ = 0;
+      downward_rate_ticks_ = 0;
+      boil_achieved_ = false;
+      warm_boot_pending_ = false;
       reset_observed_duty_factor();
       force_safe_outputs();
       return true;
@@ -725,6 +780,12 @@ bool HapsicController::execute_interlocks() {
 }
 
 void HapsicController::trigger_fault(const std::string &reason) {
+  stasis_active_ = false;
+  stasis_timer_sec_ = 0;
+  upward_rate_ticks_ = 0;
+  downward_rate_ticks_ = 0;
+  boil_achieved_ = false;
+  warm_boot_pending_ = false;
   reset_adaptive_leakage_window();
   reset_observed_duty_factor();
   release_owned_high("FAULT_HANDBACK");
@@ -750,6 +811,10 @@ void HapsicController::reset_control_state() {
   integrator_b_ = 0.0f;
   steam_voltage_ = 0.0f;
   fan_voltage_ = 0.0f;
+  stasis_active_ = false;
+  stasis_timer_sec_ = 0;
+  upward_rate_ticks_ = 0;
+  downward_rate_ticks_ = 0;
   turbo_wait_ticks_ = 0;
   purge_ticks_ = 0;
 }
@@ -808,6 +873,9 @@ float HapsicController::calc_wind_leakage_factor(float wind_mph, float room_t_c,
 
 float HapsicController::effective_leakage_m3_h() const {
   const float base_m3h = std::max(0.0f, natural_infiltration_cfm_ / 0.5886f);
+  if (adaptive_leakage_pinned_) {
+    return base_m3h;
+  }
   if (!std::isfinite(wind_speed_mph_) || wind_speed_mph_ < 0.0f || wind_speed_mph_ > WIND_SPEED_MAX_VALID_MPH ||
       base_m3h <= 0.0f) {
     return base_m3h;
@@ -826,19 +894,54 @@ float HapsicController::expected_steam_at_voltage(float voltage) {
   if (!std::isfinite(voltage) || voltage < 3.5f) {
     return 0.0f;
   }
-  const int bin_idx = boiler_curve_bin_idx(voltage);
-  if (bin_idx >= 0 && boiler_curve_counts_[bin_idx] >= BOILER_CURVE_MIN_SAMPLES &&
-      std::isfinite(boiler_curve_[bin_idx]) && boiler_curve_[bin_idx] > 0.0f) {
-    return boiler_curve_[bin_idx];
+  float trained_v[BOILER_CURVE_BINS] = {};
+  float trained_r[BOILER_CURVE_BINS] = {};
+  int n_trained = 0;
+  for (int i = 0; i < BOILER_CURVE_BINS; ++i) {
+    if (boiler_curve_counts_[i] >= BOILER_CURVE_MIN_SAMPLES && std::isfinite(boiler_curve_[i]) &&
+        boiler_curve_[i] > 0.0f) {
+      trained_v[n_trained] = BOILER_CURVE_BANDS[i].anchor_v;
+      trained_r[n_trained] = boiler_curve_[i];
+      n_trained++;
+    }
   }
-  const float cap = get_effective_max_capacity();
-  return std::isfinite(cap) ? std::max(0.0f, (voltage / 10.0f) * cap) : 0.0f;
+  if (n_trained == 0) {
+    const float cap = get_effective_max_capacity();
+    return std::isfinite(cap) ? std::max(0.0f, (voltage / 10.0f) * cap) : 0.0f;
+  }
+  const float v_clamped = std::min(9.5f, voltage);
+  if (v_clamped <= trained_v[0]) {
+    return std::max(0.0f, (v_clamped / trained_v[0]) * trained_r[0]);
+  }
+  for (int idx = 1; idx < n_trained; ++idx) {
+    if (v_clamped <= trained_v[idx]) {
+      const float v_lo = trained_v[idx - 1];
+      const float r_lo = trained_r[idx - 1];
+      const float v_hi = trained_v[idx];
+      const float r_hi = trained_r[idx];
+      const float frac = (v_clamped - v_lo) / (v_hi - v_lo);
+      return std::max(0.0f, r_lo + frac * (r_hi - r_lo));
+    }
+  }
+  const float v_last = trained_v[n_trained - 1];
+  const float r_last = trained_r[n_trained - 1];
+  float scaled = r_last * (v_clamped / v_last);
+  const float nameplate = max_capacity_ / 0.453592f;
+  const float eff_cap = get_effective_max_capacity();
+  const float max_cap = std::max(std::isfinite(nameplate) ? nameplate : 0.0f, std::isfinite(eff_cap) ? eff_cap : 0.0f);
+  if (max_cap > 0.0f) {
+    scaled = std::min(scaled, max_cap);
+  }
+  return std::max(0.0f, scaled);
 }
 
 void HapsicController::reset_observed_duty_factor() {
   duty_ratio_head_ = 0;
   duty_ratio_count_ = 0;
   duty_idle_ticks_ = 0;
+  duty_last_volts_ = 0.0f;
+  duty_zero_ticks_ = 0;
+  duty_reheat_settle_sec_ = 0.0f;
   effective_duty_factor_ = SUSTAINED_DUTY_FACTOR;
 }
 
@@ -847,12 +950,40 @@ void HapsicController::update_observed_duty_factor() {
     reset_observed_duty_factor();
     return;
   }
+  const float volts = (std::isfinite(steam_voltage_) && steam_voltage_ > 0.0f) ? steam_voltage_ : 0.0f;
+  if (volts < 3.5f) {
+    duty_zero_ticks_++;
+    duty_reheat_settle_sec_ = 0.0f;
+  } else if (duty_last_volts_ < 3.5f) {
+    const int paused_ticks = std::max(duty_zero_ticks_, static_cast<int>(zero_volt_ticks_));
+    if (paused_ticks >= DUTY_REHEAT_PAUSE_TICKS) {
+      duty_reheat_settle_sec_ = DUTY_REHEAT_SETTLE_SEC;
+    }
+    duty_zero_ticks_ = 0;
+  }
+  duty_last_volts_ = volts;
+
+  const float dt_s = (std::isfinite(dt_) && dt_ > 0.0f && dt_ <= 120.0f) ? dt_ : 5.0f;
   const bool recovery_normal = (recovery_.record.mode == RecoveryMode::NORMAL);
   const bool demanding = (fsm_state_ == ACTIVE_CRUISE || fsm_state_ == ACTIVE_TURBO) && recovery_normal &&
                          boil_achieved_ && !stasis_active_ && !duct_temp_fallback_active_ &&
                          std::isfinite(supply_flow_) && supply_flow_ >= 20.0f && std::isfinite(steam_voltage_) &&
                          steam_voltage_ >= 3.5f && std::isfinite(room_dp_) && std::isfinite(target_room_dp_) &&
                          room_dp_ < (target_room_dp_ - (0.5f / 1.8f));
+  if (volts >= 3.5f && duty_reheat_settle_sec_ > 0.0f) {
+    duty_reheat_settle_sec_ = std::max(0.0f, duty_reheat_settle_sec_ - dt_s);
+    if (!demanding) {
+      if (fsm_state_ == STANDBY || fsm_state_ == HYGIENIC_PURGE) {
+        duty_idle_ticks_++;
+        if (duty_idle_ticks_ >= DUTY_IDLE_RESET_TICKS) {
+          reset_observed_duty_factor();
+        }
+      }
+      return;
+    }
+    duty_idle_ticks_ = 0;
+    return;
+  }
   if (!demanding) {
     if (fsm_state_ == STANDBY || fsm_state_ == HYGIENIC_PURGE) {
       duty_idle_ticks_++;
@@ -863,6 +994,10 @@ void HapsicController::update_observed_duty_factor() {
     return;
   }
   duty_idle_ticks_ = 0;
+  const float theo_grains = (((volts / 10.0f) * max_capacity_) / 0.453592f) * (7000.0f / 60.0f);
+  if (!std::isfinite(theo_grains) || theo_grains <= 100.0f) {
+    return;
+  }
   const float expected = expected_steam_at_voltage(steam_voltage_);
   if (!std::isfinite(expected) || expected < 0.5f) {
     return;
@@ -1123,8 +1258,21 @@ void HapsicController::evaluate_fsm() {
     case ACTIVE_CRUISE:
       fan_voltage_ = 5.0f;
 
-      if (room_deficit < 0.277f && turbo_lockout_ticks_ == 0) {  // 0.5 F
-        ESP_LOGI("hapsic", "ACTIVE_CRUISE → STANDBY (deficit=%.1f < 0.28)", room_deficit);
+      if (human_deficit <= -(1.0f / 1.8f) && outdoor_dp_ <= room_dp_) {  // >= 1.0 F above human goal & dry outdoor air
+        ESP_LOGI("hapsic", "ACTIVE_CRUISE → HYGIENIC_PURGE (surplus=%.2f)", -human_deficit);
+        fsm_state_ = HYGIENIC_PURGE;
+        purge_ticks_ = 0;
+        steam_voltage_ = 0.0f;
+        fan_voltage_ = 9.0f;
+        integrator_a_ = 0.0f;
+        integrator_b_ = 0.0f;
+      } else if (room_deficit <= 0.0f) {
+        ESP_LOGI("hapsic", "ACTIVE_CRUISE → STANDBY (target met, deficit=%.2f <= 0)", room_deficit);
+        fsm_state_ = STANDBY;
+        steam_voltage_ = 0.0f;
+        fan_voltage_ = 0.0f;
+      } else if (steam_voltage_ == 0.0f && room_deficit < (0.5f / 1.8f)) {
+        ESP_LOGI("hapsic", "ACTIVE_CRUISE → STANDBY (satisfaction coasting, deficit=%.2f < 0.28)", room_deficit);
         fsm_state_ = STANDBY;
         steam_voltage_ = 0.0f;
         fan_voltage_ = 0.0f;
@@ -1133,14 +1281,6 @@ void HapsicController::evaluate_fsm() {
         ESP_LOGI("hapsic", "ACTIVE_CRUISE → TURBO_PENDING");
         fsm_state_ = TURBO_PENDING;
         turbo_wait_ticks_ = 0;
-      } else if (human_deficit < -0.555f) {  // -1.0 F above human goal only
-        ESP_LOGI("hapsic", "ACTIVE_CRUISE → HYGIENIC_PURGE (surplus=%.1f)", -human_deficit);
-        fsm_state_ = HYGIENIC_PURGE;
-        purge_ticks_ = 0;
-        steam_voltage_ = 0.0f;
-        fan_voltage_ = 9.0f;
-        integrator_a_ = 0.0f;
-        integrator_b_ = 0.0f;
       }
       break;
 
@@ -1222,7 +1362,7 @@ void HapsicController::execute_loop_a() {
   // PRD Strict Eq: Output_DP = Active_Target_DP + (2.0 * Error) + (0.1 *
   // Integrator_A)
   float p_term = KP_A * error;
-  float proposed_val = active_target_dp + p_term + (KI_A * integrator_a_);
+  float proposed_val = active_target_dp + p_term + (KI_A * (integrator_a_ + (error * dt_factor)));
 
   float min_clamp = std::max(MIN_DUCT_DP, supply_dp_);
   float max_clamp = MAX_DUCT_DP;
@@ -1239,7 +1379,7 @@ void HapsicController::execute_loop_a() {
              (!eco_target_active_ || active_target_dp > (max_achievable_dp_ + (0.1f / 1.8f))) && error > 0) {
     // Feasibility Freeze
   } else if (recovery_.record.mode == RecoveryMode::NORMAL) {
-    integrator_a_ += error;
+    integrator_a_ += error * dt_factor;
   }
 
   target_duct_dp_ =
@@ -1315,11 +1455,12 @@ float HapsicController::stasis_ignition_voltage() {
 bool HapsicController::release_owned_high(const char *reason) {
   if (!fan_optimizer_owned_high_)
     return false;
-  fan_optimizer_owned_high_ = false;
-  const bool balanced = std::isfinite(supply_flow_) && std::isfinite(extract_flow_) &&
-                        std::abs(extract_flow_ - supply_flow_) <= 0.05f * supply_flow_;
+  const bool valid_flows = std::isfinite(supply_flow_) && std::isfinite(extract_flow_) && supply_flow_ > 0.0f;
+  const bool balanced = valid_flows && std::abs(extract_flow_ - supply_flow_) <= 0.05f * supply_flow_;
   const bool in_ramp_grace = (static_cast<int>(tick_counter_) - fan_optimizer_last_switch_ticks_) < 12;
   if (balanced && (supply_flow_ > 420.0f || (in_ramp_grace && supply_flow_ >= 220.0f))) {
+    fan_optimizer_owned_high_ = false;
+    fan_handback_retry_ticks_ = 0;
     const std::string restore = (fan_optimizer_pre_high_speed_ == "Low" || fan_optimizer_pre_high_speed_ == "Medium")
                                     ? fan_optimizer_pre_high_speed_
                                     : "Medium";
@@ -1331,6 +1472,16 @@ bool HapsicController::release_owned_high(const char *reason) {
     }
     ESP_LOGI("hapsic", "FAN OPTIMIZER HANDBACK: High -> %s (reason=%s)", restore.c_str(), reason);
     return true;
+  }
+  if (balanced && !in_ramp_grace && supply_flow_ <= 420.0f) {
+    fan_optimizer_owned_high_ = false;
+    fan_handback_retry_ticks_ = 0;
+    return false;
+  }
+  fan_handback_retry_ticks_++;
+  if (fan_handback_retry_ticks_ >= FAN_HANDBACK_MAX_RETRIES) {
+    fan_optimizer_owned_high_ = false;
+    fan_handback_retry_ticks_ = 0;
   }
   return false;
 }
@@ -1560,8 +1711,10 @@ void HapsicController::run_fan_optimizer() {
   if (choice == "High") {
     fan_optimizer_owned_high_ = true;
     fan_optimizer_pre_high_speed_ = "Medium";
+    fan_handback_retry_ticks_ = 0;
   } else {
     fan_optimizer_owned_high_ = false;
+    fan_handback_retry_ticks_ = 0;
   }
   fan_optimizer_last_switch_ticks_ = static_cast<int>(tick_counter_);
   refill_peak_rh_ = NAN;
@@ -1598,8 +1751,14 @@ void HapsicController::update_anti_cycle_state(bool was_firing) {
 }
 
 void HapsicController::execute_loop_b() {
-  float KP_B = 0.1f;
+  float KP_B = 0.10f;
   float KI_B = 0.02f;
+  if (kp_b_number_ && std::isfinite(kp_b_number_->state)) {
+    KP_B = kp_b_number_->state;
+  }
+  if (ki_b_number_ && std::isfinite(ki_b_number_->state)) {
+    KI_B = ki_b_number_->state;
+  }
 
   // 1. Phase 0 (Memory)
   if (steam_voltage_ == 0.0f) {
@@ -1609,6 +1768,7 @@ void HapsicController::execute_loop_b() {
   }
   if (zero_volt_ticks_ >= 180) {
     boil_achieved_ = false;
+    warm_boot_pending_ = false;
   }
 
   const float prev_voltage = steam_voltage_;
@@ -1671,14 +1831,16 @@ void HapsicController::execute_loop_b() {
   // Use learned boiler curve when trained, falls back to linear model
   v_ff_ = voltage_for_steam_rate(lbs_hr_req);
 
-  // Error & Deadband
-  float error = effective_target_dp - duct_dp_;
-  if (std::abs(error) < DEADBAND)
-    error = 0.0f;
+  // Error & Deadband (convert C error to F so KP_B / KI_B match Python Digital Twin volts/degF)
+  float error_c = effective_target_dp - duct_dp_;
+  if (std::abs(error_c) < DEADBAND)
+    error_c = 0.0f;
+  float error_f = error_c * 1.8f;
 
   // 2. Continuous Ideal PID
-  float p_term = KP_B * error;
-  ideal_voltage_ = std::min(9.5f, v_ff_ + p_term + (KI_B * integrator_b_));
+  float p_term = KP_B * error_f;
+  float raw_ideal_voltage = v_ff_ + p_term + (KI_B * integrator_b_);
+  ideal_voltage_ = std::min(9.5f, raw_ideal_voltage);
 
 #ifdef DESK_MODE
   // Shadow Integrator (Mode C): Override integrator to track production
@@ -1686,17 +1848,18 @@ void HapsicController::execute_loop_b() {
   if (recovery_.record.mode == RecoveryMode::NORMAL && shadow_mode_active_ && shadow_prod_voltage_ >= 0.0f &&
       (now_ms - shadow_last_update_ms_) < 30000) {
     // Back-compute integrator so ideal_voltage matches production output
-    if (KI_B > 0.001f) {
+    if (KI_B > 1e-6f) {
       integrator_b_ = (shadow_prod_voltage_ - v_ff_ - p_term) / KI_B;
     }
-    ideal_voltage_ = std::min(9.5f, v_ff_ + p_term + (KI_B * integrator_b_));
+    raw_ideal_voltage = v_ff_ + p_term + (KI_B * integrator_b_);
+    ideal_voltage_ = std::min(9.5f, raw_ideal_voltage);
     ESP_LOGD("hapsic", "SHADOW: prod=%.1fV → integ=%.1f ideal=%.1fV", shadow_prod_voltage_, integrator_b_,
              ideal_voltage_);
   }
 #endif
 
-  float quantized_target = roundf(ideal_voltage_ * 2.0f) / 2.0f;
-  recovery_demand_ = ideal_voltage_ >= 3.5f;
+  float quantized_target = roundf(raw_ideal_voltage * 2.0f) / 2.0f;
+  recovery_demand_ = raw_ideal_voltage >= 3.5f;
   if (recovery_.record.mode != RecoveryMode::NORMAL) {
     anti_cycle_braked_ = false;
     return;
@@ -1706,40 +1869,41 @@ void HapsicController::execute_loop_b() {
   bool shattered_this_tick = false;
   bool warm_restarted_this_tick = false;
   const bool pre_boil = boil_achieved_;
+  const bool pre_warm_boot_pending = warm_boot_pending_;
   bool anti_short_cycle_active = false;
   active_limit_ = "NONE";
 
   // 3. Universal 5-minute ASCT lockout after any prior firing + Phase 1/2/3 sequencer
   if (prev_voltage == 0.0f && quantized_target >= 3.5f) {
-    if (ever_fired_ && zero_volt_ticks_ < 60) {
+    if ((warm_boot_pending_ && boil_achieved_) || (!boil_achieved_ && !ever_fired_ && duct_is_already_steaming())) {
+      warm_boot_pending_ = false;
+      next_voltage = SOLENOID_MIN;
+      stasis_active_ = false;
+      stasis_timer_sec_ = 0;
+      boil_achieved_ = true;
+      shattered_this_tick = true;
+      warm_restarted_this_tick = true;
+      integrator_b_ = (KI_B > 1e-6f) ? std::max(0.0f, (SOLENOID_MIN - v_ff_ - p_term) / KI_B) : 0.0f;
+      upward_rate_ticks_ = 0;
+      downward_rate_ticks_ = 0;
+      curve_last_bin_ = 0;
+      curve_bin_dwell_sec_ = 0.0f;
+      curve_settle_required_sec_ = BOILER_CURVE_STEP_DOWN_SETTLE_SEC;
+      fan_ignition_settle_until_ticks_ = static_cast<int>(tick_counter_) + IGNITION_FAN_SETTLE_TICKS;
+      active_limit_ = "WARM_RESTART";
+    } else if (ever_fired_ && zero_volt_ticks_ < 60) {
       anti_short_cycle_active = true;
       next_voltage = 0.0f;
       active_limit_ = "ASCT_LOCKOUT";
     } else if (!boil_achieved_) {
-      if (!ever_fired_ && duct_is_already_steaming()) {
-        next_voltage = SOLENOID_MIN;
-        stasis_active_ = false;
-        stasis_timer_sec_ = 0;
-        boil_achieved_ = true;
-        shattered_this_tick = true;
-        warm_restarted_this_tick = true;
-        integrator_b_ = std::max(0.0f, (SOLENOID_MIN - v_ff_ - p_term) / KI_B);
-        upward_rate_ticks_ = 0;
-        downward_rate_ticks_ = 0;
-        curve_last_bin_ = 0;
-        curve_bin_dwell_sec_ = 0.0f;
-        curve_settle_required_sec_ = BOILER_CURVE_STEP_DOWN_SETTLE_SEC;
-        fan_ignition_settle_until_ticks_ = static_cast<int>(tick_counter_) + IGNITION_FAN_SETTLE_TICKS;
-        active_limit_ = "WARM_RESTART";
-      } else {
-        stasis_voltage_ = stasis_ignition_voltage();
-        next_voltage = stasis_voltage_;
-        stasis_active_ = true;
-        stasis_timer_sec_ = 180;
-        upward_rate_ticks_ = 0;
-        downward_rate_ticks_ = 0;
-      }
+      stasis_voltage_ = stasis_ignition_voltage();
+      next_voltage = stasis_voltage_;
+      stasis_active_ = true;
+      stasis_timer_sec_ = STASIS_DURATION_SEC;
+      upward_rate_ticks_ = 0;
+      downward_rate_ticks_ = 0;
     } else if (zero_volt_ticks_ >= 60) {
+      warm_boot_pending_ = false;
       next_voltage = 3.5f;  // Min-Fire Bypass
       upward_rate_ticks_ = 0;
       downward_rate_ticks_ = 0;
@@ -1753,11 +1917,11 @@ void HapsicController::execute_loop_b() {
   else if (stasis_active_) {
     next_voltage = stasis_voltage_;
     integrator_b_ = 0.0f;
-    stasis_timer_sec_ -= (int)dt_;
+    stasis_timer_sec_ -= std::max(1, static_cast<int>(std::lround(dt_)));
 
-    if (duct_derivative_ >= 1.0f || stasis_timer_sec_ <= 0) {
+    if (duct_derivative_ >= LOW_DOWNSHIFT_MAX_DUCT_DERIV_C || stasis_timer_sec_ <= 0) {
       // Shatter
-      integrator_b_ = std::max(0.0f, (stasis_voltage_ - v_ff_ - p_term) / KI_B);
+      integrator_b_ = (KI_B > 1e-6f) ? std::max(0.0f, (stasis_voltage_ - v_ff_ - p_term) / KI_B) : 0.0f;
       stasis_active_ = false;
       boil_achieved_ = true;
       shattered_this_tick = true;
@@ -1855,9 +2019,9 @@ void HapsicController::execute_loop_b() {
     }
   }
 
-  // Adaptive startup plume screen on restarts after any prior firing
+  // Adaptive startup plume screen on restarts after any prior firing (skip when boiler is already boiling)
   bool startup_screen_blocked = false;
-  if (ever_fired_ && prev_voltage < SOLENOID_MIN && next_voltage >= SOLENOID_MIN) {
+  if (ever_fired_ && !warm_restarted_this_tick && prev_voltage < SOLENOID_MIN && next_voltage >= SOLENOID_MIN) {
     if (startup_plume_saturates()) {
       next_voltage = 0.0f;
       stasis_active_ = false;
@@ -1870,6 +2034,7 @@ void HapsicController::execute_loop_b() {
 
   if (warm_restarted_this_tick && next_voltage < SOLENOID_MIN) {
     boil_achieved_ = pre_boil;
+    warm_boot_pending_ = pre_warm_boot_pending;
     shattered_this_tick = false;
     integrator_b_ = pre_integrator_b;
     curve_last_bin_ = -2;
@@ -1882,27 +2047,27 @@ void HapsicController::execute_loop_b() {
   if (anti_short_cycle_active || startup_screen_blocked || refill_freeze_active) {
     integrator_b_ = pre_integrator_b;
   } else if (!stasis_active_ && !shattered_this_tick) {
-    if (next_voltage < ideal_voltage_ && error > 0) {
+    if (next_voltage < raw_ideal_voltage && error_f > 0.0f) {
       if (next_voltage == 0.0f) {
-        integrator_b_ += error;  // Escape min-fire
+        integrator_b_ += error_f * dt_factor;  // Escape min-fire
       }
-    } else if (next_voltage > ideal_voltage_ && error < 0) {
+    } else if (next_voltage > raw_ideal_voltage && error_f < 0.0f) {
       // Freeze
     } else {
-      integrator_b_ += error;
+      integrator_b_ += error_f * dt_factor;
     }
   }
 
   if (taper_clamped) {
     integrator_b_ = std::min(integrator_b_, pre_integrator_b);
     if (next_voltage >= SOLENOID_MIN) {
-      const float max_i = std::max(0.0f, (next_voltage - v_ff_ - p_term) / KI_B);
+      const float max_i = (KI_B > 1e-6f) ? std::max(0.0f, (next_voltage - v_ff_ - p_term) / KI_B) : 0.0f;
       integrator_b_ = std::min(integrator_b_, max_i);
     }
   } else if (cap_78_active && !refill_freeze_active && std::isfinite(raw_rh) &&
              std::max(duct_rh_, raw_rh) >= NEAR_CEILING_RH) {
     const float cruise_v_cap = std::min(9.5f, std::max(prev_voltage, v_ff_) + 0.5f);
-    const float max_i_cruise = std::max(0.0f, (cruise_v_cap - v_ff_ - p_term) / KI_B);
+    const float max_i_cruise = (KI_B > 1e-6f) ? std::max(0.0f, (cruise_v_cap - v_ff_ - p_term) / KI_B) : 0.0f;
     integrator_b_ = std::min(integrator_b_, max_i_cruise);
   }
 
@@ -2040,15 +2205,17 @@ void HapsicController::restore_learning() {
   // deliberately separate from legacy hapsic_leakage_v1 unnormalized effective leakage).
   leakage_pref_ = global_preferences->make_preference<HapsicLeakageV2>(fnv1_hash("hapsic_leakage_v2"));
   leakage_pref_ready_ = true;
-  HapsicLeakageV2 leak;
-  if (leakage_pref_.load(&leak) && leak.version == 2 && std::isfinite(leak.leakage_m3_h) &&
-      std::isfinite(leak.ema_num) && std::isfinite(leak.ema_grad) && leak.leakage_m3_h >= ADAPTIVE_LEAKAGE_MIN_M3H &&
-      leak.leakage_m3_h <= ADAPTIVE_LEAKAGE_MAX_M3H && leak.ema_grad > 1e-6f) {
-    natural_infiltration_cfm_ = leak.leakage_m3_h * 0.5886f;
-    effective_leakage_m3_h_ = effective_leakage_m3_h();
-    ema_leak_num_ = leak.ema_num;
-    ema_leak_grad_ = leak.ema_grad;
-    adaptive_leakage_windows_ = leak.windows;
+  if (!adaptive_leakage_pinned_) {
+    HapsicLeakageV2 leak;
+    if (leakage_pref_.load(&leak) && leak.version == 2 && std::isfinite(leak.leakage_m3_h) &&
+        std::isfinite(leak.ema_num) && std::isfinite(leak.ema_grad) && leak.leakage_m3_h >= ADAPTIVE_LEAKAGE_MIN_M3H &&
+        leak.leakage_m3_h <= ADAPTIVE_LEAKAGE_MAX_M3H && leak.ema_grad > 1e-6f) {
+      natural_infiltration_cfm_ = leak.leakage_m3_h * 0.5886f;
+      effective_leakage_m3_h_ = effective_leakage_m3_h();
+      ema_leak_num_ = leak.ema_num;
+      ema_leak_grad_ = leak.ema_grad;
+      adaptive_leakage_windows_ = leak.windows;
+    }
   }
 }
 void HapsicController::checkpoint_learning() {
@@ -2087,6 +2254,12 @@ float HapsicController::adaptive_leakage_steam_lb_h() const {
 }
 
 void HapsicController::update_adaptive_leakage() {
+  if (adaptive_leakage_pinned_) {
+    return;
+  }
+  if (fsm_state_ != FAULT && fsm_state_ != MAINTENANCE_LOCKOUT && std::isfinite(dt_) && dt_ <= 0.0f) {
+    return;
+  }
   const float steam_lb_h = adaptive_leakage_steam_lb_h();
   if (fsm_state_ == FAULT || fsm_state_ == MAINTENANCE_LOCKOUT || !std::isfinite(dt_) || dt_ <= 0.0f || dt_ > 120.0f ||
       supply_flow_ < 20.0f || bypass_pct_ > 5.0f || !std::isfinite(room_w_) || !std::isfinite(supply_w_) ||
@@ -2121,12 +2294,14 @@ void HapsicController::update_adaptive_leakage() {
   const double leak_kg = leak_int_steam_kg_ - leak_int_vent_kg_ - d_store_kg;
   const double mean_steam = leak_int_steam_kg_ / window_h;
   const double mean_grad = leak_int_grad_ / window_h;
+  const double mean_grad_wf =
+      (std::isfinite(leak_int_grad_wf_) && window_h > 0.0) ? (leak_int_grad_wf_ / window_h) : NAN;
 
-  if (std::isfinite(leak_kg) && std::isfinite(mean_steam) && std::isfinite(mean_grad) &&
+  if (std::isfinite(leak_kg) && std::isfinite(mean_steam) && std::isfinite(mean_grad) && std::isfinite(mean_grad_wf) &&
       mean_steam >= static_cast<double>(ADAPTIVE_LEAKAGE_MIN_STEAM_KG_H) &&
-      mean_grad >= static_cast<double>(ADAPTIVE_LEAKAGE_MIN_GRAD)) {
-    const double denom_gwf =
-        (std::isfinite(leak_int_grad_wf_) && leak_int_grad_wf_ > 1e-9) ? leak_int_grad_wf_ : leak_int_grad_;
+      mean_grad >= static_cast<double>(ADAPTIVE_LEAKAGE_MIN_GRAD) &&
+      mean_grad_wf >= static_cast<double>(ADAPTIVE_LEAKAGE_MIN_GRAD * WIND_FACTOR_MIN)) {
+    const double denom_gwf = leak_int_grad_wf_;
     const double q_win = std::max(static_cast<double>(ADAPTIVE_LEAKAGE_WIN_CLIP_LO),
                                   std::min(static_cast<double>(ADAPTIVE_LEAKAGE_WIN_CLIP_HI), leak_kg / denom_gwf));
     const double alpha_steady = std::min(1.0, window_h / static_cast<double>(ADAPTIVE_LEAKAGE_TAU_H));
@@ -2237,12 +2412,8 @@ void HapsicController::run_diagnostics() {
   } else if (last_measured_steam_ > 0.0f) {
     effective_steam_lbs_hr = last_measured_steam_;
   } else {
-    int bin_idx = boiler_curve_bin_idx(steam_voltage_);
-    if (bin_idx >= 0 && boiler_curve_counts_[bin_idx] >= BOILER_CURVE_MIN_SAMPLES && boiler_curve_[bin_idx] > 0.0f) {
-      effective_steam_lbs_hr = boiler_curve_[bin_idx];
-    } else {
-      effective_steam_lbs_hr = steam_mass_kg_hr_ / 0.453592f;
-    }
+    const float expected_curve = expected_steam_at_voltage(steam_voltage_);
+    effective_steam_lbs_hr = (expected_curve > 0.0f) ? expected_curve : (steam_mass_kg_hr_ / 0.453592f);
   }
   effective_steam_lbs_hr_ = effective_steam_lbs_hr;
   net_flux_ = effective_steam_lbs_hr - (vent_loss_ + loss_infil_);
@@ -2266,11 +2437,11 @@ void HapsicController::update_economy_advisory() {
 
   bool active_steam = steam_voltage_ > 0.1f;
   float room_deficit = target_room_dp_ - room_dp_;
-  bool useful_demand = room_deficit > 0.2f;
+  bool useful_demand = room_deficit > (0.2f / 1.8f);
   economy_steaming_active_ = active_steam;
   economy_useful_demand_ = useful_demand;
   economy_passive_import_candidate_ =
-      useful_demand && economy_passive_import_lbs_hr_ >= 0.05f && outdoor_dp_ <= (target_room_dp_ + 0.28f);
+      useful_demand && economy_passive_import_lbs_hr_ >= 0.05f && outdoor_dp_ <= (target_room_dp_ + (0.5f / 1.8f));
   bool negative_net = net_flux_ <= 0.0f;
   bool severe_negative_net = net_flux_ <= -0.5f;
   bool recovering = net_flux_ > 0.25f;
@@ -2405,6 +2576,18 @@ void HapsicController::update_airflow_shadow() {
   airflow_shadow_v_ = rh >= 82 && flow <= .9f * peak ? 0 : steam_voltage_;
 }
 
+float HapsicController::effective_loop_b_target_dp() const {
+  float eff_duct_target = target_duct_dp_;
+  if (fsm_state_ == ACTIVE_CRUISE && recovery_.record.mode == RecoveryMode::NORMAL && boil_achieved_ &&
+      !stasis_active_ && steam_voltage_ >= SOLENOID_MIN && std::isfinite(ema_duct_temp_)) {
+    auto cap_psych = MagnusTetens::calculate(ema_duct_temp_, 78.0f, P_ATM);
+    if (cap_psych.is_valid) {
+      eff_duct_target = std::min(eff_duct_target, cap_psych.dew_point_c);
+    }
+  }
+  return eff_duct_target;
+}
+
 const char *HapsicController::reported_state() {
   if ((fsm_state_ == ACTIVE_CRUISE || fsm_state_ == ACTIVE_TURBO || fsm_state_ == TURBO_PENDING) &&
       (recovery_.record.mode != RecoveryMode::NORMAL || recovery_.cap == 0))
@@ -2424,18 +2607,21 @@ void HapsicController::publish_telemetry() {
   if (fault_text_)
     fault_text_->publish_state(fault_reason_);
 
-  float loop_a_error = target_room_dp_ - room_dp_;
-  float KP_A = kp_a_number_ ? kp_a_number_->state : 2.0f;
-  float KI_A = ki_a_number_ ? ki_a_number_->state : 0.1f;
+  float active_loop_a_target =
+      (eco_target_active_ && std::isfinite(effective_target_dp_)) ? effective_target_dp_ : target_room_dp_;
+  float loop_a_error = active_loop_a_target - room_dp_;
+  float KP_A = (kp_a_number_ && std::isfinite(kp_a_number_->state)) ? kp_a_number_->state : 2.0f;
+  float KI_A = (ki_a_number_ && std::isfinite(ki_a_number_->state)) ? ki_a_number_->state : 0.1f;
   float loop_a_p_term = KP_A * loop_a_error;
   float loop_a_i_term = KI_A * integrator_a_;
 
-  float loop_b_error = target_duct_dp_ - duct_dp_;
+  const float eff_duct_target = effective_loop_b_target_dp();
+  float loop_b_error = eff_duct_target - duct_dp_;
   if (std::abs(loop_b_error) < DEADBAND)
     loop_b_error = 0.0f;
-  float KP_B = kp_b_number_ ? kp_b_number_->state : 0.1f;
-  float KI_B = ki_b_number_ ? ki_b_number_->state : 0.02f;
-  float loop_b_p_term = KP_B * loop_b_error;
+  float KP_B = (kp_b_number_ && std::isfinite(kp_b_number_->state)) ? kp_b_number_->state : 0.10f;
+  float KI_B = (ki_b_number_ && std::isfinite(ki_b_number_->state)) ? ki_b_number_->state : 0.02f;
+  float loop_b_p_term = KP_B * (loop_b_error * 1.8f);
   float loop_b_i_term = KI_B * integrator_b_;
 
   // ESP32 API Opt-In Telemetry
@@ -2525,7 +2711,7 @@ void HapsicController::publish_telemetry() {
 #ifdef DESK_MODE
     mqtt::global_mqtt_client->publish("hapsic-desk/telemetry/state", json);
 #else
-    mqtt::global_mqtt_client->publish("hapsic/telemetry/state", json);
+    mqtt::global_mqtt_client->publish("hapsic-plc/telemetry/state", json);
 #endif
   }
 #endif
@@ -2551,18 +2737,21 @@ std::string HapsicController::legacy_telemetry_json() {
   std::string loss = numeric(vent_loss_), flux = numeric(net_flux_);
   std::string ratio = chi_eligible_ ? numeric(chi_instant_) : "null";
   std::string measured = chi_eligible_ ? numeric(last_measured_steam_) : "null";
-  float loop_a_error = target_room_dp_ - room_dp_;
-  float KP_A = kp_a_number_ ? kp_a_number_->state : 2.0f;
-  float KI_A = ki_a_number_ ? ki_a_number_->state : 0.1f;
+  float active_loop_a_target =
+      (eco_target_active_ && std::isfinite(effective_target_dp_)) ? effective_target_dp_ : target_room_dp_;
+  float loop_a_error = active_loop_a_target - room_dp_;
+  float KP_A = (kp_a_number_ && std::isfinite(kp_a_number_->state)) ? kp_a_number_->state : 2.0f;
+  float KI_A = (ki_a_number_ && std::isfinite(ki_a_number_->state)) ? ki_a_number_->state : 0.1f;
   float loop_a_p_term = KP_A * loop_a_error;
   float loop_a_i_term = KI_A * integrator_a_;
 
-  float loop_b_error = target_duct_dp_ - duct_dp_;
+  const float eff_duct_target = effective_loop_b_target_dp();
+  float loop_b_error = eff_duct_target - duct_dp_;
   if (std::abs(loop_b_error) < DEADBAND)
     loop_b_error = 0.0f;
-  float KP_B = kp_b_number_ ? kp_b_number_->state : 0.1f;
-  float KI_B = ki_b_number_ ? ki_b_number_->state : 0.02f;
-  float loop_b_p_term = KP_B * loop_b_error;
+  float KP_B = (kp_b_number_ && std::isfinite(kp_b_number_->state)) ? kp_b_number_->state : 0.10f;
+  float KI_B = (ki_b_number_ && std::isfinite(ki_b_number_->state)) ? ki_b_number_->state : 0.02f;
+  float loop_b_p_term = KP_B * (loop_b_error * 1.8f);
   float loop_b_i_term = KI_B * integrator_b_;
 
   float prod_eff = 0.0f;
@@ -2577,14 +2766,24 @@ std::string HapsicController::legacy_telemetry_json() {
   } else {
     std::snprintf(wind_buf, sizeof(wind_buf), "null");
   }
-  char json[3072];
+  const float reported_wind_factor = adaptive_leakage_pinned_ ? 1.0f : leakage_wind_factor_;
+  const char *leakage_source = adaptive_leakage_pinned_          ? "configured"
+                               : (adaptive_leakage_windows_ > 0) ? "adaptive"
+                                                                 : "prior";
+  const float steam_mass_lbs = steam_mass_kg_hr_ / 0.453592f;
+  char json[4096];
   float eco_delta_c = eco_target_active_ ? (effective_target_dp_ - target_room_dp_) : 0.0f;
   int length = snprintf(
       json, sizeof(json),
       "{"
-      "\"fsm\":{\"state\":\"%s\",\"mode\":\"%s\",\"fault_reason\":\"%s\"},"
+      "\"fsm\":{\"state\":\"%s\",\"mode\":\"%s\",\"fault_reason\":\"%s\",\"fault\":\"%s\"},"
       "\"airflow_shadow_v\":%.2f,"
       "\"recovery\":{\"state\":\"%s\",\"reason\":\"%s\",\"remaining_s\":%.0f,\"reference_m3h\":%.3f,\"cap_v\":%.1f},"
+      "\"process\":{\"user_target\":%.2f,\"effective_target\":%.2f,\"eco_target_active\":%s,"
+      "\"eco_target_delta_c\":%.2f,\"eco_target_reason\":\"%s\",\"eco_target_last_transition\":\"%s\","
+      "\"is_infeasible\":%s,\"max_achievable\":%.2f,\"max_achievable_dp\":%.2f,"
+      "\"room_deficit\":%.2f,\"duct_target\":%.2f,\"structure_velocity\":%.2f,"
+      "\"stasis_active\":%s,\"duct_derivative\":%.2f,\"is_boiling\":%s},"
       "\"feasibility\":{\"max_achievable_dp\":%.2f,\"is_infeasible\":%s,"
       "\"effective_target_dp\":%.2f,\"eco_target_active\":%s,\"eco_target_delta_c\":%.2f,"
       "\"eco_target_reason\":\"%s\",\"eco_target_last_transition\":\"%s\","
@@ -2592,7 +2791,7 @@ std::string HapsicController::legacy_telemetry_json() {
       "\"loop_a\":{\"sp_user_target\":%.2f,\"pv_room_dp\":%.2f,\"error\":%"
       ".2f,\"p_term\":%.2f,\"i_term\":%.2f,\"integrator\":%.2f,\"is_"
       "frozen\":%s,\"output_target\":%.2f},"
-      "\"loop_b\":{\"sp_duct_target\":%.2f,\"pv_duct_dp\":%.2f,\"error\":%"
+      "\"loop_b\":{\"sp_duct_target\":%.2f,\"sp_effective_duct_target\":%.2f,\"pv_duct_dp\":%.2f,\"error\":%"
       ".2f,\"v_ff\":%.2f,\"p_term\":%.2f,\"i_term\":%.2f,\"integrator\":%."
       "2f,\"is_frozen\":%s,\"ideal_voltage\":%.2f},"
       "\"batch\":{\"boil_achieved\":%s,\"stasis_active\":%s,\"stasis_"
@@ -2600,11 +2799,11 @@ std::string HapsicController::legacy_telemetry_json() {
       "\"limiters\":{\"ceiling_volts\":%.2f,\"active_limit\":\"%s\"},"
       "\"physics\":{\"loss_vent\":%s,\"loss_infil\":%.2f,\"effective_steam_lbs_hr\":%.2f,\"flux_net\":%s,"
       "\"leakage_m3_h\":%.1f,\"leakage_base_m3_h\":%.1f,\"leakage_wind_factor\":%.3f,"
-      "\"wind_speed_mph\":%s,\"effective_duty_factor\":%.3f,"
+      "\"wind_speed_mph\":%s,\"effective_duty_factor\":%.3f,\"leakage_source\":\"%s\","
       "\"leakage_windows\":%u,\"duct_derivative\":%.2f,\"structure_velocity\":%.2f},"
-      "\"psychrometrics\":{\"pre_steam_dp\":%.2f,\"outdoor_dp\":%.2f,"
-      "\"duct_rh_ema\":%.2f,\"duct_temp_fallback_active\":%s},"
-      "\"io\":{\"volts_out\":%.2f,\"steam_mass_lbs\":%.3f},"
+      "\"psychrometrics\":{\"room_dp\":%.2f,\"pre_steam_dp\":%.2f,\"post_steam_dp\":%.2f,\"outdoor_dp\":%.2f,"
+      "\"duct_rh_ema\":%.2f,\"bypass_state\":%.1f,\"duct_temp_fallback_active\":%s},"
+      "\"io\":{\"volts_out\":%.2f,\"steam_volts\":%.2f,\"steam_mass_lbs\":%.3f,\"steam_mass\":%.3f},"
       "\"advisory\":{\"economy_active\":%s,\"economy_severe\":%s,"
       "\"steaming_active\":%s,\"useful_demand\":%s,"
       "\"passive_import_candidate\":%s,\"passive_import_lbs_hr\":%.3f,"
@@ -2612,31 +2811,40 @@ std::string HapsicController::legacy_telemetry_json() {
       "\"economy_reason\":\"%s\",\"negative_net_minutes\":%.1f,"
       "\"severe_negative_minutes\":%.1f,\"recovery_minutes\":%.1f,"
       "\"suggested_target_delta\":%.1f},"
+      "\"fan_optimizer\":{\"enabled\":%s,\"recommended\":\"%s\",\"net_low_lb_h\":%.3f,"
+      "\"net_medium_lb_h\":%.3f,\"net_high_lb_h\":%.3f,\"owned_high\":%s,\"reason\":\"%s\"},"
       "\"health\":{\"math_revision\":2,\"chi_eligible\":%s,\"chi_ratio\":%s,\"chi_ema\":%.4f,"
       "\"boil_status\":\"%s\",\"effective_max_capacity\":%.3f,"
       "\"measured_steam_lbs_hr\":%s,\"production_efficiency\":%.1f,"
       "\"boiler_curve\":[%.3f,%.3f,%.3f,%.3f],"
       "\"boiler_curve_samples\":[%u,%u,%u,%u]}"
       "}",
-      reported_state(), state_name(fsm_state_), fault_reason_.c_str(), airflow_shadow_v_, recovery_.name(),
-      recovery_.reason, recovery_.remaining, recovery_.record.reference, recovery_.cap, max_achievable_dp_,
-      is_target_infeasible_ ? "true" : "false", effective_target_dp_, eco_target_active_ ? "true" : "false",
+      reported_state(), state_name(fsm_state_), fault_reason_.c_str(), fault_reason_.c_str(), airflow_shadow_v_,
+      recovery_.name(), recovery_.reason, recovery_.remaining, recovery_.record.reference, recovery_.cap,
+      target_room_dp_, active_loop_a_target, eco_target_active_ ? "true" : "false", eco_delta_c,
+      eco_target_reason_.c_str(), eco_target_last_transition_.c_str(), is_target_infeasible_ ? "true" : "false",
+      max_achievable_dp_, max_achievable_dp_, target_room_dp_ - room_dp_, target_duct_dp_, structure_velocity_,
+      stasis_active_ ? "true" : "false", duct_derivative_, boil_achieved_ ? "true" : "false", max_achievable_dp_,
+      is_target_infeasible_ ? "true" : "false", active_loop_a_target, eco_target_active_ ? "true" : "false",
       eco_delta_c, eco_target_reason_.c_str(), eco_target_last_transition_.c_str(), total_loss_cfm_, target_room_dp_,
       room_dp_, loop_a_error, loop_a_p_term, loop_a_i_term, integrator_a_, "false", target_duct_dp_, target_duct_dp_,
-      duct_dp_, loop_b_error, v_ff_, loop_b_p_term, loop_b_i_term, integrator_b_, "false", ideal_voltage_,
-      boil_achieved_ ? "true" : "false", stasis_active_ ? "true" : "false", stasis_timer_sec_, zero_volt_ticks_,
-      ceiling_volts_, active_limit_.c_str(), loss.c_str(), loss_infil_, effective_steam_lbs_hr_, flux.c_str(),
-      effective_leakage_m3_h(), natural_infiltration_cfm_ / 0.5886f, leakage_wind_factor_, wind_buf,
-      effective_duty_factor_, adaptive_leakage_windows_, duct_derivative_, structure_velocity_, supply_dp_, outdoor_dp_,
-      duct_rh_, duct_temp_fallback_active_ ? "true" : "false", steam_voltage_, steam_mass_kg_hr_ / 0.453592f,
-      economy_advisory_active_ ? "true" : "false", economy_advisory_severe_ ? "true" : "false",
-      steam_voltage_ > 0.1f ? "true" : "false", economy_useful_demand_ ? "true" : "false",
-      economy_passive_import_candidate_ ? "true" : "false", economy_passive_import_lbs_hr_,
-      economy_passive_export_lbs_hr_, economy_advisory_reason_.c_str(), economy_negative_streak_sec_ / 60.0f,
-      economy_severe_streak_sec_ / 60.0f, economy_recovery_streak_sec_ / 60.0f, economy_advisory_target_delta_,
-      chi_eligible_ ? "true" : "false", ratio.c_str(), chi_ema_, boil_status_.c_str(), get_effective_max_capacity(),
-      measured.c_str(), prod_eff, boiler_curve_[0], boiler_curve_[1], boiler_curve_[2], boiler_curve_[3],
-      boiler_curve_counts_[0], boiler_curve_counts_[1], boiler_curve_counts_[2], boiler_curve_counts_[3]);
+      eff_duct_target, duct_dp_, loop_b_error, v_ff_, loop_b_p_term, loop_b_i_term, integrator_b_, "false",
+      ideal_voltage_, boil_achieved_ ? "true" : "false", stasis_active_ ? "true" : "false", stasis_timer_sec_,
+      zero_volt_ticks_, ceiling_volts_, active_limit_.c_str(), loss.c_str(), loss_infil_, effective_steam_lbs_hr_,
+      flux.c_str(), effective_leakage_m3_h(), natural_infiltration_cfm_ / 0.5886f, reported_wind_factor, wind_buf,
+      effective_duty_factor_, leakage_source, adaptive_leakage_windows_, duct_derivative_, structure_velocity_,
+      room_dp_, supply_dp_, duct_dp_, outdoor_dp_, duct_rh_, bypass_pct_, duct_temp_fallback_active_ ? "true" : "false",
+      steam_voltage_, steam_voltage_, steam_mass_lbs, steam_mass_lbs, economy_advisory_active_ ? "true" : "false",
+      economy_advisory_severe_ ? "true" : "false", steam_voltage_ > 0.1f ? "true" : "false",
+      economy_useful_demand_ ? "true" : "false", economy_passive_import_candidate_ ? "true" : "false",
+      economy_passive_import_lbs_hr_, economy_passive_export_lbs_hr_, economy_advisory_reason_.c_str(),
+      economy_negative_streak_sec_ / 60.0f, economy_severe_streak_sec_ / 60.0f, economy_recovery_streak_sec_ / 60.0f,
+      economy_advisory_target_delta_, fan_optimizer_enabled_ ? "true" : "false", fan_optimizer_recommended_.c_str(),
+      fan_net_low_lb_h_, fan_net_medium_lb_h_, fan_net_high_lb_h_, fan_optimizer_owned_high_ ? "true" : "false",
+      fan_optimizer_reason_.c_str(), chi_eligible_ ? "true" : "false", ratio.c_str(), chi_ema_, boil_status_.c_str(),
+      get_effective_max_capacity(), measured.c_str(), prod_eff, boiler_curve_[0], boiler_curve_[1], boiler_curve_[2],
+      boiler_curve_[3], boiler_curve_counts_[0], boiler_curve_counts_[1], boiler_curve_counts_[2],
+      boiler_curve_counts_[3]);
 
   if (length < 0 || static_cast<size_t>(length) >= sizeof(json))
     return "{}";
@@ -2657,18 +2865,21 @@ std::string HapsicController::legacy_telemetry_json() {
 }
 
 void HapsicController::publish_terminal_heartbeat() {
-  float loop_a_p_term = (kp_a_number_ ? kp_a_number_->state : 2.0f) * (target_room_dp_ - room_dp_);
-  float loop_b_p_term = (kp_b_number_ ? kp_b_number_->state : 0.1f) *
-                        (std::abs(target_duct_dp_ - duct_dp_) < DEADBAND ? 0.0f : (target_duct_dp_ - duct_dp_));
+  const float kp_b = (kp_b_number_ && std::isfinite(kp_b_number_->state)) ? kp_b_number_->state : 0.10f;
+  const float ki_b = (ki_b_number_ && std::isfinite(ki_b_number_->state)) ? ki_b_number_->state : 0.02f;
+  const float eff_duct_sp = effective_loop_b_target_dp();
+  const float raw_b_err = eff_duct_sp - duct_dp_;
+  const float loop_b_p_term = kp_b * ((std::abs(raw_b_err) < DEADBAND ? 0.0f : raw_b_err) * 1.8f);
+  (void)loop_b_p_term;
+  (void)ki_b;
   ESP_LOGI("hapsic",
            "[HEARTBEAT] %s [Boil:%s|Stasis:%ds] | R_DP: %.1fC (SP:%.1fC, "
            "IntA:%.1f) | D_DP: %.1fC (SP:%.1fC, IntB:%.1f) | dDP/dt: %.1fC/m | "
            "Lim: %s | Out: %.1fV [FF:%.1f|P:%.1f|I:%.1f] | EcoAdv: %s neg=%.0fm severe=%.0fm delta=%.1fF",
            reported_state(), boil_achieved_ ? "1" : "0", stasis_timer_sec_, room_dp_, target_room_dp_, integrator_a_,
-           duct_dp_, target_duct_dp_, integrator_b_, duct_derivative_, active_limit_.c_str(), steam_voltage_, v_ff_,
-           loop_b_p_term, (ki_b_number_ ? ki_b_number_->state : 0.02f) * integrator_b_,
-           economy_advisory_reason_.c_str(), economy_negative_streak_sec_ / 60.0f, economy_severe_streak_sec_ / 60.0f,
-           economy_advisory_target_delta_);
+           duct_dp_, eff_duct_sp, integrator_b_, duct_derivative_, active_limit_.c_str(), steam_voltage_, v_ff_,
+           loop_b_p_term, ki_b * integrator_b_, economy_advisory_reason_.c_str(), economy_negative_streak_sec_ / 60.0f,
+           economy_severe_streak_sec_ / 60.0f, economy_advisory_target_delta_);
 }
 
 // =============================================================================
@@ -2689,7 +2900,6 @@ void HapsicController::update_display() {
 #ifdef USE_ESP32
   if (!M5StamPLC_ptr)
     return;
-  uint8_t current_state = fsm_state_;
   M5StamPLC.Display.fillScreen(TFT_BLACK);
 
   // Top Bar (Status)
@@ -2709,24 +2919,23 @@ void HapsicController::update_display() {
     M5StamPLC.Display.printf("STATE: %s", reported_state());
   }
 
-  // Telemetry (Temps and DP)
-  M5StamPLC.Display.printf("Duct: %.1f C | RH: %.1f%%", duct_temp_, duct_rh_);
-  M5StamPLC.Display.setCursor(5, 60);
-  M5StamPLC.Display.printf("Room DP: %.1f C (Tgt: %.1f C)", room_dp_, target_room_dp_);
-
+  // Telemetry (Temps, DP, and Outputs — distinct non-overlapping rows)
+  const float active_sp =
+      (eco_target_active_ && std::isfinite(effective_target_dp_)) ? effective_target_dp_ : target_room_dp_;
   M5StamPLC.Display.setTextColor(TFT_WHITE, TFT_BLACK);
-  M5StamPLC.Display.setCursor(5, 45);
+  M5StamPLC.Display.setCursor(5, 36);
+  M5StamPLC.Display.printf("Room DP: %.1f C (Tgt: %.1f C)", room_dp_, active_sp);
+
+  M5StamPLC.Display.setCursor(5, 52);
   M5StamPLC.Display.printf("Duct: %.1f C | RH: %.1f%%", duct_temp_, duct_rh_);
 
-  M5StamPLC.Display.setCursor(5, 60);
+  M5StamPLC.Display.setCursor(5, 68);
   M5StamPLC.Display.printf("Stm: %.1f V | Fan: %.1f V", steam_voltage_, fan_voltage_);
 
   // Diagnostics
   M5StamPLC.Display.setTextColor(TFT_DARKGRAY);
   M5StamPLC.Display.setCursor(5, 105);
-  M5StamPLC.Display.printf("UP: %.0fs", millis() / 1000.0f);
-
-  // Frame push removed since we are drawing directly to the hardware Display
+  M5StamPLC.Display.printf("UP: %.0fs", static_cast<double>(esp_timer_get_time()) / 1e6);
 #endif
 }
 

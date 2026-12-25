@@ -52,8 +52,29 @@ variables:
     "Deadman Watchdog": "💀 Telemetry stale >120s. Controller may have crashed. Check system logs."
   fault_reason: "{{ states('sensor.hapsic_fault_reason') }}"
   fault_msg: >-
-    {{ fault_messages.get(fault_reason,
-       '🔧 Unknown fault: ' ~ fault_reason ~ '. Check HAPSIC logs.') }}
+    {% set fr = fault_reason | string %}
+    {% set fr_low = fr | lower %}
+    {% if fr.startswith('Zero Flow') %}
+      {{ fault_messages['Zero Flow'] }} ({{ fr }})
+    {% elif 'economizer bypass' in fr_low %}
+      {{ fault_messages['Economizer Bypass'] }} ({{ fr }})
+    {% elif 'clogged filter' in fr_low %}
+      {{ fault_messages['CLOGGED FILTER'] }} ({{ fr }})
+    {% elif fr.startswith('Defrost') %}
+      {{ fault_messages['Defrost Active'] }} ({{ fr }})
+    {% elif fr.startswith('Deadman Watchdog') %}
+      {{ fault_messages['Deadman Watchdog'] }} ({{ fr }})
+    {% elif 'duct rh sensor' in fr_low %}
+      {{ fault_messages['Duct RH Sensor Failure'] }}
+    {% elif 'shelly offline' in fr_low %}
+      {{ fault_messages['Shelly Offline'] }}
+    {% elif 'sensor' in fr_low or 'invalid target' in fr_low or 'invalid nameplate' in fr_low or 'supply flow unavailable' in fr_low or 'extract flow or bypass unavailable' in fr_low or 'relative humidity outside' in fr_low or 'invalid configured control gain' in fr_low %}
+      {{ fault_messages['Sensor Failure'] }} ({{ fr }})
+    {% elif 'output command' in fr_low or 'initialization failed' in fr_low or 'control exception' in fr_low or 'user_e_stop' in fr_low %}
+      🔴 Controller safety lockout: {{ fr }}. Check HAPSIC logs and manual re-arm status.
+    {% else %}
+      {{ fault_messages.get(fr, '🔧 Unknown fault: ' ~ fr ~ '. Check HAPSIC logs.') }}
+    {% endif %}
   shelly_msg: "{{ fault_messages.get('Shelly Offline') }}"
 
 mode: single
@@ -62,7 +83,9 @@ max_exceeded: silent
 triggers:
   - trigger: state
     entity_id: sensor.hapsic_fsm_state
-    to: "FAULT"
+    to:
+      - "FAULT"
+      - "MAINTENANCE_LOCKOUT"
     id: "fsm_fault"
 
   - trigger: state

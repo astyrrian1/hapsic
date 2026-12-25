@@ -58,7 +58,6 @@ def check_telemetry_schema_integrity():
     controller.bypass_state = 0.0
     controller.duct_temp_fallback_active = True
     controller.fsm_state = "ACTIVE_CRUISE"
-    controller.room_dp_buffer = [39.0, 39.5, 40.0]
 
     # Mock some state dependency methods
     controller.get_effective_max_capacity = MagicMock(return_value=4.61)

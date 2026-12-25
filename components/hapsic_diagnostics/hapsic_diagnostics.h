@@ -179,13 +179,14 @@ class DiagnosticComponent : public PollingComponent {
         storage_error_ = true;
       last_checkpoint_ = mono;
     }
-    std::string payload = observer_.json(utc);
-    payload.pop_back();
+    std::string forecast;
     // Only compare the forecast for a recent production frame. The local
     // simulation can have different demand and must not borrow its result.
     if (remote_command_ && !frame_.fault && !frame_.command_uncertain && std::isfinite(utc) && utc >= forecast_time_ &&
         utc - forecast_time_ <= 15)
-      payload += ",\"forecast\":" + forecast_json(forecast_input_);
+      forecast = forecast_json(forecast_input_);
+    std::string payload = observer_.json(utc, forecast);
+    payload.pop_back();
     payload += ",\"producer_id\":\"" + producer_ + "\",\"boot_id\":\"" + boot_ +
                "\",\"sequence\":" + std::to_string(++sequence_) +
                ",\"published_at\":" + (std::isfinite(utc) ? std::to_string(utc) : "null") +

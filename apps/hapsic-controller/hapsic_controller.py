@@ -1547,6 +1547,9 @@ class HapsicController(hass.Hass):
     DUTY_OBS_WINDOW_TICKS = 720                 # 60 min rolling window (5s ticks) for observed canister duty cycle
     DUTY_OBS_MIN_FACTOR = 0.65                  # Lower bound on observed duty factor
     DUTY_IDLE_RESET_TICKS = 180                 # 15 min non-demanding resets stale observed duty back to 0.90
+    DUTY_REHEAT_PAUSE_TICKS = 12                # >=60s pause at 0 V triggers post-0V warm-reheat settle window
+    DUTY_REHEAT_SETTLE_SEC = 180.0              # 180s post-0V settle window before sampling observed duty factor
+    FAN_HANDBACK_MAX_RETRIES = 12               # 60s bounded retry window when waiting for Boost/spin-down exit
     WIND_STACK_CS = 0.0299                      # ASHRAE 2-story shelter class 3 stack coeff (CFM^2 / in^4 / F)
     WIND_STACK_CW = 0.0086                      # ASHRAE 2-story shelter class 3 wind coeff (CFM^2 / in^4 / mph^2)
     WIND_STACK_REF_DT_F = 25.0                  # Calm reference indoor-outdoor delta-T (F)
@@ -1851,21 +1854,48 @@ class HapsicController(hass.Hass):
     def _expected_steam_at_voltage(self, voltage):
         if not math.isfinite(voltage) or voltage < 3.5:
             return 0.0
-        bin_idx = self._boiler_curve_bin_idx(voltage)
-        if (
-            bin_idx >= 0
-            and self.boiler_curve_counts[bin_idx] >= self.BOILER_CURVE_MIN_SAMPLES
-            and math.isfinite(self.boiler_curve[bin_idx])
-            and self.boiler_curve[bin_idx] > 0.0
-        ):
-            return self.boiler_curve[bin_idx]
-        cap = self.get_effective_max_capacity()
-        return max(0.0, (voltage / 10.0) * cap) if math.isfinite(cap) else 0.0
+        trained = [
+            (self.BOILER_CURVE_BANDS[i][1], float(self.boiler_curve[i]))
+            for i in range(self.BOILER_CURVE_BINS)
+            if (
+                i < len(self.boiler_curve_counts)
+                and i < len(self.boiler_curve)
+                and self.boiler_curve_counts[i] >= self.BOILER_CURVE_MIN_SAMPLES
+                and math.isfinite(self.boiler_curve[i])
+                and self.boiler_curve[i] > 0.0
+            )
+        ]
+        if not trained:
+            cap = self.get_effective_max_capacity()
+            return max(0.0, (voltage / 10.0) * cap) if math.isfinite(cap) else 0.0
+        v_clamped = min(9.5, float(voltage))
+        if v_clamped <= trained[0][0]:
+            return max(0.0, (v_clamped / trained[0][0]) * trained[0][1])
+        for idx in range(1, len(trained)):
+            v_hi, r_hi = trained[idx]
+            if v_clamped <= v_hi:
+                v_lo, r_lo = trained[idx - 1]
+                frac = (v_clamped - v_lo) / (v_hi - v_lo)
+                return max(0.0, r_lo + frac * (r_hi - r_lo))
+        v_last, r_last = trained[-1]
+        scaled = r_last * (v_clamped / v_last)
+        eff_cap = self.get_effective_max_capacity()
+        nameplate = float(getattr(self, "MAX_CAPACITY", 0.0))
+        max_cap = max(
+            nameplate if math.isfinite(nameplate) else 0.0,
+            eff_cap if math.isfinite(eff_cap) else 0.0,
+        )
+        if max_cap > 0.0:
+            scaled = min(scaled, max_cap)
+        return max(0.0, scaled)
 
     def _reset_observed_duty_factor(self):
         if hasattr(self, "_duty_ratios"):
             self._duty_ratios.clear()
         self._duty_idle_ticks = 0
+        self._duty_last_volts = 0.0
+        self._duty_zero_ticks = 0
+        self._duty_reheat_settle_sec = 0.0
         self.effective_duty_factor = self.SUSTAINED_DUTY_FACTOR
 
     def _update_observed_duty_factor(self):
@@ -1880,6 +1910,27 @@ class HapsicController(hass.Hass):
         if self.fsm_state == "FAULT":
             self._reset_observed_duty_factor()
             return
+
+        volts = float(getattr(self, "steam_voltage", 0.0))
+        if not math.isfinite(volts) or volts < 0.0:
+            volts = 0.0
+        last_volts = float(getattr(self, "_duty_last_volts", 0.0))
+        if volts < 3.5:
+            self._duty_zero_ticks = int(getattr(self, "_duty_zero_ticks", 0)) + 1
+            self._duty_reheat_settle_sec = 0.0
+        elif last_volts < 3.5:
+            paused_ticks = max(
+                int(getattr(self, "_duty_zero_ticks", 0)),
+                int(getattr(self, "zero_volt_ticks", 0)),
+            )
+            if paused_ticks >= self.DUTY_REHEAT_PAUSE_TICKS:
+                self._duty_reheat_settle_sec = self.DUTY_REHEAT_SETTLE_SEC
+            self._duty_zero_ticks = 0
+        self._duty_last_volts = volts
+
+        dt_s = float(getattr(self, "dt", 5.0))
+        if not math.isfinite(dt_s) or dt_s <= 0.0 or dt_s > 120.0:
+            dt_s = 5.0
 
         rec = getattr(self, "recovery", None)
         recovery_normal = rec is None or getattr(rec, "state", "NORMAL") == "NORMAL"
@@ -1897,6 +1948,17 @@ class HapsicController(hass.Hass):
             and math.isfinite(getattr(self, "target_room_dp", math.nan))
             and self.room_dp < (self.target_room_dp - 0.5)
         )
+        if volts >= 3.5 and getattr(self, "_duty_reheat_settle_sec", 0.0) > 0.0:
+            self._duty_reheat_settle_sec = max(0.0, self._duty_reheat_settle_sec - dt_s)
+            if not demanding:
+                if self.fsm_state in ("STANDBY", "HYGIENIC_PURGE"):
+                    self._duty_idle_ticks += 1
+                    if self._duty_idle_ticks >= self.DUTY_IDLE_RESET_TICKS:
+                        self._reset_observed_duty_factor()
+                return
+            self._duty_idle_ticks = 0
+            return
+
         if not demanding:
             if self.fsm_state in ("STANDBY", "HYGIENIC_PURGE"):
                 self._duty_idle_ticks += 1
@@ -1905,6 +1967,10 @@ class HapsicController(hass.Hass):
             return
 
         self._duty_idle_ticks = 0
+        max_cap_lb_h = float(getattr(self, "MAX_CAPACITY", 0.0))
+        theo_grains = ((volts / 10.0) * max_cap_lb_h) * (7000.0 / 60.0)
+        if not math.isfinite(theo_grains) or theo_grains <= 100.0:
+            return
         expected = self._expected_steam_at_voltage(self.steam_voltage)
         if not math.isfinite(expected) or expected < 0.5:
             return
@@ -1982,7 +2048,16 @@ class HapsicController(hass.Hass):
         """Self-calibrate envelope infiltration over 2-hour mass-balance windows."""
         if not getattr(self, "adaptive_leakage_enabled", False):
             return
+        now_ts = time.time()
+        last_ts = getattr(self, "_leak_last_ts", None)
         dt = getattr(self, "dt", 0.0)
+        if self.fsm_state != "FAULT" and (
+            (math.isfinite(dt) and dt <= 0.0)
+            or (last_ts is not None and math.isfinite(last_ts) and math.isfinite(now_ts) and now_ts < last_ts)
+        ):
+            self._leak_last_ts = now_ts
+            return
+        self._leak_last_ts = now_ts
         steam_lb_h = self._adaptive_leakage_steam_lb_h()
         if (
             self.fsm_state == "FAULT"
@@ -2038,16 +2113,19 @@ class HapsicController(hass.Hass):
         leak_kg = self._leak_int_steam_kg - self._leak_int_vent_kg - d_store_kg
         mean_steam = self._leak_int_steam_kg / window_h
         mean_grad = self._leak_int_grad / window_h
+        int_gwf = getattr(self, "_leak_int_grad_wf", 0.0)
+        mean_grad_wf = (int_gwf / window_h) if (math.isfinite(int_gwf) and window_h > 0.0) else math.nan
 
         if (
             math.isfinite(leak_kg)
             and math.isfinite(mean_steam)
             and math.isfinite(mean_grad)
+            and math.isfinite(mean_grad_wf)
             and mean_steam >= self.ADAPTIVE_LEAKAGE_MIN_STEAM_KG_H
             and mean_grad >= self.ADAPTIVE_LEAKAGE_MIN_GRAD
+            and mean_grad_wf >= (self.ADAPTIVE_LEAKAGE_MIN_GRAD * self.WIND_FACTOR_MIN)
         ):
-            int_gwf = getattr(self, "_leak_int_grad_wf", 0.0)
-            denom_gwf = int_gwf if (math.isfinite(int_gwf) and int_gwf > 1e-9) else self._leak_int_grad
+            denom_gwf = int_gwf
             raw_q_base = leak_kg / denom_gwf
             q_win = max(
                 self.ADAPTIVE_LEAKAGE_WIN_CLIP_LO,
@@ -2103,11 +2181,11 @@ class HapsicController(hass.Hass):
 
     def _initialize_state(self):
         """
-        HAPSIC 2.11.0
+        HAPSIC 2.19.1
         Includes:
         1. Absolute Dew Point Setpoint Paradigm.
         2. Real-time Building Physics Mass Balance (1380 CFM50 / 17.0 N-Factor).
-        3. 15-Minute Rolling Buffer for Structure Velocity.
+        3. 60-Minute Monotonic OLS Window for Structure Velocity.
         4. Loop A Feasibility Clamp & Loop B Sliding Safety Ceiling.
         5. Smart V_FF Cold-Start Jump & Derivative Boil-Detect Release.
         6. State-Based Asymmetric Batch Manager (Fast Down / Slow Up).
@@ -2134,8 +2212,9 @@ class HapsicController(hass.Hass):
         self.integrator_a = 0.0
         self.integrator_b = 0.0
         self.last_tick_ts = time.time()
+        self._recorded_last_tick_ts = self.last_tick_ts
+        self.last_mono_ts = time.monotonic()
         self.startup_ts = time.time()
-        self.room_dp_buffer = []        # 15-minute rolling ring-buffer (legacy telemetry attribute)
         self._room_dp_vel_samples = deque(maxlen=self.VELOCITY_MAX_SAMPLES)
         self.duct_dp_buffer = []        # 60-second rolling ring-buffer
 
@@ -2195,6 +2274,8 @@ class HapsicController(hass.Hass):
         self.boil_achieved = False
         self.zero_volt_ticks = 0
         self.ever_fired = False
+        self._boot_steaming_checked = False
+        self._warm_boot_pending = False
         self.last_raw_duct_rh = math.nan
         self.refill_peak_rh = math.nan
         self.refill_freeze_ticks = 0
@@ -2228,6 +2309,9 @@ class HapsicController(hass.Hass):
         self.fan_optimizer_owned_high = False
         self.fan_optimizer_pre_high_speed = "Medium"
         self.fan_optimizer_reason = "UNINITIALIZED"
+        self._fan_handback_retry_ticks = 0
+        self._fan_handback_last_retry_tick = None
+        self._pending_auto_ventilation_on = False
         # Empirically calibrated net envelope infiltration (51 m3/h = 30 CFM prior), self-calibrating over 2h windows.
         self.adaptive_leakage_pinned = "natural_infiltration_cfm" in cfg
         self.adaptive_leakage_enabled = (not self.adaptive_leakage_pinned) and bool(cfg.get("adaptive_leakage", True))
@@ -2240,6 +2324,10 @@ class HapsicController(hass.Hass):
         self.effective_duty_factor = self.SUSTAINED_DUTY_FACTOR
         self._duty_ratios = deque(maxlen=self.DUTY_OBS_WINDOW_TICKS)
         self._duty_idle_ticks = 0
+        self._duty_last_volts = 0.0
+        self._duty_zero_ticks = 0
+        self._duty_reheat_settle_sec = 0.0
+        self._leak_last_ts = None
         self.ema_leak_grad = self.ADAPTIVE_LEAKAGE_PRIOR_GRAD
         self.ema_leak_num = self.leakage_m3_h * self.ema_leak_grad
         self.adaptive_leakage_windows = 0
@@ -2324,7 +2412,7 @@ class HapsicController(hass.Hass):
         self._invalidate_current_diagnostics()
 
         # --- 3. RESTART HANDLING (Safety Park) ---
-        self.safe_log("HAPSIC 2.11.0 startup park requested. Physical shutdown is unverified.")
+        self.safe_log("HAPSIC 2.19.1 startup park requested. Physical shutdown is unverified.")
 
     def safe_log(self, message, level="INFO"):
         try:
@@ -2816,11 +2904,14 @@ class HapsicController(hass.Hass):
 
             # --- 2.4 Mass Balance & Feasibility Horizon Engine ---
             self.wind_speed_mph = self._read_wind_speed_mph()
-            self.leakage_wind_factor = self._calc_wind_leakage_factor(
-                self.wind_speed_mph,
-                getattr(self, "room_temp_avg", math.nan),
-                getattr(self, "outdoor_t", math.nan),
-            )
+            if getattr(self, "adaptive_leakage_pinned", False):
+                self.leakage_wind_factor = 1.0
+            else:
+                self.leakage_wind_factor = self._calc_wind_leakage_factor(
+                    self.wind_speed_mph,
+                    getattr(self, "room_temp_avg", math.nan),
+                    getattr(self, "outdoor_t", math.nan),
+                )
             self.effective_leakage_m3_h = self._effective_leakage_m3_h()
             cfm_nat = self.effective_leakage_m3_h * 0.5886
             vent_mass_factor = ((self.supply_flow * 0.5886) * 60 * self.RHO) / 7000.0
@@ -3018,16 +3109,28 @@ class HapsicController(hass.Hass):
         self.recovery_firing = self.steam_voltage >= 3.5
         self._invalidate_current_diagnostics()
         now = time.time()
-        self.dt = now - self.last_tick_ts
+        now_mono = time.monotonic()
+        wall_dt = now - self.last_tick_ts
+        prev_recorded_ts = getattr(self, "_recorded_last_tick_ts", self.last_tick_ts)
+        last_mono = getattr(self, "last_mono_ts", None)
+        mono_dt = (now_mono - last_mono) if (last_mono is not None and math.isfinite(last_mono)) else wall_dt
+        if self.last_tick_ts != prev_recorded_ts and mono_dt < 0.5:
+            watchdog_dt = wall_dt
+        else:
+            watchdog_dt = mono_dt
+        self.dt = wall_dt
         self.last_tick_ts = now
+        self._recorded_last_tick_ts = now
+        self.last_mono_ts = now_mono
 
         # Deadman Watchdog Interlock
-        if self.dt > 120.0 and self.tick_counter > 0:
-            self.trigger_fault(f"Deadman Watchdog: Telemetry Stale > 120s ({self.dt:.1f}s)")
+        if watchdog_dt > 120.0 and self.tick_counter > 0:
+            self.trigger_fault(f"Deadman Watchdog: Telemetry Stale > 120s ({watchdog_dt:.1f}s)")
             self.publish_telemetry()
             return
 
-        if self.dt > 10.0: self.dt = 5.0
+        if not math.isfinite(self.dt) or self.dt <= 0.0 or self.dt > 10.0:
+            self.dt = 5.0
 
         self.tick_counter += 1
         if self.turbo_lockout_ticks > 0: self.turbo_lockout_ticks -= 1
@@ -3058,9 +3161,21 @@ class HapsicController(hass.Hass):
             self.publish_telemetry()
             return
 
-        self.room_dp_buffer.append(self.room_dp)
-        if len(self.room_dp_buffer) > 180:
-            self.room_dp_buffer.pop(0)
+        if not getattr(self, "_boot_steaming_checked", False):
+            self._boot_steaming_checked = True
+            rec_state = getattr(getattr(self, "recovery", None), "state", "NORMAL")
+            boot_ceiling = max(0.0, 9.5 - ((self.duct_rh - 82.0) * 1.6))
+            if (
+                rec_state == "NORMAL"
+                and boot_ceiling >= 3.5
+                and not getattr(self, "ever_fired", False)
+                and not getattr(self, "boil_achieved", False)
+                and self._duct_is_already_steaming()
+            ):
+                self.boil_achieved = True
+                self.ever_fired = True
+                self._warm_boot_pending = True
+
         self._record_velocity_sample(self.room_dp)
 
         # 60-Second Duct EMA Rolling Buffer for Boil-Detect Derivative
@@ -3081,6 +3196,7 @@ class HapsicController(hass.Hass):
 
         if self.zero_volt_ticks >= 180:
             self.boil_achieved = False
+            self._warm_boot_pending = False
 
         # --- PRIORITY 0 INTERLOCKS ---
         if self.supply_flow < 20.0:
@@ -3121,7 +3237,9 @@ class HapsicController(hass.Hass):
             self.stasis_timer = 0
             self.upward_rate_ticks = 0
             self.downward_rate_ticks = 0
-            self.boil_achieved = False
+            if self.fsm_state == "FAULT" or self.zero_volt_ticks >= 180:
+                self.boil_achieved = False
+                self._warm_boot_pending = False
             self.last_raw_duct_rh = math.nan
             self.refill_peak_rh = math.nan
             self.refill_freeze_ticks = 0
@@ -3325,6 +3443,9 @@ class HapsicController(hass.Hass):
                 deficit = active_target_dp - self.room_dp
                 self.log(f"FSM TRANSITION: STANDBY -> ACTIVE_CRUISE. Deficit {deficit:.2f}F", level="INFO")
                 self.fsm_state = "ACTIVE_CRUISE"
+                self._pending_auto_ventilation_on = False
+                self._fan_handback_retry_ticks = 0
+                self._fan_handback_last_retry_tick = None
                 self.integrator_a = 0.0
                 self.integrator_b = 0.0
                 self.call_service("switch/turn_off", entity_id="switch.zehnder_comfoair_q_a4cb9c_auto_ventilation")
@@ -3349,12 +3470,12 @@ class HapsicController(hass.Hass):
                 self.execute_loop_a()
 
         elif self.fsm_state == "ACTIVE_CRUISE":
-            # Safety guardrail: HYGIENIC_PURGE always checks the human goal, never a shed eco target.
-            if self.room_dp >= (self.target_room_dp + 1.0):
+            # Safety guardrail: HYGIENIC_PURGE always checks the human goal (never a shed eco target)
+            # and never initiates a purge boost when outdoor air is wetter than room air (Swamp Trap).
+            if self.room_dp >= (self.target_room_dp + 1.0) and self.outdoor_dp <= self.room_dp:
                 self.log("FSM TRANSITION: ACTIVE_CRUISE -> HYGIENIC_PURGE.", level="INFO")
                 self.fsm_state = "HYGIENIC_PURGE"
                 self.purge_ticks = 0
-                self.boil_achieved = False
                 self.call_service("button/press", entity_id="button.zehnder_comfoair_q_a4cb9c_boost_15_min")
                 return
 
@@ -3368,18 +3489,14 @@ class HapsicController(hass.Hass):
                     level="INFO",
                 )
                 self.fsm_state = "STANDBY"
-                self.boil_achieved = False
-                self._release_owned_high("HANDBACK")
-                self.call_service("switch/turn_on", entity_id="switch.zehnder_comfoair_q_a4cb9c_auto_ventilation")
+                self._enter_standby_with_fan_handback()
                 return
 
             # Satisfaction Coasting: Nearly satisfied AND voltage already wound down
             if self.steam_voltage == 0.0 and room_deficit < 0.5:
                 self.log("FSM TRANSITION: ACTIVE_CRUISE -> STANDBY (Satisfaction Coasting).", level="INFO")
                 self.fsm_state = "STANDBY"
-                self.boil_achieved = False
-                self._release_owned_high("HANDBACK")
-                self.call_service("switch/turn_on", entity_id="switch.zehnder_comfoair_q_a4cb9c_auto_ventilation")
+                self._enter_standby_with_fan_handback()
                 return
 
             if (self.steam_voltage > 9.5 and
@@ -3414,20 +3531,16 @@ class HapsicController(hass.Hass):
             if self.outdoor_dp > self.room_dp:
                 self.log(f"FSM SAFETY: Outdoor air wet ({self.outdoor_dp:.1f}F). Aborting Purge.", level="WARNING")
                 self.fsm_state = "STANDBY"
-                self.boil_achieved = False
                 self.call_service("button/press", entity_id="button.zehnder_comfoair_q_a4cb9c_boost_off")
-                self._release_owned_high("HANDBACK")
-                self.call_service("switch/turn_on", entity_id="switch.zehnder_comfoair_q_a4cb9c_auto_ventilation")
+                self._enter_standby_with_fan_handback()
                 return
 
             room_deficit = self.target_room_dp - self.room_dp
             if self.purge_ticks >= 120 or room_deficit > 2.0:
                 self.log("FSM TRANSITION: HYGIENIC_PURGE -> STANDBY.", level="INFO")
                 self.fsm_state = "STANDBY"
-                self.boil_achieved = False
                 self.call_service("button/press", entity_id="button.zehnder_comfoair_q_a4cb9c_boost_off")
-                self._release_owned_high("HANDBACK")
-                self.call_service("switch/turn_on", entity_id="switch.zehnder_comfoair_q_a4cb9c_auto_ventilation")
+                self._enter_standby_with_fan_handback()
 
     def trigger_fault(self, reason):
         entering_fault = getattr(self, "fsm_state", None) != "FAULT"
@@ -3440,6 +3553,8 @@ class HapsicController(hass.Hass):
         self.stasis_active = False
         self.stasis_timer = 0
         self.boil_achieved = False
+        self._warm_boot_pending = False
+        self._pending_auto_ventilation_on = False
         self.upward_rate_ticks = 0
         self.downward_rate_ticks = 0
         self.request_output_off()
@@ -3570,11 +3685,23 @@ class HapsicController(hass.Hass):
         q_v = round(v_cap * 2.0) / 2.0
         return max(self.STASIS_MIN_IGNITION_VOLTS, min(9.5, q_v))
 
+    def _finish_pending_auto_ventilation(self):
+        if getattr(self, "_pending_auto_ventilation_on", False) and self.fsm_state == "STANDBY":
+            self._pending_auto_ventilation_on = False
+            self.call_service("switch/turn_on", entity_id="switch.zehnder_comfoair_q_a4cb9c_auto_ventilation")
+
+    def _enter_standby_with_fan_handback(self):
+        self._release_owned_high("HANDBACK")
+        if getattr(self, "fan_optimizer_owned_high", False):
+            self._pending_auto_ventilation_on = True
+        else:
+            self._pending_auto_ventilation_on = False
+            self.call_service("switch/turn_on", entity_id="switch.zehnder_comfoair_q_a4cb9c_auto_ventilation")
+
     def _release_owned_high(self, reason="HANDBACK"):
         """Cleanly restore baseline fan speed if HAPSIC itself escalated to High."""
         if not getattr(self, "fan_optimizer_owned_high", False):
             return False
-        self.fan_optimizer_owned_high = False
         speed = self.get_state("sensor.zehnder_comfoair_q_a4cb9c_fan_level")
         mode = self.get_state("sensor.zehnder_comfoair_q_a4cb9c_operating_mode")
         balance = self.get_state("sensor.zehnder_comfoair_q_a4cb9c_balance_mode")
@@ -3586,6 +3713,9 @@ class HapsicController(hass.Hass):
             and balance == "Balanced"
             and policy in (None, "unknown", "unavailable", "Manual")
         ):
+            self.fan_optimizer_owned_high = False
+            self._fan_handback_retry_ticks = 0
+            self._fan_handback_last_retry_tick = None
             restore = getattr(self, "fan_optimizer_pre_high_speed", "Medium")
             if restore not in ("Low", "Medium"):
                 restore = "Medium"
@@ -3598,7 +3728,40 @@ class HapsicController(hass.Hass):
             self.fan_optimizer_recommended = restore
             self.fan_optimizer_reason = reason
             self.log(f"FAN OPTIMIZER HANDBACK: High -> {restore} (reason={reason})", level="INFO")
+            self._finish_pending_auto_ventilation()
             return True
+
+        permanent_external_mode = mode not in (
+            None,
+            "unknown",
+            "unavailable",
+            "Manual (limited)",
+            "Manual (permanent)",
+            "Boost",
+            "Bathroom Switch",
+        )
+        already_lowered = (
+            not in_ramp_grace
+            and speed in ("Low", "Medium")
+            and mode in ("Manual (limited)", "Manual (permanent)")
+            and balance == "Balanced"
+            and policy in (None, "unknown", "unavailable", "Manual")
+        )
+        if permanent_external_mode or already_lowered:
+            self.fan_optimizer_owned_high = False
+            self._fan_handback_retry_ticks = 0
+            self._fan_handback_last_retry_tick = None
+            self._finish_pending_auto_ventilation()
+            return False
+
+        if getattr(self, "_fan_handback_last_retry_tick", None) != self.tick_counter:
+            self._fan_handback_last_retry_tick = self.tick_counter
+            self._fan_handback_retry_ticks = int(getattr(self, "_fan_handback_retry_ticks", 0)) + 1
+        if self._fan_handback_retry_ticks >= self.FAN_HANDBACK_MAX_RETRIES:
+            self.fan_optimizer_owned_high = False
+            self._fan_handback_retry_ticks = 0
+            self._fan_handback_last_retry_tick = None
+            self._finish_pending_auto_ventilation()
         return False
 
     def evaluate_optimal_fan_speed(self, current_speed="Medium"):
@@ -3844,8 +4007,12 @@ class HapsicController(hass.Hass):
         if choice == "High":
             self.fan_optimizer_owned_high = True
             self.fan_optimizer_pre_high_speed = "Medium"
+            self._fan_handback_retry_ticks = 0
+            self._fan_handback_last_retry_tick = None
         else:
             self.fan_optimizer_owned_high = False
+            self._fan_handback_retry_ticks = 0
+            self._fan_handback_last_retry_tick = None
         self.fan_optimizer_last_switch_ticks = self.tick_counter
         self.refill_peak_rh = math.nan
         self.refill_freeze_ticks = 0
@@ -3968,6 +4135,7 @@ class HapsicController(hass.Hass):
         shattered_this_tick = False
         warm_restarted_this_tick = False
         pre_boil = self.boil_achieved
+        pre_warm_boot_pending = bool(getattr(self, "_warm_boot_pending", False))
         anti_short_cycle_active = False
 
         # =========================================================
@@ -3976,36 +4144,41 @@ class HapsicController(hass.Hass):
 
         # Universal 5-minute ASCT lockout after any prior firing (closes Phase 1 bypass)
         if prev_voltage == 0.0 and quantized_target >= 3.5:
-            if getattr(self, "ever_fired", False) and self.zero_volt_ticks < 60:
+            if (getattr(self, "_warm_boot_pending", False) and self.boil_achieved) or (
+                not self.boil_achieved
+                and not getattr(self, "ever_fired", False)
+                and self._duct_is_already_steaming()
+            ):
+                # Warm reload while canister is already boiling: resume gently at min fire
+                # instead of cold-blasting 9.5 V ignition into a hot canister.
+                self._warm_boot_pending = False
+                next_voltage = 3.5
+                self.stasis_active = False
+                self.stasis_timer = 0
+                self.boil_achieved = True
+                shattered_this_tick = True
+                warm_restarted_this_tick = True
+                self.integrator_b = max(0.0, (3.5 - v_ff - (Kp_b * error)) / Ki_b)
+                self.upward_rate_ticks = 0
+                self.downward_rate_ticks = 0
+                self._curve_last_bin = 0
+                self._curve_bin_dwell_sec = 0.0
+                self._curve_settle_required_sec = self.BOILER_CURVE_STEP_DOWN_SETTLE_SEC
+                self.fan_ignition_settle_until_ticks = self.tick_counter + self.IGNITION_FAN_SETTLE_TICKS
+            elif getattr(self, "ever_fired", False) and self.zero_volt_ticks < 60:
                 anti_short_cycle_active = True
                 next_voltage = 0.0
             elif not self.boil_achieved:
-                if not getattr(self, "ever_fired", False) and self._duct_is_already_steaming():
-                    # Warm reload while canister is already boiling: resume gently at min fire
-                    # instead of cold-blasting 9.5 V ignition into a hot canister.
-                    next_voltage = 3.5
-                    self.stasis_active = False
-                    self.stasis_timer = 0
-                    self.boil_achieved = True
-                    shattered_this_tick = True
-                    warm_restarted_this_tick = True
-                    self.integrator_b = max(0.0, (3.5 - v_ff - (Kp_b * error)) / Ki_b)
-                    self.upward_rate_ticks = 0
-                    self.downward_rate_ticks = 0
-                    self._curve_last_bin = 0
-                    self._curve_bin_dwell_sec = 0.0
-                    self._curve_settle_required_sec = self.BOILER_CURVE_STEP_DOWN_SETTLE_SEC
-                    self.fan_ignition_settle_until_ticks = self.tick_counter + self.IGNITION_FAN_SETTLE_TICKS
-                else:
-                    # Phase 1: Soft-Start Ignition (capped to warmed-duct 78%-RH capacity, >=4.5 V)
-                    self.stasis_voltage = self._stasis_ignition_voltage()
-                    next_voltage = self.stasis_voltage
-                    self.stasis_active = True
-                    self.stasis_timer = 180
-                    self.upward_rate_ticks = 0
-                    self.downward_rate_ticks = 0
+                # Phase 1: Soft-Start Ignition (capped to warmed-duct 78%-RH capacity, >=4.5 V)
+                self.stasis_voltage = self._stasis_ignition_voltage()
+                next_voltage = self.stasis_voltage
+                self.stasis_active = True
+                self.stasis_timer = 180
+                self.upward_rate_ticks = 0
+                self.downward_rate_ticks = 0
             elif self.zero_volt_ticks >= 60:
                 # Phase 3 warm restart
+                self._warm_boot_pending = False
                 next_voltage = 3.5
                 self.upward_rate_ticks = 0
                 self.downward_rate_ticks = 0
@@ -4108,9 +4281,14 @@ class HapsicController(hass.Hass):
                     if taper_limit >= 3.5:
                         self.boil_achieved = True
 
-        # Adaptive startup plume screen on restarts after any prior firing
+        # Adaptive startup plume screen on restarts after any prior firing (skip when boiler is already boiling)
         startup_screen_blocked = False
-        if getattr(self, "ever_fired", False) and prev_voltage < 3.5 and next_voltage >= 3.5:
+        if (
+            getattr(self, "ever_fired", False)
+            and not warm_restarted_this_tick
+            and prev_voltage < 3.5
+            and next_voltage >= 3.5
+        ):
             if self._startup_plume_saturates():
                 next_voltage = 0.0
                 self.stasis_active = False
@@ -4122,6 +4300,7 @@ class HapsicController(hass.Hass):
         # so the controller never leaks boil_achieved=True (spurious 5-min ASCT lockout) at 0 V.
         if warm_restarted_this_tick and next_voltage < 3.5:
             self.boil_achieved = pre_boil
+            self._warm_boot_pending = pre_warm_boot_pending
             shattered_this_tick = False
             self.integrator_b = pre_integrator_b
             self._curve_last_bin = -2
@@ -4350,21 +4529,14 @@ class HapsicController(hass.Hass):
             self._curve_bin_dwell_sec = 0.0
             self._curve_settle_required_sec = 0.0
 
-        # Use live measured delivery (or learned boiler curve bin) for net moisture flux instead of linear V/10.
+        # Use live measured delivery (or interpolated learned curve) for net moisture flux instead of linear V/10.
         if self.steam_voltage <= 0.0:
             effective_steam = 0.0
         elif self._last_measured_steam > 0.0:
             effective_steam = self._last_measured_steam
         else:
-            bin_idx = self._boiler_curve_bin_idx(self.steam_voltage)
-            if (
-                bin_idx >= 0
-                and self.boiler_curve_counts[bin_idx] >= self.BOILER_CURVE_MIN_SAMPLES
-                and self.boiler_curve[bin_idx] > 0.0
-            ):
-                effective_steam = self.boiler_curve[bin_idx]
-            else:
-                effective_steam = self.calc_steam_mass
+            expected_curve = self._expected_steam_at_voltage(self.steam_voltage)
+            effective_steam = expected_curve if expected_curve > 0.0 else self.calc_steam_mass
         self.calc_effective_steam = effective_steam
         self.calc_flux = effective_steam - (self.calc_loss_vent + self.calc_loss_infil)
         if hasattr(self, "_physics_rolling") and all(
@@ -4472,7 +4644,11 @@ class HapsicController(hass.Hass):
             flux_avg = getattr(self, "calc_flux", 0.0)
         leakage_base_m3h = round(getattr(self, "natural_infiltration_cfm", 30.0) / 0.5886, 1)
         leakage_m3h = round(self._effective_leakage_m3_h(), 1)
-        wind_factor = round(getattr(self, "leakage_wind_factor", 1.0), 3)
+        wind_factor = (
+            1.0
+            if getattr(self, "adaptive_leakage_pinned", False)
+            else round(getattr(self, "leakage_wind_factor", 1.0), 3)
+        )
         wind_mph = getattr(self, "wind_speed_mph", math.nan)
         eff_duty = round(getattr(self, "effective_duty_factor", self.SUSTAINED_DUTY_FACTOR), 3)
         if getattr(self, "adaptive_leakage_pinned", False):

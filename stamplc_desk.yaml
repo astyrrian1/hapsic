@@ -1,6 +1,6 @@
 # =============================================================================
-# HAPSIC 2.2 Gold Master — StamPLC ESPHome Configuration
-# Target: M5Stack StamPLC (ESP32-S3) | ESPHome 2026.x | ESP-IDF Framework
+# HAPSIC v2.19.1 — StamPLC Desk Simulator ESPHome Configuration
+# Target: M5Stack StamPLC (ESP32-S3) | ESPHome 2026.x | Arduino Framework
 # =============================================================================
 
 substitutions:
@@ -14,7 +14,7 @@ esphome:
   friendly_name: "HAPSIC Desk Simulator"
   project:
     name: "hapsic.desk"
-    version: "2.3.0"
+    version: "2.19.1"
   platformio_options:
     board_build.flash_mode: dio
     build_flags:
@@ -118,6 +118,7 @@ canbus:
                   comfoair_on_frame_case(278, id(comfoair), supply_air_temp,      false);
                   comfoair_on_frame_case(290, id(comfoair), extract_air_humidity, true);
                   comfoair_on_frame_case(292, id(comfoair), outdoor_air_humidity, true);
+                  comfoair_on_frame_case(294, id(comfoair), supply_air_humidity,  true);
               }
 
 # Zehnder ComfoAir Q component
@@ -135,6 +136,7 @@ zehnder_comfoair_q:
     - 278   # supply air temp (°C × 10)
     - 290   # extract air humidity (%)
     - 292   # outdoor air humidity (%)
+    - 294   # supply air humidity (%)
 
 # One-Wire Bus for DS18B20 (Port A Breakout G1)
 one_wire:
@@ -290,6 +292,10 @@ sensor:
     name: "HA Shadow Supply Humidity"
     entity_id: sensor.zehnder_comfoair_q_a4cb9c_supply_air_humidity
     id: ha_shadow_supply_rh
+    on_value:
+      - sensor.template.publish:
+          id: supply_air_humidity
+          state: !lambda 'return x;'
 
   - platform: homeassistant
     name: "HA Shadow Extract Air Temp"
@@ -429,6 +435,15 @@ sensor:
     device_class: humidity
     state_class: measurement
 
+  - platform: template
+    id: supply_air_humidity   # PDO 294
+    name: "Zehnder Supply Air Humidity"
+    internal: true
+    accuracy_decimals: 0
+    unit_of_measurement: "%"
+    device_class: humidity
+    state_class: measurement
+
   # ===========================================================================
   # HOME ASSISTANT PUSHED VALUES (via Native API — 3 values only)
   # PLC caches last values and uses Zehnder extract as fallback
@@ -479,9 +494,25 @@ sensor:
     internal: true
 
   - platform: homeassistant
+    name: "HA Shadow Supply Air Temp (Fallback)"
+    entity_id: sensor.zehnder_comfoair_q_a4cb9c_supply_air_temperature
+    id: supply_air_temp_ha
+    internal: true
+    filters:
+      - lambda: return (x - 32.0) * (5.0 / 9.0);
+
+  - platform: homeassistant
     name: "HA Shadow Supply Air Humdity"
     entity_id: sensor.zehnder_comfoair_q_a4cb9c_supply_air_humidity
     id: supply_air_humidity_ha
+    internal: true
+
+  - platform: homeassistant
+    name: "HA Weather Wind Speed"
+    entity_id: weather.kama
+    attribute: wind_speed
+    id: weather_wind_speed_ha
+    unit_of_measurement: "mph"
     internal: true
 
   - platform: homeassistant
@@ -518,6 +549,7 @@ hapsic:
   bypass_sensor: bypass_state
   outdoor_temp_sensor: outdoor_air_temp
   outdoor_rh_sensor: outdoor_air_humidity
+  wind_speed_sensor: weather_wind_speed_ha
   house_temp_sensor: room_avg_temp_ha
   house_rh_sensor: room_avg_rh_ha
   extract_can_temp_sensor: extract_air_temp
@@ -525,8 +557,8 @@ hapsic:
   extract_ha_temp_sensor: extract_air_temp_ha
   extract_ha_rh_sensor: extract_air_humidity_ha
   supply_can_temp_sensor: supply_air_temp
-  supply_can_rh_sensor: ha_shadow_supply_rh
-  supply_ha_temp_sensor: room_avg_temp_ha
+  supply_can_rh_sensor: supply_air_humidity
+  supply_ha_temp_sensor: supply_air_temp_ha
   supply_ha_rh_sensor: supply_air_humidity_ha
   target_dew_point_sensor: target_dew_point_ha
   max_capacity_sensor: max_capacity_ha
