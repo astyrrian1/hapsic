@@ -36,7 +36,9 @@ requires two continuous minutes (`120 s`): command range <=0.2 V, flow range <=5
 least-squares upstream temperature slope <=0.2 C/min and moisture-difference slope
 <=0.1 g/kg/min. The initial qualification window is never credited retroactively.
 Every interruption resets stability. Missing history, restart or at least 60 s off
-causes a full 15-minute warmup exclusion; output success cannot shorten it.
+causes a full 15-minute warmup exclusion; output success cannot shorten it. Transient
+air/pressure source staleness while verified `command > 0` remains current interrupts
+stability (`STABILIZING`) without re-imposing warmup on an already-warmed boiler.
 Independent cycles require 15 continuous observed minutes off.
 
 ## Calibration and references
@@ -52,7 +54,8 @@ A baseline collects one ten-minute stable window after 15 minutes observed off,
 flow >=50 m3/h, in each of three distinct off periods. Its offset is the median
 window mean; a fourth held-out period must satisfy its residual envelope plus
 known measurement bounds. The training temperature/RH/flow envelope limits
-subsequent eligible operation. Outside-envelope estimates remain provisional;
+subsequent eligible operation (with optional `upstream_t_margin`, `upstream_rh_margin`
+and `flow_margin` tolerances defaulting to `0.0`). Outside-envelope estimates remain provisional;
 coverage exclusions do not indicate a change in canister condition.
 
 A frozen reference needs 30 qualified minutes and three contributing cycles per
@@ -77,12 +80,16 @@ an average of percentages. Current Delivery Performance requires a complete two
 eligible minutes (`120 s`) and immediately becomes invalid on qualification loss. Separately
 timestamped last-observed results retain their original status, including provisional.
 
-Canister Performance selects the latest two eligible high-demand hours (>=9 V)
+Canister Performance selects the latest two eligible firing hours (`>= min_evidence_voltage`,
+default `3.5 V`)
 within seven days, fractionally trimming the oldest interval. It needs three
 contributing cycles; 30 minutes is an early provisional result, two hours is full.
 Evidence older than 24 h is stale. Availability, measurement validity, calibration
 and readiness are independent. Canister performance describes sustained system
-delivery capability, not scale, remaining life, or proof of canister causation.
+delivery capability across matched reference demand bins (detecting degradation once
+it affects the active firing range, whereas full-scale `9–10 V` headroom loss is
+only observable when high-voltage demand occurs), not scale, remaining life, or
+proof of canister causation.
 
 A full non-stale result warns only when its known upper bound is below 60%; the
 lower bound must exceed 65% to clear. Other results are inconclusive. Alert episode

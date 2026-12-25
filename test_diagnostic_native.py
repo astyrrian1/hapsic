@@ -229,3 +229,120 @@ def test_native_qualifies_and_scores_delivery_in_120s_matching_python(native):
     assert snap_240["delivery"]["value"] == pytest.approx(py_240["delivery"]["value"], abs=0.05)
     assert snap_240["delivery"]["value"] == pytest.approx(100.0, abs=0.5)
 
+
+def test_native_air_blip_warmup_preservation_sub9v_evidence_and_margins_match_python(native):
+    observer = engine(upstream_t_margin=5.0, upstream_rh_margin=25.0, flow_margin=80.0)
+    lines = ["known", "margins 5.0 25.0 80.0", "action baseline_start"]
+    observer.command("baseline_start")
+    now = 1000
+    for _ in range(4):
+        stop = now + 1505
+        while now <= stop:
+            observer.observe(inputs(now, 0, 30, known=True), now, now, synced=True)
+            lines.append(f"tick {now} 0 20 30 20 30 200 101325")
+            now += 5
+        observer.observe(inputs(now, 1, 30, known=True), now, now, synced=True)
+        lines.append(f"tick {now} 1 20 30 20 30 200 101325")
+        now += 5
+    observer.command("baseline_accept", 1)
+    lines.append("action baseline_accept 1")
+    observer.command("reference_start", healthy=True)
+    lines.append("action reference_start 0")
+
+    # Train healthy reference at 5.5 V (< 9 V!) and shifted upstream air within padded margins (18.5 C, 44% RH)
+    for _ in range(3):
+        for secs, volts, rh in ((905, 0, 30), (1810, 5.5, 55)):
+            stop = now + secs
+            while now <= stop:
+                snap = inputs(now, volts, rh, known=True)
+                snap["upstream_t"]["value"] = 18.5
+                snap["upstream_rh"]["value"] = 44.0
+                observer.observe(snap, now, now, synced=True)
+                lines.append(f"tick {now} {volts} 18.5 44 20 {rh} 200 101325")
+                now += 5
+    observer.command("reference_accept", 2)
+    lines.append("action reference_accept 2")
+
+    # Run a 5.5 V cycle past warmup -> inject stale_air blip -> verify STABILIZING (not WARMUP!) -> accumulate evidence
+    for secs, volts, rh in ((905, 0, 30), (1030, 5.5, 55)):
+        stop = now + secs
+        while now <= stop:
+            snap = inputs(now, volts, rh, known=True)
+            snap["upstream_t"]["value"] = 18.5
+            snap["upstream_rh"]["value"] = 44.0
+            observer.observe(snap, now, now, synced=True)
+            lines.append(f"tick {now} {volts} 18.5 44 20 {rh} 200 101325")
+            now += 5
+
+    stale_air = inputs(now, 5.5, 55, known=True)
+    stale_air["upstream_t"]["value"] = 18.5
+    stale_air["upstream_rh"].update(value=44.0, reported_at=now - 500, report_id=str(int((now - 500) * 1000)))
+    observer.observe(stale_air, now, now, synced=True)
+    lines.append(f"stale_air {now} 5.5 18.5 44 20 55 200 101325")
+    now += 5
+
+    resume = inputs(now, 5.5, 55, known=True)
+    resume["upstream_t"]["value"] = 18.5
+    resume["upstream_rh"]["value"] = 44.0
+    py_after_air = observer.observe(resume, now, now, synced=True)
+    lines.extend([f"tick {now} 5.5 18.5 44 20 55 200 101325", "snapshot"])
+    now += 5
+
+    stop = now + 300
+    while now <= stop:
+        snap = inputs(now, 5.5, 55, known=True)
+        snap["upstream_t"]["value"] = 18.5
+        snap["upstream_rh"]["value"] = 44.0
+        observer.observe(snap, now, now, synced=True)
+        lines.append(f"tick {now} 5.5 18.5 44 20 55 200 101325")
+        now += 5
+    py_scored = observer.telemetry(now - 5)
+    lines.append("snapshot")
+
+    # Stale command MUST break demand continuity and re-enter WARMUP
+    stale_cmd = inputs(now, 5.5, 55, known=True)
+    stale_cmd["command"].update(reported_at=now - 60, report_id=str(int((now - 60) * 1000)))
+    observer.observe(stale_cmd, now, now, synced=True)
+    lines.append(f"stale_cmd {now} 5.5 18.5 44 20 55 200 101325")
+    now += 5
+    py_after_cmd = observer.observe(inputs(now, 5.5, 55, known=True), now, now, synced=True)
+    lines.extend([f"tick {now} 5.5 20 30 20 55 200 101325", "snapshot"])
+
+    # Unobserved >15s gap after an air blip MUST also break demand continuity and re-enter WARMUP
+    stop = now + 1030
+    while now <= stop:
+        observer.observe(inputs(now, 5.5, 55, known=True), now, now, synced=True)
+        lines.append(f"tick {now} 5.5 20 30 20 55 200 101325")
+        now += 5
+    stale_air_gap = inputs(now, 5.5, 55, known=True)
+    stale_air_gap["upstream_rh"].update(reported_at=now - 500, report_id=str(int((now - 500) * 1000)))
+    observer.observe(stale_air_gap, now, now, synced=True)
+    lines.append(f"stale_air {now} 5.5 20 30 20 55 200 101325")
+    now += 25  # > 15s gap!
+    py_after_gap = observer.observe(inputs(now, 5.5, 55, known=True), now, now, synced=True)
+    lines.extend([f"tick {now} 5.5 20 30 20 55 200 101325", "snapshot"])
+
+    # 0 V during an air blip MUST also break demand continuity and re-enter WARMUP
+    now += 5
+    stop = now + 1030
+    while now <= stop:
+        observer.observe(inputs(now, 5.5, 55, known=True), now, now, synced=True)
+        lines.append(f"tick {now} 5.5 20 30 20 55 200 101325")
+        now += 5
+    zero_air = inputs(now, 0.0, 55, known=True)
+    zero_air["upstream_rh"].update(reported_at=now - 500, report_id=str(int((now - 500) * 1000)))
+    observer.observe(zero_air, now, now, synced=True)
+    lines.append(f"stale_air {now} 0 20 30 20 55 200 101325")
+    now += 5
+    py_after_zero = observer.observe(inputs(now, 5.5, 55, known=True), now, now, synced=True)
+    lines.extend([f"tick {now} 5.5 20 30 20 55 200 101325", "snapshot"])
+
+    cpp_after_air, cpp_scored, cpp_after_cmd, cpp_after_gap, cpp_after_zero = native(lines)
+    assert cpp_after_air["qualification"]["reason"] == py_after_air["qualification"]["reason"] == "STABILIZING"
+    assert cpp_scored["canister"]["seconds"] == pytest.approx(py_scored["canister"]["seconds"], abs=1e-6)
+    assert cpp_scored["canister"]["seconds"] > 120.0
+    assert cpp_after_cmd["qualification"]["reason"] == py_after_cmd["qualification"]["reason"] == "WARMUP"
+    assert cpp_after_gap["qualification"]["reason"] == py_after_gap["qualification"]["reason"] == "WARMUP"
+    assert cpp_after_zero["qualification"]["reason"] == py_after_zero["qualification"]["reason"] == "WARMUP"
+
+

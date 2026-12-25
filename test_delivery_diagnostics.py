@@ -598,14 +598,15 @@ def test_acceptance_revision_is_an_integer_identifier_not_a_boolean():
 
 
 def test_delivery_observer_qualifies_and_scores_in_120s_with_60s_zehnder_reports():
-    """DeliveryObserver defaults to 120s (2-min) qualification & delivery_window scoring under delivery-si-2,
+    """DeliveryObserver defaults to 120s (2-min) qualification & delivery_window scoring under delivery-si-3,
     which reaches minimum_reports=3 even when Zehnder ComfoAir Q reports arrive every 60s."""
-    assert controller.DeliveryObserver.DEFAULTS["algorithm_version"] == "delivery-si-2"
+    assert controller.DeliveryObserver.DEFAULTS["algorithm_version"] == "delivery-si-3"
     assert controller.DeliveryObserver.DEFAULTS["stable_seconds"] == pytest.approx(120.0)
+    assert controller.DeliveryObserver.DEFAULTS["min_evidence_voltage"] == pytest.approx(3.5)
     diag_codegen = (
         pathlib_path := controller.Path(__file__).resolve().parent / "components/hapsic_diagnostics/__init__.py"
     ).read_text()
-    assert '"delivery-si-2:"' in diag_codegen, f"Expected delivery-si-2 contract in {pathlib_path}"
+    assert '"delivery-si-3:"' in diag_codegen, f"Expected delivery-si-3 contract in {pathlib_path}"
 
     observer, now = commissioned(known=True)
     # Cool off for >900s to start a fresh cycle, then finish 900s warmup
@@ -633,4 +634,155 @@ def test_delivery_observer_qualifies_and_scores_in_120s_with_60s_zehnder_reports
             # After 120s of qualified blocks (120s -> 240s), delivery performance is already scored & valid!
             assert res["delivery"]["status"] == "valid"
             assert res["delivery"]["value"] == pytest.approx(100.0, abs=0.5)
+
+
+def test_transient_air_source_blip_during_active_boil_preserves_warmup_completion():
+    """A stale/missing air or pressure reading while command > 0 remains verified and fresh must
+    interrupt stability (STABILIZING) without imposing a fake 15-minute WARMUP, while still
+    preserving unfinished initial warmup and still resetting warmup on cold start, 0 V, >15s
+    observation gaps, or stale/faulted command."""
+    observer = engine()
+    # 0. Cold start (demand_since is None): invalid air while command=5.5V must NOT start or skip warmup!
+    cold_bad = inputs(995, voltage=5.5, downstream_rh=50)
+    cold_bad["upstream_rh"]["reported_at"] = 100
+    observer.observe(cold_bad, 995, 995, synced=True)
+    assert observer.demand_since is None
+
+    # 1. Unfinished initial warmup (400s < 900s): air blip must NOT shorten remaining warmup.
+    advance(observer, 1000, 400, voltage=5.5, downstream_rh=50)
+    bad_air = inputs(1405, voltage=5.5, downstream_rh=50)
+    bad_air["upstream_rh"]["reported_at"] = 1000  # stale air source (>120s max_age), command still fresh at 1405
+    res_mid = observer.observe(bad_air, 1405, 1405, synced=True)
+    assert res_mid["measurement"]["status"] == "unavailable"
+    res_resume_warmup = observer.observe(inputs(1410, voltage=5.5, downstream_rh=50), 1410, 1410, synced=True)
+    assert res_resume_warmup["qualification"]["reason"] == "WARMUP"
+
+    # Finish initial 900s warmup (started at 1000 -> finishes at 1900) + 120s stabilize -> QUALIFIED at 2020
+    res_qual = advance(observer, 1415, 610, voltage=5.5, downstream_rh=50)
+    assert res_qual["qualification"]["reason"] == "QUALIFIED"
+    assert res_qual["qualification"]["stable"] is True
+
+    # 2. Already-warmed cruise: 5-second stale air/pressure blip while command=5.5V stays fresh & verified
+    stale_air = inputs(2030, voltage=5.5, downstream_rh=50)
+    stale_air["pressure"]["reported_at"] = 100  # stale pressure (>900s), command fresh at 2030
+    res_blip = observer.observe(stale_air, 2030, 2030, synced=True)
+    assert res_blip["qualification"]["reason"] == "INVALID_OR_MISSING_SOURCE"
+    assert res_blip["qualification"]["qualified_seconds"] == 0.0
+
+    # Next valid tick MUST enter STABILIZING (re-qualifying in 120s), NOT fake 15-min WARMUP!
+    res_after_blip = observer.observe(inputs(2035, voltage=5.5, downstream_rh=50), 2035, 2035, synced=True)
+    assert res_after_blip["qualification"]["reason"] == "STABILIZING"
+    res_requal = advance(observer, 2040, 120, voltage=5.5, downstream_rh=50)
+    assert res_requal["qualification"]["reason"] == "QUALIFIED"
+
+    # 3. Missing-history gap (>15s without observe()) after an air blip MUST wipe demand_since -> WARMUP!
+    stale_gap = inputs(2165, voltage=5.5, downstream_rh=50)
+    stale_gap["pressure"]["reported_at"] = 100
+    observer.observe(stale_gap, 2165, 2165, synced=True)
+    res_after_unobserved_gap = observer.observe(inputs(2190, voltage=5.5, downstream_rh=50), 2190, 2190, synced=True)
+    assert res_after_unobserved_gap["qualification"]["reason"] == "WARMUP"
+
+    # Re-warm and qualify, then verify 0 V during an air dropout breaks demand continuity -> WARMUP!
+    res_rewarmed = advance(observer, 2195, 1030, voltage=5.5, downstream_rh=50)
+    assert res_rewarmed["qualification"]["reason"] == "QUALIFIED"
+    zero_during_blip = inputs(3230, voltage=0.0, downstream_rh=50)
+    zero_during_blip["upstream_rh"]["reported_at"] = 1000
+    observer.observe(zero_during_blip, 3230, 3230, synced=True)
+    res_after_zero_blip = observer.observe(inputs(3235, voltage=5.5, downstream_rh=50), 3235, 3235, synced=True)
+    assert res_after_zero_blip["qualification"]["reason"] == "WARMUP"
+
+    # 4. Converse safety check: if command ITSELF is stale/missing/faulted, demand continuity breaks -> WARMUP!
+    advance(observer, 3240, 1030, voltage=5.5, downstream_rh=50)
+    stale_cmd = inputs(4275, voltage=5.5, downstream_rh=50)
+    stale_cmd["command"]["reported_at"] = 4200  # command > 15s old
+    observer.observe(stale_cmd, 4275, 4275, synced=True)
+    res_cmd_lost = observer.observe(inputs(4280, voltage=5.5, downstream_rh=50), 4280, 4280, synced=True)
+    assert res_cmd_lost["qualification"]["reason"] == "WARMUP"
+
+
+def test_winter_duct_capped_cruise_accumulates_canister_evidence_and_restores_wide_max_age():
+    """78%-duct-RH-capped winter cruise (e.g. 5.5 V >= 3.5 V min_evidence_voltage) must accumulate
+    canister performance evidence and survive restore() even when max_age > 120s allows >120s blocks."""
+    observer = engine(max_age=3600.0, max_skew=3600.0, minimum_reports=1)
+    now = commission_baseline(observer, known=True)
+    # Sub-minimum-fire (2.0 V < 3.5 V) must NOT append canister evidence even if a 2.0 V bin is accepted
+    observer.command("reference_start", healthy=True)
+    for _ in range(3):
+        now, _ = reference_cycle(observer, now, voltage=2.0, rh=40, known=True)
+    for _ in range(3):
+        now, _ = reference_cycle(observer, now, voltage=5.5, rh=50, known=True)
+    review = observer.review()
+    assert review["ready"] is True
+    observer.command("reference_accept", review["revision"])
+
+    now, sub_min_res = reference_cycle(observer, now, voltage=2.0, rh=40, known=True)
+    assert sub_min_res["delivery"]["status"] == "valid"
+    assert len(observer.evidence) == 0, "Sub-minimum-fire (<3.5 V) must not pollute canister evidence"
+
+    # Now run 3 degraded cycles at 5.5 V including a 180s unchanged-report block (> 120s default max_age)
+    for cycle_idx in range(3):
+        advance(observer, now, 905, voltage=0, known=True)
+        now += 910
+        advance(observer, now, 2500, voltage=5.5, downstream_rh=30, known=True)
+        now += 2505
+        if cycle_idx == 0:
+            # Hold air report_ids unchanged for 180s (< max_age=3600s, > 120s), then emit a fresh report
+            frozen_air_ts = now - 5
+            for step in range(5, 180, 5):
+                t = frozen_air_ts + step
+                snap = inputs(frozen_air_ts, voltage=5.5, downstream_rh=30, known=True)
+                snap["command"] = sample(5.5, "V", t)
+                observer.observe(snap, t, t, synced=True)
+            now = frozen_air_ts + 180
+            observer.observe(inputs(now, voltage=5.5, downstream_rh=30, known=True), now, now, synced=True)
+            now += 5
+        result = advance(observer, now, 1200, voltage=5.5, downstream_rh=30, known=True)
+        now += 1205
+
+    assert any(b["seconds"] > 120 for b in observer.evidence), "Expected >120s block under max_age=3600s"
+    assert result["canister"]["ready"] is True
+    assert result["canister"]["seconds"] == pytest.approx(7200)
+    assert result["alert"]["decision"] == "warn"
+
+    # Must survive export_state() -> restore() without hardcoded <=120s ValueError!
+    saved = observer.export_state()
+    restored = engine(max_age=3600.0, max_skew=3600.0, minimum_reports=1)
+    restored.restore(saved)
+    assert len(restored.evidence) == len(observer.evidence)
+
+
+def test_configurable_baseline_envelope_margins_allow_seasonal_drift_when_opted_in():
+    """Default 0.0 margins remain exact, while configured margins permit winter supply/flow shifts."""
+    strict = engine()
+    now_s = commission_baseline(strict, known=True)
+    shifted = inputs(now_s, voltage=5.5, downstream_rh=50, known=True)
+    shifted["upstream_t"]["value"] = 18.5
+    shifted["upstream_rh"]["value"] = 44.0
+    shifted["flow"]["value"] = 250.0
+    assert strict.measure(shifted, now_s)["reason"] == "OUTSIDE_BASELINE_ENVELOPE"
+
+    padded = engine(upstream_t_margin=5.0, upstream_rh_margin=25.0, flow_margin=80.0)
+    now_p = commission_baseline(padded, known=True)
+    shifted_p = inputs(now_p, voltage=5.5, downstream_rh=50, known=True)
+    shifted_p["upstream_t"]["value"] = 18.5
+    shifted_p["upstream_rh"]["value"] = 44.0
+    shifted_p["flow"]["value"] = 250.0
+    res_ok = padded.measure(shifted_p, now_p)
+    assert res_ok["reason"] == "OK"
+    assert res_ok["status"] == "valid"
+
+    too_far = copy.deepcopy(shifted_p)
+    too_far["upstream_t"]["value"] = 14.0  # > 5.0 C below 20.0 C baseline
+    assert padded.measure(too_far, now_p)["reason"] == "OUTSIDE_BASELINE_ENVELOPE"
+
+    for bad_cfg in (
+        {"min_evidence_voltage": 0.0},
+        {"min_evidence_voltage": 10.5},
+        {"upstream_t_margin": -0.1},
+        {"upstream_rh_margin": -1.0},
+        {"flow_margin": math.nan},
+    ):
+        with pytest.raises(ValueError):
+            engine(**bad_cfg)
+
 

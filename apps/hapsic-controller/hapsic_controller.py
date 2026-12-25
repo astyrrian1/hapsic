@@ -28,10 +28,11 @@ class DeliveryObserver:
 
     AIR_KEYS = ("upstream_t", "upstream_rh", "downstream_t", "downstream_rh", "flow")
     KEYS = AIR_KEYS + ("pressure", "command")
-    DEFAULTS = dict(algorithm_version="delivery-si-2", airflow_basis="unverified", reporting_verified=False,
+    DEFAULTS = dict(algorithm_version="delivery-si-3", airflow_basis="unverified", reporting_verified=False,
                     max_age=120.0, pressure_max_age=900.0, max_skew=30.0,
                     minimum_reports=3, stable_seconds=120.0, warmup_seconds=900.0,
                     off_seconds=900.0, baseline_seconds=600.0, minimum_flow=50.0,
+                    min_evidence_voltage=3.5, upstream_t_margin=0.0, upstream_rh_margin=0.0, flow_margin=0.0,
                     command_range=0.2, flow_range=0.05, temperature_slope=0.2,
                     moisture_slope=0.0001, warning=60.0, recovery=65.0,
                     max_evidence=10080, max_window=512, site_pressure_pa=88600.0)
@@ -42,6 +43,11 @@ class DeliveryObserver:
                     "off_seconds", "baseline_seconds", "minimum_flow", "command_range", "flow_range",
                     "temperature_slope", "moisture_slope", "max_evidence", "max_window", "site_pressure_pa"):
             if not self._finite(self.config[key]) or self.config[key] <= 0:
+                raise ValueError(f"Invalid diagnostic setting: {key}")
+        if not self._finite(self.config["min_evidence_voltage"]) or not 0 < self.config["min_evidence_voltage"] <= 10:
+            raise ValueError("Invalid diagnostic setting: min_evidence_voltage")
+        for key in ("upstream_t_margin", "upstream_rh_margin", "flow_margin"):
+            if not self._finite(self.config[key]) or self.config[key] < 0:
                 raise ValueError(f"Invalid diagnostic setting: {key}")
         if not 0 < self.config["warning"] < self.config["recovery"]:
             raise ValueError("Diagnostic recovery threshold must exceed warning")
@@ -63,6 +69,7 @@ class DeliveryObserver:
         self.clock_recovery = None
         self.zero_since = None
         self.demand_since = None
+        self.last_demand_mono = None
         self.cycle = 0
         self.off_period = 0
         self.off_period_open = False
@@ -276,17 +283,35 @@ class DeliveryObserver:
             self.evidence.clear()
         return self.clock_valid
 
+    def _active_demand_command_valid(self, snapshot, now):
+        item = snapshot.get("command")
+        if not isinstance(item, dict): return False
+        if not self._finite(item.get("value")) or not self._finite(item.get("reported_at")): return False
+        if not 0 <= now - item["reported_at"] <= 15: return False
+        try:
+            value, _ = self._convert(item["value"], item.get("unit"), "command")
+        except ValueError:
+            return False
+        return (0 < value <= 10 and not item.get("fault", False) and not item.get("uncertain", False)
+                and item.get("verified") is True and bool(item.get("source")))
+
     def observe(self, snapshot, mono, utc, *, synced=False):
         if not self._clock(mono, utc, synced):
-            self.zero_since = self.demand_since = None
+            self.zero_since = self.demand_since = self.last_demand_mono = None
             self.interrupt("CLOCK_UNSYNCHRONIZED")
             self.last_measurement = self._missing("CLOCK_UNSYNCHRONIZED")
             return self.telemetry(utc)
+        if self.demand_since is not None and (self.last_demand_mono is None or mono - self.last_demand_mono > 15):
+            self.zero_since = self.demand_since = self.last_demand_mono = None
         result = self.measure(snapshot, utc)
         self.last_measurement = result
         if not result["eligible"] or result.get("flow", 0) < self.config["minimum_flow"]:
             self.zero_since = None
-            self.demand_since = None
+            if self._active_demand_command_valid(snapshot, utc):
+                if self.demand_since is not None:
+                    self.last_demand_mono = mono
+            else:
+                self.demand_since = self.last_demand_mono = None
             self.interrupt(result["reason"] if not result["eligible"] else "LOW_FLOW")
             return self.telemetry(utc)
         identity = {key: [snapshot[key].get(field) for field in ("source", "unit", "accuracy")]
@@ -304,6 +329,8 @@ class DeliveryObserver:
             if (self.previous["commanded_voltage"] == 0) != (voltage == 0):
                 self.interrupt("COMMAND_INTERRUPTED")
         if self.previous and row["report_ids"] == self.previous["report_ids"]:
+            if voltage > 0 and self.demand_since is not None:
+                self.last_demand_mono = mono
             return self.telemetry(utc)
         if self.previous and (mono - self.previous["mono"] > self.config["max_age"]
                               or utc <= self.previous["utc"]
@@ -311,6 +338,7 @@ class DeliveryObserver:
             self.interrupt("OBSERVATION_GAP")
             self.zero_since = None
             self.demand_since = None
+            self.last_demand_mono = None
         if voltage == 0:
             if self.zero_since is None:
                 self.zero_since = mono
@@ -318,6 +346,7 @@ class DeliveryObserver:
                 self.off_period_open = True
             self.last_zero_end = mono
             self.demand_since = None
+            self.last_demand_mono = None
         else:
             self.off_period_open = False
             if self.demand_since is None:
@@ -325,6 +354,7 @@ class DeliveryObserver:
                 if off is not None and off >= self.config["off_seconds"]: self.cycle += 1
                 self.demand_since = mono
                 self.warmup_until = mono + self.config["warmup_seconds"] if off is None or off >= 60 else mono
+            self.last_demand_mono = mono
             self.zero_since = None
         if voltage > 0 and mono < self.warmup_until:
             self.interrupt("WARMUP")
@@ -361,7 +391,8 @@ class DeliveryObserver:
                                  reference_upper=matched["upper"])
                     self.delivery_window.append(block)
                     self._trim(self.delivery_window, self.config["stable_seconds"])
-                    if voltage >= 9 and prior["commanded_voltage"] >= 9:
+                    min_v = self.config["min_evidence_voltage"]
+                    if voltage >= min_v - 1e-6 and prior["commanded_voltage"] >= min_v - 1e-6:
                         self._append_evidence(block)
                 else:
                     self.delivery_window.clear()
@@ -375,8 +406,15 @@ class DeliveryObserver:
         return self.telemetry(utc)
 
     def _in_envelope(self, row):
-        return bool(self.baseline) and all(
-            lo - 1e-9 <= row[key] <= hi + 1e-9 for key, (lo, hi) in self.baseline["envelope"].items())
+        if not self.baseline: return False
+        margins = {
+            "upstream_t": self.config["upstream_t_margin"],
+            "upstream_rh": self.config["upstream_rh_margin"],
+            "flow": self.config["flow_margin"],
+        }
+        return all(
+            lo - margins.get(key, 0.0) - 1e-9 <= row[key] <= hi + margins.get(key, 0.0) + 1e-9
+            for key, (lo, hi) in self.baseline["envelope"].items())
 
     def _collect_baseline(self, row):
         candidate = self.candidate
@@ -631,18 +669,18 @@ class DeliveryObserver:
             raise ValueError("Incompatible diagnostic storage")
         # JSON roundtrip enforces finite numbers and detaches caller-owned state.
         state = json.loads(json.dumps(state, allow_nan=False))
-        self._validate_state(state)
+        self._validate_state(state, max_age=self.config["max_age"])
         for key in ("generation", "revision", "baseline", "reference", "candidate", "cursors", "cycle", "off_period",
                     "last_valid", "alert_episode", "alert_active", "source_identity", "off_period_open",
                     "quarantined_evidence", "alert_snapshot"):
             setattr(self, key, state[key])
         self.evidence = deque(state["evidence"])
         self.archives = deque(state["archives"], maxlen=4)
-        self.zero_since = self.demand_since = None
+        self.zero_since = self.demand_since = self.last_demand_mono = None
         self.interrupt("RESTART")
 
     @classmethod
-    def _validate_state(cls, state):
+    def _validate_state(cls, state, *, max_age=120.0):
         try:
             for key in ("revision", "cycle", "off_period", "alert_episode"):
                 if type(state[key]) is not int or state[key] < 0: raise ValueError("Invalid counter")
@@ -688,7 +726,7 @@ class DeliveryObserver:
                 if (block["generation"] != state["generation"] or reference is None
                         or not all(cls._finite(block[key]) for key in
                                    ("start", "end", "seconds", "measured", "reference"))
-                        or block["start"] < previous_end or not 0 < block["seconds"] <= 120
+                        or block["start"] < previous_end or not 0 < block["seconds"] <= max_age
                         or block["end"] <= block["start"]
                         or abs(block["end"] - block["start"] - block["seconds"]) > 5 + 1e-6
                         or block["reference"] <= 0):
@@ -1110,7 +1148,7 @@ class HapsicDiagnostics(hass.Hass):
         self.control = None
         self.forecast_packet = None
         self.forecast.invalidate()
-        self.observer.zero_since = self.observer.demand_since = None
+        self.observer.zero_since = self.observer.demand_since = self.observer.last_demand_mono = None
         self.observer.interrupt("MQTT_CONNECTION_CHANGED")
         if self.mqtt_online:
             self.connection_revision += 1
@@ -1134,6 +1172,10 @@ class HapsicDiagnostics(hass.Hass):
                     raise ValueError("Unknown controller state")
                 fault = state == "FAULT"
                 if not DeliveryObserver._finite(voltage) or not 0 <= voltage <= 10: raise ValueError("Invalid command")
+                if fault:
+                    self.observer.zero_since = self.observer.demand_since = self.observer.last_demand_mono = None
+                elif voltage == 0:
+                    self.observer.demand_since = self.observer.last_demand_mono = None
                 if self.control and (fault or voltage != self.control["value"]):
                     values = [r["commanded_voltage"] for r in self.observer.window] + [voltage, self.control["value"]]
                     if (fault or (voltage == 0) != (self.control["value"] == 0)
@@ -1160,7 +1202,7 @@ class HapsicDiagnostics(hass.Hass):
             if data.get("topic") == self.control_topic:
                 self.control = None
                 self.forecast_packet = None
-                self.observer.zero_since = self.observer.demand_since = None
+                self.observer.zero_since = self.observer.demand_since = self.observer.last_demand_mono = None
             self.observer.interrupt("MESSAGE_REJECTED")
 
     def _snapshot(self):
@@ -1272,7 +1314,7 @@ class HapsicDiagnostics(hass.Hass):
                            published_at=now, storage_error=self.storage_error)
             self._publish(self.topic, payload)
         except Exception as error:
-            self.observer.zero_since = self.observer.demand_since = None
+            self.observer.zero_since = self.observer.demand_since = self.observer.last_demand_mono = None
             self.observer.interrupt("OBSERVER_ERROR")
             self.log(f"Diagnostic tick failed: {type(error).__name__}", level="WARNING")
 
