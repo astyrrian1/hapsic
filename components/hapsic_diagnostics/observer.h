@@ -26,6 +26,7 @@ struct Config {
   bool verified{false};
   double max_age{120}, pressure_max_age{900}, max_skew{30}, stable_seconds{120}, warmup_seconds{900};
   double off_seconds{900}, baseline_seconds{600}, minimum_flow{50};
+  double min_evidence_voltage{3.5}, upstream_t_margin{0}, upstream_rh_margin{0}, flow_margin{0};
   double command_range{0.2}, flow_range{0.05}, temperature_slope{0.2}, moisture_slope{0.0001};
   double warning{60}, recovery{65}, site_pressure_pa{88600};
   unsigned minimum_reports{3}, max_window{512}, max_evidence{10080};
@@ -229,8 +230,10 @@ class Observer {
       m.reason = "OUTSIDE_BASELINE_ENVELOPE";
     return m;
   }
+  void clear_demand_continuity() { demand_since = last_demand_mono = NAN; }
+  void clear_all_continuity() { zero_since = demand_since = last_demand_mono = NAN; }
   void break_continuity(const char *why) {
-    zero_since = demand_since = NAN;
+    clear_all_continuity();
     interrupt(why);
   }
   void interrupt(const char *why) {
@@ -290,18 +293,32 @@ class Observer {
     }
     return clock_valid;
   }
+  static bool active_demand_command_valid(const Frame &frame, double now) {
+    const auto &s = frame.samples[6];
+    double age = now - s.reported_at;
+    return std::isfinite(s.value) && std::isfinite(age) && age >= 0 && age <= 15 && s.value > 0 && s.value <= 10 &&
+           !frame.fault && !frame.command_uncertain && s.verified && s.source_id != 0;
+  }
   void observe(const Frame &frame, double mono, double utc, bool synced) {
     if (!clock(mono, utc, synced)) {
-      zero_since = demand_since = NAN;
+      zero_since = demand_since = last_demand_mono = NAN;
       interrupt("CLOCK_UNSYNCHRONIZED");
       measurement = Measurement{};
       measurement.reason = "CLOCK_UNSYNCHRONIZED";
       refresh(utc);
       return;
     }
+    if (std::isfinite(demand_since) && (!std::isfinite(last_demand_mono) || mono - last_demand_mono > 15))
+      zero_since = demand_since = last_demand_mono = NAN;
     measurement = measure(frame, utc);
     if (!measurement.eligible || measurement.flow < config.minimum_flow) {
-      zero_since = demand_since = NAN;
+      zero_since = NAN;
+      if (active_demand_command_valid(frame, utc)) {
+        if (std::isfinite(demand_since))
+          last_demand_mono = mono;
+      } else {
+        demand_since = last_demand_mono = NAN;
+      }
       interrupt(measurement.eligible ? "LOW_FLOW" : measurement.reason);
       refresh(utc);
       return;
@@ -324,6 +341,8 @@ class Observer {
     if (previous_valid && (previous.m.voltage == 0) != (row.m.voltage == 0))
       interrupt("COMMAND_INTERRUPTED");
     if (previous_valid && row.m.reports == previous.m.reports) {
+      if (row.m.voltage > 0 && std::isfinite(demand_since))
+        last_demand_mono = mono;
       refresh(utc);
       return;
     }
@@ -332,7 +351,7 @@ class Observer {
       older = older || row.m.times[i] < previous.m.times[i];
     if (previous_valid && (mono - previous.mono > config.max_age || utc <= previous.utc || older)) {
       interrupt("OBSERVATION_GAP");
-      zero_since = demand_since = NAN;
+      zero_since = demand_since = last_demand_mono = NAN;
     }
     if (row.m.voltage == 0) {
       if (!std::isfinite(zero_since)) {
@@ -341,7 +360,7 @@ class Observer {
           off_period++;
         off_open = true;
       }
-      demand_since = NAN;
+      demand_since = last_demand_mono = NAN;
     } else {
       off_open = false;
       if (!std::isfinite(demand_since)) {
@@ -351,6 +370,7 @@ class Observer {
         demand_since = mono;
         warmup_until = mono + ((!std::isfinite(off) || off >= 60) ? config.warmup_seconds : 0);
       }
+      last_demand_mono = mono;
       zero_since = NAN;
     }
     if (row.m.voltage > 0 && mono < warmup_until) {
@@ -388,7 +408,8 @@ class Observer {
                       generation};
           delivery_window.push_back(block);
           trim(delivery_window, config.stable_seconds);
-          if (row.m.voltage >= 9 && previous.m.voltage >= 9) {
+          if (row.m.voltage >= config.min_evidence_voltage - 1e-6 &&
+              previous.m.voltage >= config.min_evidence_voltage - 1e-6) {
             evidence.push_back(block);
             trim(evidence, 7200);
             if (evidence.size() > config.max_evidence) {
@@ -772,7 +793,7 @@ class Observer {
   bool previous_valid{false}, identity_valid{false};
   std::array<uint32_t, 7> source_identity{};
   double last_mono{NAN}, last_utc{NAN}, anchor{NAN}, recovery_since{NAN}, zero_since{NAN}, demand_since{NAN},
-      warmup_until{0};
+      last_demand_mono{NAN}, warmup_until{0};
 
   static void number(std::ostream &s, double n) {
     if (std::isfinite(n))
@@ -884,9 +905,12 @@ class Observer {
     if (!baseline.valid)
       return false;
     std::array<double, 3> values{m.upstream_t, m.upstream_rh, m.flow};
-    for (unsigned i = 0; i < 3; i++)
-      if (values[i] < baseline.envelope[i][0] - 1e-9 || values[i] > baseline.envelope[i][1] + 1e-9)
+    std::array<double, 3> margins{config.upstream_t_margin, config.upstream_rh_margin, config.flow_margin};
+    for (unsigned i = 0; i < 3; i++) {
+      double pad = std::isfinite(margins[i]) && margins[i] > 0 ? margins[i] : 0;
+      if (values[i] < baseline.envelope[i][0] - pad - 1e-9 || values[i] > baseline.envelope[i][1] + pad + 1e-9)
         return false;
+    }
     return true;
   }
   void collect_baseline() {

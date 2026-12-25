@@ -34,6 +34,24 @@ int main() {
       auto state = observer.save();
       if (!observer.restore(state))
         return 2;
+    } else if (command == "margins") {
+      input >> observer.config.upstream_t_margin >> observer.config.upstream_rh_margin >> observer.config.flow_margin;
+    } else if (command == "stale_air" || command == "stale_cmd") {
+      Frame frame;
+      double voltage = 5.5;
+      input >> now >> voltage;
+      for (int i = 0; i < 6; i++) {
+        input >> frame.samples[i].value;
+        frame.samples[i].reported_at = (command == "stale_air" && i == 1) ? now - 500 : now;
+        frame.samples[i].report_id = static_cast<uint64_t>(frame.samples[i].reported_at * 1000);
+        frame.samples[i].verified = true;
+        frame.samples[i].source_id = i + 1;
+        if (known)
+          frame.samples[i].accuracy = i == 0 || i == 2 ? 0.1 : i == 1 || i == 3 ? 0.5 : i == 4 ? 2 : 20;
+      }
+      double cmd_ts = command == "stale_cmd" ? now - 60 : now;
+      frame.samples[6] = Sample{voltage, cmd_ts, static_cast<uint64_t>(cmd_ts * 1000), 7, true, NAN};
+      observer.observe(frame, now, now, true);
     } else if (command == "measure" || command == "tick" || command == "unsynced") {
       Frame frame;
       double voltage = 9.5;

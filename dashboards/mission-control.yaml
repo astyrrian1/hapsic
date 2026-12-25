@@ -207,7 +207,7 @@ views:
 
               **Healthy reference:** {{ 'Accepted' if online and state_attr('sensor.hapsic_diagnostic_calibration', 'reference') is mapping else 'Not accepted yet' }}
 
-              **High-demand evidence:** {{ reading('sensor.hapsic_canister_evidence_hours', ' h', 2) }}
+              **Qualified canister evidence:** {{ reading('sensor.hapsic_canister_evidence_hours', ' h', 2) }}
 
               {% set age = states('sensor.hapsic_diagnostic_evidence_age') %}
               **Newest canister evidence:** {{ ((age | float / 3600) | round(1) | string) ~ ' h ago' if online and is_number(age) and age | float >= 0 else 'No eligible evidence yet' }}
@@ -299,7 +299,7 @@ views:
                     entity: sensor.hapsic_canister_performance
                     primary: Canister Performance
                     secondary: >-
-                      {{ states(entity) ~ '%' if is_number(states(entity)) else ('Commissioning required' if states('sensor.hapsic_diagnostic_calibration') == 'uncalibrated' else 'No eligible result yet') }}
+                      {{ ((((states(entity) | float | round(1)) + 0.0) | string) ~ '%') if is_number(states(entity)) else ('Commissioning required' if states('sensor.hapsic_diagnostic_calibration') == 'uncalibrated' else 'No eligible result yet') }}
                     icon: mdi:gauge
                     tap_action:
                       action: more-info
@@ -330,7 +330,7 @@ views:
                 entity: sensor.hapsic_estimated_steam_delivery_imperial
                 primary: Estimated Steam Delivery
                 secondary: >-
-                  {{ states(entity) ~ ' lb/h' if is_number(states(entity)) else ('Commissioning required' if states('sensor.hapsic_diagnostic_calibration') == 'uncalibrated' else 'No eligible result yet') }}
+                  {{ ((((states(entity) | float | round(2)) + 0.0) | string) ~ ' lb/h') if is_number(states(entity)) else ('Commissioning required' if states('sensor.hapsic_diagnostic_calibration') == 'uncalibrated' else 'No eligible result yet') }}
                 icon: mdi:gauge-full
                 tap_action:
                   action: more-info
@@ -338,7 +338,7 @@ views:
                 entity: sensor.hapsic_delivery_performance
                 primary: Delivery Performance
                 secondary: >-
-                  {{ states(entity) ~ '%' if is_number(states(entity)) else ('Commissioning required' if states('sensor.hapsic_diagnostic_calibration') == 'uncalibrated' else 'No eligible result yet') }}
+                  {{ ((((states(entity) | float | round(1)) + 0.0) | string) ~ '%') if is_number(states(entity)) else ('Commissioning required' if states('sensor.hapsic_diagnostic_calibration') == 'uncalibrated' else 'No eligible result yet') }}
                 icon: mdi:percent-circle
                 tap_action:
                   action: more-info

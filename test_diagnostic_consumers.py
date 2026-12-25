@@ -192,3 +192,84 @@ def test_mission_control_fresher_readiness_and_no_5min_statistics_aggregation():
     assert "Waiting for two minutes of stable operating conditions." in cal_rendered
 
 
+def test_mission_control_rounds_boiler_health_cards_and_labels_qualified_evidence():
+    dash_text = (ROOT / "dashboards/mission-control.yaml").read_text()
+    assert "**Qualified canister evidence:**" in dash_text
+    assert "**High-demand evidence:**" not in dash_text
+    dashboard = yaml.safe_load(dash_text)
+    stack = dashboard["views"][0]["cards"][0]["cards"]
+
+    # Find mushroom-template-cards by entity
+    mushrooms = {}
+    for card in stack:
+        if card.get("type") == "grid":
+            for sub in card.get("cards", []):
+                if sub.get("type") == "custom:mushroom-template-card":
+                    mushrooms[sub["entity"]] = sub
+                elif sub.get("type") == "vertical-stack":
+                    for inner in sub.get("cards", []):
+                        if inner.get("type") == "custom:mushroom-template-card":
+                            mushrooms[inner["entity"]] = inner
+
+    env = Environment()
+    env.globals["is_number"] = lambda v: v not in ("unknown", "unavailable", "")
+    raw_states = {
+        "sensor.hapsic_estimated_steam_delivery_imperial": "4.220425140768937",
+        "sensor.hapsic_delivery_performance": "98.7654",
+        "sensor.hapsic_canister_performance": "101.234",
+        "sensor.hapsic_diagnostic_calibration": "valid",
+    }
+    est_card = mushrooms["sensor.hapsic_estimated_steam_delivery_imperial"]
+    del_card = mushrooms["sensor.hapsic_delivery_performance"]
+    can_card = mushrooms["sensor.hapsic_canister_performance"]
+
+    assert (
+        env.from_string(est_card["secondary"])
+        .render(entity=est_card["entity"], states=raw_states.get)
+        .strip()
+        == "4.22 lb/h"
+    )
+    assert (
+        env.from_string(del_card["secondary"])
+        .render(entity=del_card["entity"], states=raw_states.get)
+        .strip()
+        == "98.8%"
+    )
+    assert (
+        env.from_string(can_card["secondary"])
+        .render(entity=can_card["entity"], states=raw_states.get)
+        .strip()
+        == "101.2%"
+    )
+
+    # Boundary states: negative zero (-0.002 -> 0.0), signed negative (-0.154 -> -0.15), unavailable/unknown
+    neg_zero = {**raw_states, "sensor.hapsic_estimated_steam_delivery_imperial": "-0.002"}
+    assert (
+        env.from_string(est_card["secondary"]).render(entity=est_card["entity"], states=neg_zero.get).strip()
+        == "0.0 lb/h"
+    )
+    signed_neg = {**raw_states, "sensor.hapsic_estimated_steam_delivery_imperial": "-0.154"}
+    assert (
+        env.from_string(est_card["secondary"]).render(entity=est_card["entity"], states=signed_neg.get).strip()
+        == "-0.15 lb/h"
+    )
+    uncal_missing = {
+        "sensor.hapsic_estimated_steam_delivery_imperial": "unavailable",
+        "sensor.hapsic_delivery_performance": "unknown",
+        "sensor.hapsic_canister_performance": "unknown",
+        "sensor.hapsic_diagnostic_calibration": "uncalibrated",
+    }
+    for card in (est_card, del_card, can_card):
+        assert (
+            env.from_string(card["secondary"]).render(entity=card["entity"], states=uncal_missing.get).strip()
+            == "Commissioning required"
+        )
+    cal_missing = {**uncal_missing, "sensor.hapsic_diagnostic_calibration": "valid"}
+    for card in (est_card, del_card, can_card):
+        assert (
+            env.from_string(card["secondary"]).render(entity=card["entity"], states=cal_missing.get).strip()
+            == "No eligible result yet"
+        )
+
+
+

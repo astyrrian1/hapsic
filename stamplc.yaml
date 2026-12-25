@@ -462,6 +462,7 @@ text_sensor:
 
 hapsic:
   id: hapsic_controller_core
+  eco_auto_target_enabled: true
   duct_temp_sensor: duct_temp_ds18b20
   duct_rh_sensor: duct_rh_scaled
   supply_flow_sensor: supply_fan_flow

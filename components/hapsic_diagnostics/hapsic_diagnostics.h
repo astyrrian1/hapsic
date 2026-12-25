@@ -26,11 +26,16 @@ class DiagnosticComponent : public PollingComponent {
     producer_ = producer;
     topic_ = topic;
   }
-  void set_config(bool verified, double warning, double recovery, uint32_t signature) {
+  void set_config(bool verified, double warning, double recovery, double min_evidence_voltage, double upstream_t_margin,
+                  double upstream_rh_margin, double flow_margin, uint32_t signature) {
     Config config;
     config.verified = verified;
     config.warning = warning;
     config.recovery = recovery;
+    config.min_evidence_voltage = min_evidence_voltage;
+    config.upstream_t_margin = upstream_t_margin;
+    config.upstream_rh_margin = upstream_rh_margin;
+    config.flow_margin = flow_margin;
     config.signature = signature;
     observer_ = Observer(config);
   }
@@ -161,11 +166,13 @@ class DiagnosticComponent : public PollingComponent {
     if (!remote_command_) {
       double voltage = controller_->diagnostic_commanded_voltage();
       frame_.samples[6] = Sample{voltage, utc, ++command_report_, fnv1_hash(producer_ + "/command"), true, NAN};
-      frame_.fault = controller_->diagnostic_faulted() || command_interrupted_;
-    } else
-      frame_.fault = remote_fault_ || command_interrupted_;
-    frame_.command_uncertain = frame_.command_uncertain || !std::isfinite(last_input_) || mono - last_input_ > 30;
-    command_interrupted_ = false;
+      frame_.fault = controller_->diagnostic_faulted() || fault_latched_;
+      frame_.command_uncertain = false;
+    } else {
+      frame_.fault = remote_fault_ || fault_latched_;
+      frame_.command_uncertain = raw_command_uncertain_ || !std::isfinite(last_input_) || mono - last_input_ > 30;
+    }
+    fault_latched_ = false;
     if (heap_caps_get_free_size(MALLOC_CAP_8BIT) < 65536) {
       observer_.break_continuity("CAPACITY_EXHAUSTED");
       observer_.measurement = Measurement{};
@@ -219,7 +226,7 @@ class DiagnosticComponent : public PollingComponent {
   uint64_t input_sequence_{0};
   double last_input_{NAN}, last_input_publication_{0};
   bool mqtt_connected_{false};
-  bool remote_command_{false}, remote_fault_{false}, command_interrupted_{false};
+  bool remote_command_{false}, remote_fault_{false}, fault_latched_{false}, raw_command_uncertain_{false};
   uint64_t monotonic_ms_{0}, command_report_{0}, sequence_{0};
   uint32_t last_ms_{0};
   double last_voltage_{NAN}, last_checkpoint_{0};
@@ -337,6 +344,12 @@ class DiagnosticComponent : public PollingComponent {
         0, false);
   }
   void command_event(double voltage, bool fault) {
+    if (fault) {
+      fault_latched_ = true;
+      observer_.clear_all_continuity();
+    } else if (voltage == 0) {
+      observer_.clear_demand_continuity();
+    }
     if (std::isfinite(last_voltage_) && (voltage != last_voltage_ || fault)) {
       double vmin = voltage, vmax = voltage;
       for (const auto &row : observer_.window) {
@@ -345,7 +358,6 @@ class DiagnosticComponent : public PollingComponent {
       }
       if (fault || voltage == 0 || last_voltage_ == 0 || vmax - vmin > observer_.config.command_range + 1e-9) {
         observer_.interrupt("COMMAND_EVENT");
-        command_interrupted_ = true;
       }
     }
     last_voltage_ = voltage;
@@ -390,11 +402,12 @@ class DiagnosticComponent : public PollingComponent {
       std::string accuracy = item["accuracy"].as<std::string>();
       sample.source_id = fnv1_hash(identity + ":" + unit + ":" + accuracy);
       sample.verified = item["verified"].is<bool>() && item["verified"].as<bool>() &&
-                        (i == 6 || (verified_[i] && identity == identities_[i]));
+                        (i == 6 ? !identity.empty() : (verified_[i] && identity == identities_[i]));
       sample.accuracy = item["accuracy"].is<double>() ? item["accuracy"].as<double>() * std::abs(factor) : NAN;
       if (i == 6) {
-        next.command_uncertain =
+        raw_command_uncertain_ =
             !item["uncertain"].isNull() && (!item["uncertain"].is<bool>() || item["uncertain"].as<bool>());
+        next.command_uncertain = raw_command_uncertain_;
         const std::string state = item["controller_state"].as<std::string>();
         const std::array<std::string, 10> known_states{
             "INITIALIZING",   "STANDBY", "ACTIVE_CRUISE",       "TURBO_PENDING", "ACTIVE_TURBO",

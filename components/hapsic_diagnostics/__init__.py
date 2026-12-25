@@ -46,6 +46,10 @@ CONFIG_SCHEMA = cv.All(cv.Schema({
     cv.Optional("airflow_verified", default=False): cv.boolean,
     cv.Optional("warning", default=60.0): cv.float_range(min=0, max=100),
     cv.Optional("recovery", default=65.0): cv.float_range(min=0, max=100),
+    cv.Optional("min_evidence_voltage", default=3.5): cv.float_range(min=0.0, min_included=False, max=10.0),
+    cv.Optional("upstream_t_margin", default=0.0): cv.float_range(min=0.0),
+    cv.Optional("upstream_rh_margin", default=0.0): cv.float_range(min=0.0),
+    cv.Optional("flow_margin", default=0.0): cv.float_range(min=0.0),
 }).extend(cv.polling_component_schema("5s")), validate_thresholds)
 
 
@@ -56,8 +60,17 @@ async def to_code(config):
     cg.add(var.set_clock(await cg.get_variable(config["clock"])))
     cg.add(var.set_identity(config["producer_id"], config["topic"]))
     cg.add(var.set_inputs(config["input_topic"], config["input_producer"], config["command_source"] == "production"))
-    contract = "delivery-si-2:" + json.dumps(str(config), sort_keys=True)
+    contract = "delivery-si-3:" + json.dumps(str(config), sort_keys=True)
     signature = int(hashlib.sha256(contract.encode()).hexdigest()[:8], 16)
-    cg.add(var.set_config(config["airflow_verified"], config["warning"], config["recovery"], signature))
+    cg.add(var.set_config(
+        config["airflow_verified"],
+        config["warning"],
+        config["recovery"],
+        config["min_evidence_voltage"],
+        config["upstream_t_margin"],
+        config["upstream_rh_margin"],
+        config["flow_margin"],
+        signature,
+    ))
     for index, source in enumerate(config["sources"]):
         cg.add(var.set_source(index, source["source_id"], source["reporting_verified"]))
