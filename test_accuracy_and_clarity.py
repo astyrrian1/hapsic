@@ -408,3 +408,44 @@ def test_python_and_cpp_native_wind_duty_velocity_parity(tmp_path):
             continue
         c_gap._record_velocity_sample(46.0 + 0.01 * m, now_sec=2000.0 + m * 60.0)
     assert c_gap.calc_structure_velocity() == pytest.approx(cpp["gap_vel_f"], abs=1e-4)
+
+
+def test_legacy_v1_leakage_checkpoint_ignored_and_v2_restored(tmp_path):
+    """Legacy v1 checkpoints stored unnormalized effective leakage and must NOT be multiplied
+    by the Sherman-Grimsrud wind factor on upgrade; v2 weather-normalized checkpoints restore."""
+    leak_path = tmp_path / "envelope-leakage.json"
+    # Legacy v1 checkpoint learned 144 m³/h during windy conditions with 25 mature windows
+    leak_path.write_text(
+        json.dumps(
+            {
+                "v": 1,
+                "leakage_m3_h": 144.0,
+                "ema_num": 144.0 * 0.004,
+                "ema_grad": 0.004,
+                "windows": 25,
+            }
+        )
+    )
+    wind_state = {"_wind_attrs": {"wind_speed": 18.0, "wind_speed_unit": "mph"}}
+    c_legacy = _make_controller(tmp_path, state_overrides=wind_state, cfg_overrides={"leakage_path": str(leak_path)})
+    assert c_legacy.read_and_validate_sensors() is True
+    # Must ignore v1 and keep clean cold-start prior (50.97 m³/h, 0 windows) — NOT 144 * wind_factor!
+    assert c_legacy.adaptive_leakage_windows == 0
+    assert c_legacy.leakage_m3_h == pytest.approx(30.0 / 0.5886, abs=0.2)
+    assert c_legacy._effective_leakage_m3_h() < 120.0
+
+    # Saving writes v=2; a v=2 checkpoint restores baseline + window count cleanly
+    c_legacy.leakage_m3_h = 72.5
+    c_legacy.ema_leak_num = 72.5 * 0.004
+    c_legacy.ema_leak_grad = 0.004
+    c_legacy.adaptive_leakage_windows = 6
+    c_legacy._save_adaptive_leakage(include_partial=False)
+    saved = json.loads(leak_path.read_text())
+    assert saved["v"] == 2
+    assert saved["leakage_m3_h"] == pytest.approx(72.5, abs=0.01)
+
+    c_v2 = _make_controller(tmp_path, state_overrides=wind_state, cfg_overrides={"leakage_path": str(leak_path)})
+    assert c_v2.read_and_validate_sensors() is True
+    assert c_v2.adaptive_leakage_windows == 6
+    assert c_v2.leakage_m3_h == pytest.approx(72.5, abs=0.01)
+    assert c_v2._effective_leakage_m3_h() > 100.0  # 72.5 * wind_factor at 18 mph

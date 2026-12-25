@@ -102,8 +102,8 @@ struct HapsicLearningV2 {
   uint32_t counts[4] = {};
 };
 
-struct HapsicLeakageV1 {
-  uint32_t version = 1;
+struct HapsicLeakageV2 {
+  uint32_t version = 2;
   float leakage_m3_h = 30.0f / 0.5886f;
   float ema_num = (30.0f / 0.5886f) * 0.004f;
   float ema_grad = 0.004f;

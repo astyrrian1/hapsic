@@ -2005,11 +2005,12 @@ void HapsicController::restore_learning() {
       cached_target_dp_ = old.cached_target_rh;
   }
 
-  // Dedicated adaptive envelope leakage persistence (never touches HapsicLearningV2).
-  leakage_pref_ = global_preferences->make_preference<HapsicLeakageV1>(fnv1_hash("hapsic_leakage_v1"));
+  // Dedicated adaptive envelope leakage persistence (v2: weather-normalized baseline;
+  // deliberately separate from legacy hapsic_leakage_v1 unnormalized effective leakage).
+  leakage_pref_ = global_preferences->make_preference<HapsicLeakageV2>(fnv1_hash("hapsic_leakage_v2"));
   leakage_pref_ready_ = true;
-  HapsicLeakageV1 leak;
-  if (leakage_pref_.load(&leak) && leak.version == 1 && std::isfinite(leak.leakage_m3_h) &&
+  HapsicLeakageV2 leak;
+  if (leakage_pref_.load(&leak) && leak.version == 2 && std::isfinite(leak.leakage_m3_h) &&
       std::isfinite(leak.ema_num) && std::isfinite(leak.ema_grad) && leak.leakage_m3_h >= ADAPTIVE_LEAKAGE_MIN_M3H &&
       leak.leakage_m3_h <= ADAPTIVE_LEAKAGE_MAX_M3H && leak.ema_grad > 1e-6f) {
     natural_infiltration_cfm_ = leak.leakage_m3_h * 0.5886f;
@@ -2108,7 +2109,7 @@ void HapsicController::update_adaptive_leakage() {
       natural_infiltration_cfm_ = static_cast<float>(est_m3h * 0.5886);
       adaptive_leakage_windows_++;
       if (leakage_pref_ready_) {
-        HapsicLeakageV1 saved;
+        HapsicLeakageV2 saved;
         saved.leakage_m3_h = static_cast<float>(est_m3h);
         saved.ema_num = static_cast<float>(ema_leak_num_);
         saved.ema_grad = static_cast<float>(ema_leak_grad_);

@@ -1510,6 +1510,7 @@ class HapsicController(hass.Hass):
     ADAPTIVE_LEAKAGE_DEFAULT_CFM = 30.0
     ADAPTIVE_LEAKAGE_MIN_M3H = 20.0
     ADAPTIVE_LEAKAGE_MAX_M3H = 200.0
+    ADAPTIVE_LEAKAGE_SCHEMA_VERSION = 2
     ADAPTIVE_LEAKAGE_WINDOW_H = 2.0
     ADAPTIVE_LEAKAGE_TAU_H = 72.0
     ADAPTIVE_LEAKAGE_VOLUME_M3 = 1060.5
@@ -1675,7 +1676,13 @@ class HapsicController(hass.Hass):
             return
         try:
             record = self.leakage_store.load()
-            if not isinstance(record, dict) or record.get("v") != 1:
+            if not isinstance(record, dict) or record.get("v") != self.ADAPTIVE_LEAKAGE_SCHEMA_VERSION:
+                if isinstance(record, dict) and record.get("v") == 1:
+                    self.log(
+                        "Ignoring legacy v1 adaptive leakage checkpoint (unnormalized effective leakage); "
+                        "recalibrating weather-normalized v2 baseline.",
+                        level="INFO",
+                    )
                 return
             leak_m3h = float(record["leakage_m3_h"])
             ema_num = float(record["ema_num"])
@@ -1735,7 +1742,7 @@ class HapsicController(hass.Hass):
         if store is None:
             return
         payload = dict(
-            v=1,
+            v=self.ADAPTIVE_LEAKAGE_SCHEMA_VERSION,
             leakage_m3_h=round(self.leakage_m3_h, 3),
             ema_num=self.ema_leak_num,
             ema_grad=self.ema_leak_grad,
