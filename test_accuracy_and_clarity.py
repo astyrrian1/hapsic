@@ -349,6 +349,13 @@ def test_python_and_cpp_native_wind_duty_velocity_parity(tmp_path):
     for p, q in zip(py_wf, cpp["wind_factors"]):
         assert p == pytest.approx(q, abs=1e-4)
 
+    # 1b. Wind sensor unit normalization parity (km/h, m/s, kn, ft/s, unrecognized unit -> NaN)
+    assert cpp["wind_units"]["kmh"] == pytest.approx(15.0, abs=1e-2)
+    assert cpp["wind_units"]["ms"] == pytest.approx(15.0, abs=1e-2)
+    assert cpp["wind_units"]["kn"] == pytest.approx(15.0, abs=1e-2)
+    assert cpp["wind_units"]["fps"] == pytest.approx(15.0, abs=1e-2)
+    assert cpp["wind_units"]["bad_is_nan"] is True
+
     # 2. Observed duty factor (refills & voltage step-down)
     c_duty = _make_controller(tmp_path / "duty")
     c_duty.fsm_state = "ACTIVE_CRUISE"

@@ -74,7 +74,10 @@ namespace sensor {
 class Sensor {
  public:
   float state = NAN;
+  std::string unit_of_measurement_;
   std::vector<std::function<void(float)>> callbacks;
+  void set_unit_of_measurement(const char *unit) { unit_of_measurement_ = unit ? unit : ""; }
+  const std::string &get_unit_of_measurement_ref() const { return unit_of_measurement_; }
   void add_on_state_callback(std::function<void(float)> callback) { callbacks.push_back(callback); }
   void publish_state(float v) {
     state = v;

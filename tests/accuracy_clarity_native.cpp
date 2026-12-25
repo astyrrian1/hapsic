@@ -19,7 +19,12 @@ int main() {
     float f = HapsicController::calc_wind_leakage_factor(winds[i], room_t_c, out_t_c);
     std::printf("%s%.6f", i ? "," : "", f);
   }
-  std::printf("],");
+  std::printf("],\"wind_units\":{\"kmh\":%.6f,\"ms\":%.6f,\"kn\":%.6f,\"fps\":%.6f,\"bad_is_nan\":%s},",
+              HapsicController::normalize_wind_speed_mph(24.14016f, "km/h"),
+              HapsicController::normalize_wind_speed_mph(6.7056f, "m/s"),
+              HapsicController::normalize_wind_speed_mph(13.0346f, "kn"),
+              HapsicController::normalize_wind_speed_mph(22.0f, "ft/s"),
+              std::isnan(HapsicController::normalize_wind_speed_mph(15.0f, "furlongs/fortnight")) ? "true" : "false");
 
   // 2. Voltage-normalized observed canister duty cycle (720 ticks, 20% refill dips + voltage step-down)
   HapsicController c_duty;

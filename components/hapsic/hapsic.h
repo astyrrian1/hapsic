@@ -740,6 +740,7 @@ class HapsicController : public PollingComponent {
   void evaluate_fsm();
   std::string classify_eco_target_reason() const;
   void update_eco_target();
+  static float normalize_wind_speed_mph(float raw_val, const char *unit_cstr);
   static float calc_wind_leakage_factor(float wind_mph, float room_t_c, float outdoor_t_c);
   float effective_leakage_m3_h() const;
   float effective_infiltration_cfm() const;

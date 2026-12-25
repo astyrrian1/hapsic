@@ -6,6 +6,7 @@
 // =============================================================================
 
 #include "hapsic.h"
+#include <cctype>
 #include "esphome/components/button/button.h"
 #ifdef USE_MQTT
 #include "esphome/components/mqtt/mqtt_client.h"
@@ -598,12 +599,8 @@ bool HapsicController::read_sensors() {
 
   // --- Mass Balance & Feasibility Horizon ---
   if (wind_speed_sensor_ != nullptr) {
-    float raw_wind = wind_speed_sensor_->state;
-    if (std::isfinite(raw_wind) && raw_wind >= 0.0f && raw_wind <= WIND_SPEED_MAX_VALID_MPH) {
-      wind_speed_mph_ = raw_wind;
-    } else {
-      wind_speed_mph_ = NAN;
-    }
+    const auto unit_ref = wind_speed_sensor_->get_unit_of_measurement_ref();
+    wind_speed_mph_ = normalize_wind_speed_mph(wind_speed_sensor_->state, unit_ref.c_str());
   }
   leakage_wind_factor_ = calc_wind_leakage_factor(wind_speed_mph_, house_temp_avg_, outdoor_t_);
   effective_leakage_m3_h_ = effective_leakage_m3_h();
@@ -760,6 +757,39 @@ void HapsicController::reset_control_state() {
 // =============================================================================
 // TRANSIENT ECO TARGET (Auto-Shed & Auto-Revert)
 // =============================================================================
+
+float HapsicController::normalize_wind_speed_mph(float raw_val, const char *unit_cstr) {
+  if (!std::isfinite(raw_val) || raw_val < 0.0f) {
+    return NAN;
+  }
+  std::string unit;
+  if (unit_cstr != nullptr) {
+    for (const char *p = unit_cstr; *p != '\0'; ++p) {
+      unsigned char ch = static_cast<unsigned char>(*p);
+      if (!std::isspace(ch)) {
+        unit.push_back(static_cast<char>(std::tolower(ch)));
+      }
+    }
+  }
+  float mph = raw_val;
+  if (unit.empty() || unit == "mph" || unit == "mi/h") {
+    // Already mph
+  } else if (unit == "km/h" || unit == "kmh" || unit == "kph") {
+    mph = raw_val * 0.621371f;
+  } else if (unit == "m/s" || unit == "mps") {
+    mph = raw_val * 2.23694f;
+  } else if (unit == "kn" || unit == "kt" || unit == "kts" || unit == "knots") {
+    mph = raw_val * 1.15078f;
+  } else if (unit == "ft/s" || unit == "fps") {
+    mph = raw_val * 0.681818f;
+  } else {
+    return NAN;
+  }
+  if (!std::isfinite(mph) || mph < 0.0f || mph > WIND_SPEED_MAX_VALID_MPH) {
+    return NAN;
+  }
+  return mph;
+}
 
 float HapsicController::calc_wind_leakage_factor(float wind_mph, float room_t_c, float outdoor_t_c) {
   if (!std::isfinite(wind_mph) || wind_mph < 0.0f || wind_mph > WIND_SPEED_MAX_VALID_MPH || !std::isfinite(room_t_c) ||
