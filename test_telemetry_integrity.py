@@ -126,6 +126,10 @@ def check_telemetry_schema_integrity():
         errors.append(f"  ❌ io.steam_volts: Expected 6.5, got {payload.get('io', {}).get('steam_volts')}")
     if payload.get("io", {}).get("steam_mass") != 2.6:
         errors.append("  ❌ io.steam_mass: Must derive from applied 6.5 V command and 4 lb/h capacity")
+    if payload.get("io", {}).get("expected_steam_lbs_hr") != 3.0:
+        errors.append(
+            f"  ❌ io.expected_steam_lbs_hr: Expected 3.0, got {payload.get('io', {}).get('expected_steam_lbs_hr')}"
+        )
     if payload.get("physics", {}).get("flux_net") != 0.45:
         errors.append(f"  ❌ physics.flux_net: Expected 0.45, got {payload.get('physics', {}).get('flux_net')}")
 

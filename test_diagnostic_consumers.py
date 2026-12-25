@@ -59,9 +59,9 @@ def test_dashboard_uses_estimates_and_has_no_clipped_health_scale():
       "loss_kg_h": 1.0, "required_kg_h": 1.4, "net_kg_h": 0.82,
       "erv_loss_kg_h": 0.72, "leak_loss_kg_h": 0.28, "leakage_m3_h": 51.0,
       "leakage_source": "adaptive", "seconds": 1800}, "2 h 00 min"),
-    ({"status": "collecting", "seconds": 120, "loss_kg_h": 1.0, "required_kg_h": 1.4,
+    ({"status": "collecting", "seconds": 25, "loss_kg_h": 1.0, "required_kg_h": 1.4,
       "erv_loss_kg_h": 0.72, "leak_loss_kg_h": 0.28, "leakage_m3_h": 51.0,
-      "leakage_source": "prior"}, "3 min remaining"),
+      "leakage_source": "prior"}, "35 s remaining"),
 ])
 def test_mission_control_forecast(data, expected):
     dashboard = yaml.safe_load((ROOT / "dashboards/mission-control.yaml").read_text())
@@ -161,4 +161,34 @@ def test_mission_control_forecast_eco_target_labels():
     rendered_eco_approach = template.render(states=lambda _: "QUALIFIED", state_attr=lambda *_: approaching_eco)
     assert "**0.11 lb/h** short of eco target" in rendered_eco_approach
     assert "short of goal" not in rendered_eco_approach
+
+
+def test_mission_control_fresher_readiness_and_no_5min_statistics_aggregation():
+    dash_text = (ROOT / "dashboards/mission-control.yaml").read_text()
+    assert "five minutes" not in dash_text.lower()
+    assert "statistics-graph" not in dash_text
+    dashboard = yaml.safe_load(dash_text)
+    stack = dashboard["views"][0]["cards"][0]["cards"]
+
+    eta_card = next(c for c in stack if c.get("title") == "Time to target")
+    eta_rendered = Environment().from_string(eta_card["content"]).render(
+        states=lambda _: "QUALIFIED",
+        state_attr=lambda *_: {"status": "collecting", "seconds": 20},
+    )
+    assert "Collecting one minute of delivery data" in eta_rendered
+    assert "40 s remaining" in eta_rendered
+
+    cal_card = next(c for c in stack if c.get("title") == "Delivery measurement and calibration")
+    env = Environment()
+    env.globals["is_number"] = lambda v: False
+    cal_rendered = env.from_string(cal_card["content"]).render(
+        states=lambda e: {
+            "sensor.hapsic_diagnostics_producer": "hapsic-python",
+            "sensor.hapsic_diagnostic_calibration": "valid",
+            "sensor.hapsic_diagnostic_qualification": "STABILIZING",
+        }.get(e, "unavailable"),
+        state_attr=lambda *_: None,
+    )
+    assert "Waiting for two minutes of stable operating conditions." in cal_rendered
+
 

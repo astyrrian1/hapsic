@@ -247,7 +247,7 @@ int main() {
   r.execute_loop_b();
   assert(r.refill_freeze_ticks_ == 0);
 
-  // 9. Near-ceiling upward slew (36 ticks at >=74% RH vs 12 ticks at <74%) + cruise anti-windup
+  // 9. Fresher Loop B slew: 36 ticks (180s) at >=74% RH, 9 ticks (45s) at <74% RH, 4 ticks (20s) down + anti-windup
   HapsicController nc;
   nc.max_capacity_ = 4.61f * 0.453592f;
   for (int i = 0; i < 4; ++i) {
@@ -277,6 +277,34 @@ int main() {
   assert(std::abs(nc.steam_voltage_ - 5.0f) < 1e-4f);
   for (int i = 0; i < 24; ++i)
     nc.execute_loop_b();
+  assert(std::abs(nc.steam_voltage_ - 5.5f) < 1e-4f);
+
+  // Below 74% RH: 9 ticks (45s) upward slew; downward slew: 4 ticks (20s)
+  nc.reset_refill_and_slope_state();
+  nc.steam_voltage_ = 5.0f;
+  nc.upward_rate_ticks_ = 0;
+  nc.integrator_b_ = 100.0f;
+  nc.duct_rh_ = 65.0f;
+  nc.raw_duct_rh_ = 65.0f;
+  nc.duct_dp_ = MagnusTetens::calculate(nc.ema_duct_temp_, 65.0f, nc.P_ATM).dew_point_c;
+  for (int i = 0; i < 8; ++i)
+    nc.execute_loop_b();
+  assert(std::abs(nc.steam_voltage_ - 5.0f) < 1e-4f);
+  nc.execute_loop_b();
+  assert(std::abs(nc.steam_voltage_ - 5.5f) < 1e-4f);
+
+  nc.reset_refill_and_slope_state();
+  nc.target_duct_dp_ = (50.0f - 32.0f) / 1.8f;
+  nc.steam_voltage_ = 6.0f;
+  nc.downward_rate_ticks_ = 0;
+  nc.integrator_b_ = 0.0f;
+  nc.duct_rh_ = 68.0f;
+  nc.raw_duct_rh_ = 68.0f;
+  nc.duct_dp_ = MagnusTetens::calculate(nc.ema_duct_temp_, 68.0f, nc.P_ATM).dew_point_c;
+  for (int i = 0; i < 3; ++i)
+    nc.execute_loop_b();
+  assert(std::abs(nc.steam_voltage_ - 6.0f) < 1e-4f);
+  nc.execute_loop_b();
   assert(std::abs(nc.steam_voltage_ - 5.5f) < 1e-4f);
 
   // 10. Boiled-cruise refill rebound below 76% RH must NOT false-trigger 15s slope taper (Dec 24 sawtooth fix)
@@ -550,6 +578,381 @@ int main() {
   cs.execute_loop_b();
   assert(cs.stasis_active_);
   assert(std::abs(cs.steam_voltage_ - 9.5f) < 1e-4f);
+
+  // 15. Dec 25 live post-refill re-boil trace (+35s/+50s ~1.08% steps into 78.3-79.4% RH): smooth trim, no 3.5V crash
+  HapsicController d25;
+  d25.max_capacity_ = 4.61f * 0.453592f;
+  d25.boiler_curve_[0] = 2.878f;
+  d25.boiler_curve_[1] = 3.594f;
+  d25.boiler_curve_[2] = 4.093f;
+  d25.boiler_curve_[3] = 5.119f;
+  for (int i = 0; i < 4; ++i)
+    d25.boiler_curve_counts_[i] = 1000;
+  d25.fsm_state_ = HapsicController::ACTIVE_CRUISE;
+  d25.dt_ = 5.0f;
+  d25.boil_achieved_ = true;
+  d25.ever_fired_ = true;
+  d25.supply_flow_ = 356.17f;
+  d25.supply_t_ = (60.26f - 32.0f) / 1.8f;
+  d25.supply_rh_ = 42.0f;
+  d25.supply_w_ = MagnusTetens::calculate(d25.supply_t_, d25.supply_rh_, d25.P_ATM).mixing_ratio_g_kg;
+  d25.ema_duct_temp_ = (62.9f - 32.0f) / 1.8f;
+  d25.duct_temp_ = d25.ema_duct_temp_;
+  d25.target_duct_dp_ = (60.0f - 32.0f) / 1.8f;
+  d25.steam_voltage_ = 6.5f;
+  d25.duct_rh_ = 72.1f;
+  const float dec25_trace[] = {72.10f, 72.10f, 72.10f, 72.10f, 67.20f, 54.80f, 49.90f, 51.20f, 58.40f,
+                               66.10f, 71.58f, 73.10f, 74.60f, 76.12f, 76.12f, 77.25f, 77.25f, 78.33f,
+                               78.33f, 78.33f, 79.35f, 79.35f, 78.30f, 77.40f, 76.90f, 76.90f, 76.90f};
+  for (float rh : dec25_trace) {
+    d25.raw_duct_rh_ = rh;
+    d25.duct_rh_ = 0.9f * d25.duct_rh_ + 0.1f * rh;
+    auto dp = MagnusTetens::calculate(d25.ema_duct_temp_, d25.duct_rh_, d25.P_ATM);
+    d25.duct_dp_ = dp.dew_point_c;
+    d25.duct_w_ = dp.mixing_ratio_g_kg;
+    d25.execute_loop_b();
+    assert(d25.steam_voltage_ >= 5.5f && d25.steam_voltage_ <= 6.5f);
+  }
+  assert(d25.steam_voltage_ < 6.5f);
+
+  // Genuine +2.5% surge in 5s (> 1.5% quantum) inside post-refill grace MUST still brake immediately to 3.5 V
+  HapsicController d25s;
+  d25s.max_capacity_ = 4.61f * 0.453592f;
+  for (int i = 0; i < 4; ++i) {
+    d25s.boiler_curve_[i] = d25.boiler_curve_[i];
+    d25s.boiler_curve_counts_[i] = 1000;
+  }
+  d25s.fsm_state_ = HapsicController::ACTIVE_CRUISE;
+  d25s.dt_ = 5.0f;
+  d25s.boil_achieved_ = true;
+  d25s.ever_fired_ = true;
+  d25s.supply_flow_ = 356.17f;
+  d25s.supply_t_ = d25.supply_t_;
+  d25s.supply_rh_ = 42.0f;
+  d25s.supply_w_ = d25.supply_w_;
+  d25s.ema_duct_temp_ = d25.ema_duct_temp_;
+  d25s.duct_temp_ = d25.ema_duct_temp_;
+  d25s.target_duct_dp_ = d25.target_duct_dp_;
+  d25s.steam_voltage_ = 6.5f;
+  d25s.duct_rh_ = 74.0f;
+  for (float rh : {74.0f, 62.0f, 73.0f, 76.5f}) {
+    d25s.raw_duct_rh_ = rh;
+    d25s.duct_rh_ = 0.9f * d25s.duct_rh_ + 0.1f * rh;
+    d25s.duct_dp_ = MagnusTetens::calculate(d25s.ema_duct_temp_, d25s.duct_rh_, d25s.P_ATM).dew_point_c;
+    d25s.execute_loop_b();
+  }
+  assert(d25s.refill_rebound_grace_ticks_ > 0);
+  d25s.raw_duct_rh_ = 79.0f;
+  d25s.duct_rh_ = 77.0f;
+  d25s.duct_dp_ = MagnusTetens::calculate(d25s.ema_duct_temp_, 77.0f, d25s.P_ATM).dew_point_c;
+  d25s.execute_loop_b();
+  assert(std::abs(d25s.steam_voltage_ - 3.5f) < 1e-4f);
+
+  // 16. Quantized ~1% RH step after 50s flat holds cruise voltage; 78% cap holds >=76.5% & trims optimistic v_ff
+  HapsicController qz;
+  qz.max_capacity_ = 4.61f * 0.453592f;
+  qz.boiler_curve_[0] = 2.88f;
+  qz.boiler_curve_[1] = 3.59f;
+  qz.boiler_curve_[2] = 4.15f;
+  qz.boiler_curve_[3] = 5.12f;
+  for (int i = 0; i < 4; ++i)
+    qz.boiler_curve_counts_[i] = 1000;
+  qz.fsm_state_ = HapsicController::ACTIVE_CRUISE;
+  qz.dt_ = 5.0f;
+  qz.boil_achieved_ = true;
+  qz.ever_fired_ = true;
+  qz.supply_flow_ = 355.5f;
+  qz.supply_t_ = (61.16f - 32.0f) / 1.8f;
+  qz.supply_rh_ = 39.0f;
+  qz.supply_w_ = MagnusTetens::calculate(qz.supply_t_, qz.supply_rh_, qz.P_ATM).mixing_ratio_g_kg;
+  qz.ema_duct_temp_ = (63.72f - 32.0f) / 1.8f;
+  qz.duct_temp_ = qz.ema_duct_temp_;
+  qz.target_duct_dp_ = (60.0f - 32.0f) / 1.8f;
+  qz.steam_voltage_ = 7.5f;
+  for (int i = 0; i < 10; ++i) {
+    qz.raw_duct_rh_ = 75.14f;
+    qz.duct_rh_ = 75.14f;
+    auto dp = MagnusTetens::calculate(qz.ema_duct_temp_, 75.14f, qz.P_ATM);
+    qz.duct_dp_ = dp.dew_point_c;
+    qz.duct_w_ = dp.mixing_ratio_g_kg;
+    qz.execute_loop_b();
+  }
+  qz.raw_duct_rh_ = 76.25f;
+  qz.duct_rh_ = 75.25f;
+  qz.duct_dp_ = MagnusTetens::calculate(qz.ema_duct_temp_, 75.25f, qz.P_ATM).dew_point_c;
+  qz.execute_loop_b();
+  assert(qz.steam_voltage_ >= 7.0f);
+
+  qz.steam_voltage_ = 7.5f;
+  qz.upward_rate_ticks_ = 0;
+  qz.last_raw_duct_rh_ = 76.8f;
+  qz.duct_rh_ = 76.8f;
+  qz.raw_duct_rh_ = 76.8f;
+  qz.duct_dp_ = MagnusTetens::calculate(qz.ema_duct_temp_, 76.8f, qz.P_ATM).dew_point_c;
+  for (int i = 0; i < 60; ++i)
+    qz.execute_loop_b();
+  assert(std::abs(qz.steam_voltage_ - 7.5f) < 1e-4f && qz.upward_rate_ticks_ == 0);
+
+  HapsicController tr;
+  tr.max_capacity_ = 4.61f * 0.453592f;
+  tr.boiler_curve_[0] = 2.20f;
+  tr.boiler_curve_[1] = 3.00f;
+  tr.boiler_curve_[2] = 4.15f;
+  tr.boiler_curve_[3] = 5.12f;
+  for (int i = 0; i < 4; ++i)
+    tr.boiler_curve_counts_[i] = 1000;
+  tr.fsm_state_ = HapsicController::ACTIVE_CRUISE;
+  tr.dt_ = 5.0f;
+  tr.boil_achieved_ = true;
+  tr.ever_fired_ = true;
+  tr.supply_flow_ = 355.0f;
+  tr.supply_t_ = (61.0f - 32.0f) / 1.8f;
+  tr.supply_rh_ = 50.0f;
+  tr.supply_w_ = MagnusTetens::calculate(tr.supply_t_, tr.supply_rh_, tr.P_ATM).mixing_ratio_g_kg;
+  tr.ema_duct_temp_ = (63.0f - 32.0f) / 1.8f;
+  tr.duct_temp_ = tr.ema_duct_temp_;
+  tr.target_duct_dp_ = (60.0f - 32.0f) / 1.8f;
+  tr.steam_voltage_ = 5.0f;
+  tr.duct_rh_ = 79.8f;
+  tr.raw_duct_rh_ = 79.8f;
+  tr.duct_dp_ = MagnusTetens::calculate(tr.ema_duct_temp_, 79.8f, tr.P_ATM).dew_point_c;
+  for (int i = 0; i < 200; ++i)
+    tr.execute_loop_b();
+  assert(tr.integrator_b_ < 0.0f && tr.steam_voltage_ <= 4.5f);
+  tr.duct_rh_ = 75.8f;
+  tr.raw_duct_rh_ = 75.8f;
+  tr.duct_dp_ = MagnusTetens::calculate(tr.ema_duct_temp_, 75.8f, tr.P_ATM).dew_point_c;
+  for (int i = 0; i < 360; ++i)
+    tr.execute_loop_b();
+  assert(std::abs(tr.integrator_b_) < 1e-5f);
+
+  // 17. Deep drain/refill (300s collapsed steam) holds voltage, shields boiler_curve for 180s post-refill, caps at 72
+  HapsicController dr;
+  dr.max_capacity_ = 4.61f * 0.453592f;
+  dr.boiler_curve_[0] = 2.88f;
+  dr.boiler_curve_[1] = 3.59f;
+  dr.boiler_curve_[2] = 4.70f;
+  dr.boiler_curve_[3] = 5.12f;
+  for (int i = 0; i < 4; ++i)
+    dr.boiler_curve_counts_[i] = 1000;
+  dr.fsm_state_ = HapsicController::ACTIVE_CRUISE;
+  dr.dt_ = 5.0f;
+  dr.boil_achieved_ = true;
+  dr.ever_fired_ = true;
+  dr.supply_flow_ = 355.5f;
+  dr.supply_t_ = (61.16f - 32.0f) / 1.8f;
+  dr.supply_rh_ = 39.0f;
+  dr.supply_w_ = MagnusTetens::calculate(dr.supply_t_, dr.supply_rh_, dr.P_ATM).mixing_ratio_g_kg;
+  dr.room_w_ = 6.4f;
+  dr.outdoor_w_ = 2.0f;
+  dr.ema_duct_temp_ = (63.72f - 32.0f) / 1.8f;
+  dr.duct_temp_ = dr.ema_duct_temp_;
+  dr.target_duct_dp_ = (60.0f - 32.0f) / 1.8f;
+  dr.steam_voltage_ = 7.0f;
+  dr.integrator_b_ = 15.0f;
+  for (int i = 0; i < 70; ++i) {
+    dr.raw_duct_rh_ = 75.0f;
+    dr.duct_rh_ = 75.0f;
+    auto dp = MagnusTetens::calculate(dr.ema_duct_temp_, 75.0f, dr.P_ATM);
+    dr.duct_dp_ = dp.dew_point_c;
+    dr.duct_w_ = dp.mixing_ratio_g_kg;
+    dr.execute_loop_b();
+    dr.run_diagnostics();
+  }
+  const uint32_t dr_counts_before = dr.boiler_curve_counts_[2];
+  const float dr_curve_before = dr.boiler_curve_[2];
+  assert(std::abs(dr.steam_voltage_ - 7.5f) < 1e-4f);
+  dr.upward_rate_ticks_ = 0;
+  for (int i = 0; i < 45; ++i) {
+    dr.raw_duct_rh_ = 37.5f;
+    dr.duct_rh_ = 0.85f * dr.duct_rh_ + 0.15f * 37.5f;
+    auto dp = MagnusTetens::calculate(dr.ema_duct_temp_, dr.duct_rh_, dr.P_ATM);
+    dr.duct_dp_ = dp.dew_point_c;
+    dr.duct_w_ = dp.mixing_ratio_g_kg;
+    dr.execute_loop_b();
+    dr.run_diagnostics();
+    assert(std::abs(dr.steam_voltage_ - 7.5f) < 1e-4f);
+  }
+  const float recover_rh[] = {41.0f, 44.0f, 47.0f, 50.0f, 53.5f, 57.0f, 60.5f, 64.0f,
+                              67.2f, 70.0f, 72.4f, 74.2f, 75.1f, 76.2f, 76.5f};
+  for (float rh : recover_rh) {
+    dr.raw_duct_rh_ = rh;
+    dr.duct_rh_ = 0.85f * dr.duct_rh_ + 0.15f * rh;
+    auto dp = MagnusTetens::calculate(dr.ema_duct_temp_, dr.duct_rh_, dr.P_ATM);
+    dr.duct_dp_ = dp.dew_point_c;
+    dr.duct_w_ = dp.mixing_ratio_g_kg;
+    dr.execute_loop_b();
+    dr.run_diagnostics();
+    assert(dr.steam_voltage_ >= 7.0f && dr.steam_voltage_ <= 7.5f);
+  }
+  assert(dr.boiler_curve_counts_[2] == dr_counts_before);
+  assert(std::abs(dr.boiler_curve_[2] - dr_curve_before) < 1e-4f);
+  for (int i = 0; i < 30; ++i) {
+    auto dp = MagnusTetens::calculate(dr.ema_duct_temp_, 65.0f, dr.P_ATM);
+    dr.duct_dp_ = dp.dew_point_c;
+    dr.duct_w_ = dp.mixing_ratio_g_kg;
+    dr.run_diagnostics();
+  }
+  assert(dr.boiler_curve_counts_[2] == dr_counts_before);
+  for (int i = 0; i < 10; ++i) {
+    auto dp = MagnusTetens::calculate(dr.ema_duct_temp_, 75.0f, dr.P_ATM);
+    dr.duct_dp_ = dp.dew_point_c;
+    dr.duct_w_ = dp.mixing_ratio_g_kg;
+    dr.run_diagnostics();
+  }
+  assert(dr.boiler_curve_counts_[2] > dr_counts_before);
+
+  // 18. Review regressions (F2 cap_78 transition in F-scaled integrator, F4 9.5V/0V rails, F5 recovery reset)
+  HapsicController f2;
+  f2.max_capacity_ = 4.61f * 0.453592f;
+  f2.boiler_curve_[0] = 2.20f;
+  f2.boiler_curve_[1] = 3.00f;
+  f2.boiler_curve_[2] = 4.15f;
+  f2.boiler_curve_[3] = 5.12f;
+  for (int i = 0; i < 4; ++i)
+    f2.boiler_curve_counts_[i] = 1000;
+  f2.fsm_state_ = HapsicController::ACTIVE_CRUISE;
+  f2.dt_ = 5.0f;
+  f2.boil_achieved_ = true;
+  f2.ever_fired_ = true;
+  f2.supply_flow_ = 355.0f;
+  f2.supply_t_ = (61.0f - 32.0f) / 1.8f;
+  f2.supply_rh_ = 44.0f;
+  f2.supply_w_ = MagnusTetens::calculate(f2.supply_t_, f2.supply_rh_, f2.P_ATM).mixing_ratio_g_kg;
+  f2.ema_duct_temp_ = (63.0f - 32.0f) / 1.8f;
+  f2.duct_temp_ = f2.ema_duct_temp_;
+  f2.target_duct_dp_ = (60.0f - 32.0f) / 1.8f;
+  f2.steam_voltage_ = 5.0f;
+  f2.duct_rh_ = 81.5f;
+  f2.raw_duct_rh_ = 81.5f;
+  f2.duct_dp_ = MagnusTetens::calculate(f2.ema_duct_temp_, 81.5f, f2.P_ATM).dew_point_c;
+  for (int i = 0; i < 220; ++i)
+    f2.execute_loop_b();
+  assert(f2.integrator_b_ < -150.0f && std::abs(f2.steam_voltage_ - 3.5f) < 1e-4f);
+  f2.target_duct_dp_ = (53.5f - 32.0f) / 1.8f;
+  f2.duct_rh_ = 68.0f;
+  f2.raw_duct_rh_ = 68.0f;
+  f2.duct_dp_ = (52.3f - 32.0f) / 1.8f;
+  for (int i = 0; i < 240; ++i) {
+    f2.execute_loop_b();
+    assert(f2.steam_voltage_ >= 3.5f);
+  }
+  assert(std::abs(f2.integrator_b_) < 1e-4f && f2.steam_voltage_ >= 5.5f);
+
+  HapsicController f4;
+  f4.max_capacity_ = 4.61f * 0.453592f;
+  f4.fsm_state_ = HapsicController::ACTIVE_TURBO;
+  f4.dt_ = 5.0f;
+  f4.boil_achieved_ = true;
+  f4.ever_fired_ = true;
+  f4.supply_flow_ = 355.0f;
+  f4.supply_t_ = (60.0f - 32.0f) / 1.8f;
+  f4.supply_w_ = MagnusTetens::calculate(f4.supply_t_, 40.0f, f4.P_ATM).mixing_ratio_g_kg;
+  f4.ema_duct_temp_ = (64.0f - 32.0f) / 1.8f;
+  f4.target_duct_dp_ = (60.0f - 32.0f) / 1.8f;
+  f4.duct_rh_ = 60.0f;
+  f4.raw_duct_rh_ = 60.0f;
+  f4.duct_dp_ = MagnusTetens::calculate(f4.ema_duct_temp_, 60.0f, f4.P_ATM).dew_point_c;
+  f4.steam_voltage_ = 9.5f;
+  f4.integrator_b_ = 50.0f;
+  for (int i = 0; i < 50; ++i)
+    f4.execute_loop_b();
+  assert(std::abs(f4.integrator_b_ - 50.0f) < 1e-4f);
+
+  HapsicController f5;
+  f5.max_capacity_ = 4.61f * 0.453592f;
+  for (int i = 0; i < 4; ++i) {
+    f5.boiler_curve_[i] = dr.boiler_curve_[i];
+    f5.boiler_curve_counts_[i] = 1000;
+  }
+  f5.fsm_state_ = HapsicController::ACTIVE_CRUISE;
+  f5.dt_ = 5.0f;
+  f5.boil_achieved_ = true;
+  f5.ever_fired_ = true;
+  f5.supply_flow_ = 355.0f;
+  f5.supply_t_ = dr.supply_t_;
+  f5.supply_w_ = dr.supply_w_;
+  f5.ema_duct_temp_ = dr.ema_duct_temp_;
+  f5.target_duct_dp_ = dr.target_duct_dp_;
+  f5.steam_voltage_ = 5.0f;
+  f5.raw_duct_rh_ = 58.0f;
+  f5.duct_rh_ = 58.0f;
+  f5.duct_dp_ = MagnusTetens::calculate(f5.ema_duct_temp_, 58.0f, f5.P_ATM).dew_point_c;
+  f5.execute_loop_b();
+  f5.recovery_.record.mode = RecoveryMode::LIMITED_FIRE;
+  f5.raw_duct_rh_ = 76.8f;
+  f5.duct_rh_ = 76.8f;
+  f5.duct_dp_ = MagnusTetens::calculate(f5.ema_duct_temp_, 76.8f, f5.P_ATM).dew_point_c;
+  f5.execute_loop_b();
+  f5.recovery_.record.mode = RecoveryMode::NORMAL;
+  f5.execute_loop_b();
+  assert(std::abs(f5.steam_voltage_ - 5.0f) < 1e-4f);
+
+  // f10: Phase 2 cold-start stasis must not accumulate raw_rh_unchanged_sec_ or dilute post-shatter slope projection
+  HapsicController f10;
+  f10.max_capacity_ = 4.61f * 0.453592f;
+  f10.fsm_state_ = HapsicController::ACTIVE_CRUISE;
+  f10.dt_ = 5.0f;
+  f10.boil_achieved_ = false;
+  f10.stasis_active_ = true;
+  f10.stasis_voltage_ = 9.5f;
+  f10.stasis_timer_sec_ = 60;
+  f10.steam_voltage_ = 9.5f;
+  f10.supply_flow_ = 355.0f;
+  f10.supply_t_ = dr.supply_t_;
+  f10.supply_w_ = dr.supply_w_;
+  f10.ema_duct_temp_ = dr.ema_duct_temp_;
+  f10.duct_temp_ = dr.ema_duct_temp_;
+  f10.target_duct_dp_ = (60.0f - 32.0f) / 1.8f;
+  for (int i = 0; i < 11; ++i) {
+    f10.raw_duct_rh_ = 75.8f;
+    f10.duct_rh_ = 75.8f;
+    f10.duct_dp_ = MagnusTetens::calculate(f10.ema_duct_temp_, 75.8f, f10.P_ATM).dew_point_c;
+    f10.execute_loop_b();
+    assert(std::abs(f10.raw_rh_unchanged_sec_) < 1e-5f);
+  }
+  f10.raw_duct_rh_ = 77.2f;
+  f10.duct_rh_ = 76.1f;
+  f10.duct_dp_ = MagnusTetens::calculate(f10.ema_duct_temp_, 76.1f, f10.P_ATM).dew_point_c;
+  f10.execute_loop_b();
+  assert(!f10.stasis_active_ && f10.boil_achieved_);
+  assert(std::abs(f10.steam_voltage_ - 4.1f) < 1e-3f);
+
+  // f11: Report-on-change flat hold on refill_freeze timeout exit grants 90s grace when RH rebounded >=2% above trough
+  HapsicController f11;
+  f11.max_capacity_ = 4.61f * 0.453592f;
+  for (int i = 0; i < 4; ++i) {
+    f11.boiler_curve_[i] = dr.boiler_curve_[i];
+    f11.boiler_curve_counts_[i] = 1000;
+  }
+  f11.fsm_state_ = HapsicController::ACTIVE_CRUISE;
+  f11.dt_ = 5.0f;
+  f11.boil_achieved_ = true;
+  f11.ever_fired_ = true;
+  f11.supply_flow_ = 355.5f;
+  f11.supply_t_ = (61.16f - 32.0f) / 1.8f;
+  f11.supply_rh_ = 39.0f;
+  f11.supply_w_ = MagnusTetens::calculate(f11.supply_t_, 39.0f, f11.P_ATM).mixing_ratio_g_kg;
+  f11.ema_duct_temp_ = (65.22f - 32.0f) / 1.8f;
+  f11.duct_temp_ = f11.ema_duct_temp_;
+  f11.target_duct_dp_ = (60.0f - 32.0f) / 1.8f;
+  f11.steam_voltage_ = 6.5f;
+  f11.raw_duct_rh_ = 76.5f;
+  f11.duct_rh_ = 76.5f;
+  f11.duct_dp_ = MagnusTetens::calculate(f11.ema_duct_temp_, 76.5f, f11.P_ATM).dew_point_c;
+  f11.execute_loop_b();
+  f11.raw_duct_rh_ = 49.9f;
+  f11.duct_rh_ = 71.0f;
+  f11.duct_dp_ = MagnusTetens::calculate(f11.ema_duct_temp_, 71.0f, f11.P_ATM).dew_point_c;
+  f11.execute_loop_b();
+  assert(f11.refill_freeze_ticks_ == HapsicController::REFILL_FREEZE_TICKS);
+  f11.raw_duct_rh_ = 73.2f;
+  f11.duct_rh_ = 73.2f;
+  f11.duct_dp_ = MagnusTetens::calculate(f11.ema_duct_temp_, 73.2f, f11.P_ATM).dew_point_c;
+  for (int i = 0; i < HapsicController::REFILL_FREEZE_TICKS; ++i)
+    f11.execute_loop_b();
+  assert(f11.refill_freeze_ticks_ == 0);
+  assert(f11.refill_rebound_grace_ticks_ == HapsicController::REFILL_REBOUND_GRACE_TICKS);
 
   std::cout << "PARITY_OK\n";
   return 0;

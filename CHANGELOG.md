@@ -3,6 +3,19 @@
 All notable changes to the HAPSIC Controller are documented here.
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## [v2.19.2] — 2026-12-25
+
+### Post-refill re-boil sawtooth damping, quantized RH slope normalization & fresher telemetry/modulation windows (Python + ESPHome parity)
+
+- **Eliminate post-refill re-boil `3.5 V ↔ 7.0 V` voltage sawtooth (`execute_loop_b`, Python + C++):** Adds a `90 s` (`18`-tick) post-refill grace window (`REFILL_REBOUND_GRACE_TICKS`) after `refill_freeze` ends and skips 15-second linear RH slope projection during boiled post-refill recovery below `77.5%` RH (or below `80.0%` RH when a single Shelly report-on-change quantized jump is `<= 1.5%`), while preserving immediate `3.5 V` protective braking on any genuine `> 1.5%/5s` surge inside grace. Freezes both upward and downward modulation slew ticks during active cold-water `refill_freeze` quenches (`120 s` normal cap, extended up to `360 s` on deep `>= 10%` hourly drain/refill dips), shields steady-state `boiler_curve` learning for `180 s` (`36` ticks) after refill freeze exits, and allows bounded negative integral trim (`[-0.3°F, 0°F]` * `KI_B`) under `cap_78_active` alongside symmetrical `0 V` / `9.5 V` rail anti-windup so Loop B settles near equilibrium instead of rebounding to pre-refill voltage.
+- **Report-on-change duct RH slope normalization (`raw_rh_unchanged_sec`, Python + C++):** Accumulates unchanged `5 s` poll dwell strictly during active boiled cruise (`raw_rh_unchanged_sec` / `raw_rh_unchanged_sec_`, capped at `300 s` and cleared across `0 V` idle, Phase 1/2 cold-start stasis, cached-RH dropouts, recovery holds, and fan-speed switches) so quantized `<= 1.5%` Shelly report-on-change steps are divided by true elapsed dwell (`unchanged_sec + dt`) rather than `5.0 s`, eliminating `3×` phantom slope spikes while keeping `5 s` consecutive surges and cold-start shatter protection at full responsiveness. Also tracks `refill_min_rh` across active `refill_freeze` quenches so timeout exits after `>= 2%` rebound above trough retain `90 s` rebound grace even when Shelly holds flat across report-on-change polls.
+- **Fresher forecast, delivery qualification, rolling physics & Loop B modulation slew (`Python + C++ + Mission Control`):**
+  - Shortens `MoistureForecast` initial data-collection readiness gate from `300 s` (`5 min`) to `60 s` (`1 min`, `MINIMUM_SECONDS = 60`), keeping the `30-min` rolling history window for full-horizon moisture accounting.
+  - Shortens `DeliveryObserver` (`hapsic_controller.py`) and native C++ `hapsic_diagnostics::Observer` (`components/hapsic_diagnostics/observer.h`) qualification and delivery scoring windows from `300 s` (`5 min`) to `120 s` (`2 min`, matching the physical `3`-report minimum at Zehnder's `60 s` CAN `request_interval`) under bumped storage contract `"delivery-si-2"`.
+  - Shortens the rolling physics smoothing window (`PHYSICS_ROLLING_TICKS`) from `60` ticks (`5 min`) to `24` ticks (`2 min`) and publishes `io.expected_steam_lbs_hr` in telemetry.
+  - Speeds up Loop B modulation slew below `74%` duct RH from `60 s` to `45 s` per `+0.5 V` step (`UP_SLEW_TICKS = 9`) and downward trim from `30 s` to `20 s` per `-0.5 V` step (`DOWN_SLEW_TICKS = 4`), while keeping `NEAR_CEILING_UP_SLEW_TICKS = 36` (`180 s` in `[74.0%, 76.5%)` RH) and `CEILING_HOLD_UP_RH = 76.5%` so `2 V`-wide boiler-curve bins still satisfy the `300 s` steady-state learning settle gate.
+  - Updates `dashboards/mission-control.yaml` readiness and qualification copy to match the new `1-minute` forecast countdown and `2-minute` stable-delivery window.
+
 ## [v2.19.1] — 2026-12-24
 
 ### Codebase audit & Python/ESPHome parity fixes: continuous duty-curve interpolation, Loop B unit/anti-windup parity, clock-step resilience & consumer contracts

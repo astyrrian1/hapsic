@@ -337,8 +337,19 @@ class HapsicController : public PollingComponent {
   static constexpr float REFILL_DIP_STEP_RH = 4.0f;
   static constexpr float REFILL_DIP_DROP_RH = 6.0f;
   static constexpr int REFILL_FREEZE_TICKS = 24;
+  static constexpr int REFILL_DRAIN_MAX_TICKS = 72;
+  static constexpr float REFILL_COLLAPSED_STEAM_LB_H = 0.60f;
+  static constexpr int REFILL_REBOUND_GRACE_TICKS = 18;
+  static constexpr float REFILL_REBOUND_MIN_RH = 77.5f;
+  static constexpr float REFILL_REBOUND_SLOPE_RH = 80.0f;
+  static constexpr float BOILER_CURVE_REFILL_SETTLE_SEC = 180.0f;
+  static constexpr float QUANTIZED_RH_STEP_MAX = 1.5f;
+  static constexpr int UP_SLEW_TICKS = 9;
   static constexpr float NEAR_CEILING_RH = 74.0f;
   static constexpr int NEAR_CEILING_UP_SLEW_TICKS = 36;
+  static constexpr float CEILING_HOLD_UP_RH = 76.5f;
+  static constexpr int DOWN_SLEW_TICKS = 4;
+  static constexpr float CEILING_TRIM_DEADBAND_C = 0.3f / 1.8f;
   static constexpr float ECO_TARGET_MARGIN_C = 0.0f;
   static constexpr float ECO_TARGET_FLOOR_C = (35.0f - 32.0f) / 1.8f;
   static constexpr float ECO_TARGET_STEP_HYSTERESIS_C = 0.5f / 1.8f;
@@ -442,6 +453,8 @@ class HapsicController : public PollingComponent {
   float fan_voltage_ = 0.0f;
   float integrator_a_ = 0.0f;
   float integrator_b_ = 0.0f;
+  float loop_b_active_error_ = 0.0f;
+  bool loop_b_error_valid_ = false;
   float target_duct_dp_ = DEFAULT_TARGET_DP;  // Default 40.0F (4.44C)
 
   // =========================================================================
@@ -476,6 +489,7 @@ class HapsicController : public PollingComponent {
   float duct_rh_ = 0.0f;
   float raw_duct_rh_ = 0.0f;
   bool duct_temp_fallback_active_ = false;
+  bool duct_rh_cached_ = false;
 
   // EMA state
   float ema_duct_temp_ = 0.0f;
@@ -586,14 +600,20 @@ class HapsicController : public PollingComponent {
   int curve_last_bin_ = -1;
   float curve_bin_dwell_sec_ = 0.0f;
   float curve_settle_required_sec_ = 0.0f;
+  float curve_refill_recover_sec_ = 0.0f;
 
   // Adaptive anti-cycling state (matches Python Digital Twin)
   bool ever_fired_ = false;
   bool boot_steaming_checked_ = false;
   bool warm_boot_pending_ = false;
   float last_raw_duct_rh_ = NAN;
+  float raw_rh_unchanged_sec_ = 0.0f;
   float refill_peak_rh_ = NAN;
+  float refill_min_rh_ = NAN;
   int refill_freeze_ticks_ = 0;
+  int refill_total_ticks_ = 0;
+  bool refill_deep_drain_ = false;
+  int refill_rebound_grace_ticks_ = 0;
   int anti_cycle_run_ticks_ = 0;
   bool anti_cycle_braked_ = false;
   float startup_pulse_lb_h_ = 4.0f;
@@ -760,6 +780,8 @@ class HapsicController : public PollingComponent {
   void trigger_fault(const std::string &reason);
   void force_safe_outputs();
   void reset_control_state();
+  void reset_refill_and_slope_state(bool clear_curve_recover = true);
+  static float quantize_half_volt(float volts);
   void evaluate_fsm();
   std::string classify_eco_target_reason() const;
   void update_eco_target();
