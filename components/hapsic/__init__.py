@@ -19,6 +19,7 @@ CONF_BYPASS = "bypass_sensor"
 CONF_BYPASS_HA = "bypass_ha_sensor"
 CONF_OUTDOOR_TEMP = "outdoor_temp_sensor"
 CONF_OUTDOOR_RH = "outdoor_rh_sensor"
+CONF_WIND_SPEED = "wind_speed_sensor"
 CONF_HOUSE_TEMP = "house_temp_sensor"
 CONF_HOUSE_RH = "house_rh_sensor"
 CONF_EXTRACT_CAN_TEMP = "extract_can_temp_sensor"
@@ -98,6 +99,7 @@ CONFIG_SCHEMA = (
             # Outdoor sensors
             cv.Required(CONF_OUTDOOR_TEMP): cv.use_id(sensor.Sensor),
             cv.Required(CONF_OUTDOOR_RH): cv.use_id(sensor.Sensor),
+            cv.Optional(CONF_WIND_SPEED): cv.use_id(sensor.Sensor),
             # Tier 1: House
             cv.Required(CONF_HOUSE_TEMP): cv.use_id(sensor.Sensor),
             cv.Required(CONF_HOUSE_RH): cv.use_id(sensor.Sensor),
@@ -176,6 +178,9 @@ async def to_code(config):
     t = await cg.get_variable(config[CONF_OUTDOOR_TEMP])
     rh = await cg.get_variable(config[CONF_OUTDOOR_RH])
     cg.add(var.set_outdoor_sensors(t, rh))
+    if CONF_WIND_SPEED in config:
+        ws = await cg.get_variable(config[CONF_WIND_SPEED])
+        cg.add(var.set_wind_speed_sensor(ws))
 
     # Tier 1: House Avg (from HA)
     t = await cg.get_variable(config[CONF_HOUSE_TEMP])

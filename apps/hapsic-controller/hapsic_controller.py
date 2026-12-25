@@ -789,14 +789,14 @@ class MoistureForecast:
             a = math.log(cls.PRESSURE * w / (0.62198 + w) / 0.61121)
             return 243.04 * a / (17.625 - a)
 
-        def air_only(rate):
-            return air_tau * math.log1p((needed - loss) / (rate - needed))
+        def air_only_for(rate, target_needed):
+            return air_tau * math.log1p((target_needed - loss) / (rate - target_needed))
 
-        def arrival(rate):
+        def arrival_for(rate, target_needed):
             # Both stores start at room humidity. The step response has two
             # decay rates. Bracket the crossing by air-only and instantaneous
             # uptake, and use the product of the roots to avoid cancellation.
-            left = air_only(rate)
+            left = air_only_for(rate, target_needed)
             right = left * uptake
             if exchange_h == 0 or uptake == 1:
                 return right
@@ -805,7 +805,7 @@ class MoistureForecast:
             fast = (total + math.sqrt(max(0.0, total * total - 4 * a / exchange_h))) / 2
             slow = a / (exchange_h * fast)
             weight = (a - slow) / (fast - slow)
-            fraction = (needed - loss) / (rate - loss)
+            fraction = (target_needed - loss) / (rate - loss)
             for _ in range(40):
                 mid = (left + right) / 2
                 rise = -weight * math.expm1(-fast * mid) - (1 - weight) * math.expm1(-slow * mid)
@@ -815,7 +815,14 @@ class MoistureForecast:
                     right = mid
             return right
 
-        result = dict(eta_h=None, limit_c=equilibrium(delivery_kg_h), loss_kg_h=loss,
+        def air_only(rate):
+            return air_only_for(rate, needed)
+
+        def arrival(rate):
+            return arrival_for(rate, needed)
+
+        limit_c = equilibrium(delivery_kg_h)
+        result = dict(eta_h=None, limit_c=limit_c, loss_kg_h=loss,
                       required_kg_h=needed, net_kg_h=delivery_kg_h - loss,
                       duct_headroom_kg_h=vent * (cls._ratio(duct_temp_c, 0.82) - inlet) - delivery_kg_h)
         if bounded:
@@ -836,6 +843,21 @@ class MoistureForecast:
             result.update(status="eta", eta_h=eta, air_only_h=air_time, instant_storage_h=air_time * uptake)
             if bounded:
                 result.update(earliest_h=arrival(upper_kg_h), latest_h=arrival(lower_kg_h))
+        if result["status"] in ("above_estimate", "unreachable", "uncertain") and delivery_kg_h <= needed + 1e-9:
+            result["target_shortfall_kg_h"] = max(0.0, needed - delivery_kg_h)
+            approach_eta_h = None
+            approach_dp_c = None
+            if limit_c is not None and (delivery_kg_h - loss) > 0.02 and (limit_c - room_c) >= 0.25:
+                cand_c = room_c + 0.85 * (limit_c - room_c)
+                cand_w = cls._ratio(cand_c)
+                cand_needed = vent * (cand_w - inlet) + leak * (cand_w - outside)
+                if cand_needed > loss + 1e-9 and delivery_kg_h > cand_needed + 1e-9:
+                    t_app = arrival_for(delivery_kg_h, cand_needed)
+                    if DeliveryObserver._finite(t_app) and 0.0 < t_app <= 72.0:
+                        approach_eta_h = t_app
+                        approach_dp_c = cand_c
+            result["approach_eta_h"] = approach_eta_h
+            result["approach_dp_c"] = approach_dp_c
         return result
 
     def invalidate(self):
@@ -1488,6 +1510,7 @@ class HapsicController(hass.Hass):
     ADAPTIVE_LEAKAGE_DEFAULT_CFM = 30.0
     ADAPTIVE_LEAKAGE_MIN_M3H = 20.0
     ADAPTIVE_LEAKAGE_MAX_M3H = 200.0
+    ADAPTIVE_LEAKAGE_SCHEMA_VERSION = 2
     ADAPTIVE_LEAKAGE_WINDOW_H = 2.0
     ADAPTIVE_LEAKAGE_TAU_H = 72.0
     ADAPTIVE_LEAKAGE_VOLUME_M3 = 1060.5
@@ -1520,6 +1543,22 @@ class HapsicController(hass.Hass):
     ECO_TARGET_HIGH_INFIL_M3H = 90.0            # Threshold to attribute shedding to high infiltration
     ECO_ANTI_DRYOUT_MARGIN_F = 1.1              # Anti-dryout floor above room_dp while below goal (>1.0F deadband)
     SUSTAINED_DUTY_FACTOR = 0.90                # Canister drain/refill & 78% RH backoff allowance (~10% dead-time)
+    DUTY_OBS_MIN_TICKS = 360                    # 30 min of demand-saturated cruising before discounting duty below 0.90
+    DUTY_OBS_WINDOW_TICKS = 720                 # 60 min rolling window (5s ticks) for observed canister duty cycle
+    DUTY_OBS_MIN_FACTOR = 0.65                  # Lower bound on observed duty factor
+    DUTY_IDLE_RESET_TICKS = 180                 # 15 min non-demanding resets stale observed duty back to 0.90
+    WIND_STACK_CS = 0.0299                      # ASHRAE 2-story shelter class 3 stack coeff (CFM^2 / in^4 / F)
+    WIND_STACK_CW = 0.0086                      # ASHRAE 2-story shelter class 3 wind coeff (CFM^2 / in^4 / mph^2)
+    WIND_STACK_REF_DT_F = 25.0                  # Calm reference indoor-outdoor delta-T (F)
+    WIND_STACK_REF_WIND_MPH = 5.0               # Calm reference wind speed (mph)
+    WIND_SPEED_MAX_VALID_MPH = 150.0            # Physical sanity ceiling (rejects corrupt wind sensor spikes)
+    WIND_FACTOR_MIN = 0.55                      # Lower clamp on Sherman-Grimsrud weather multiplier
+    WIND_FACTOR_MAX = 2.50                      # Upper clamp on Sherman-Grimsrud weather multiplier
+    VELOCITY_SAMPLE_INTERVAL_SEC = 60.0         # 1-minute downsampled cadence for structure velocity OLS
+    VELOCITY_MIN_SAMPLES = 15                   # Require >=15 min of history before reporting non-zero slope
+    VELOCITY_MIN_SPAN_SEC = 840.0               # Require >=14 min true elapsed span before reporting non-zero slope
+    VELOCITY_WINDOW_SEC = 3600.0                # 60-minute monotonic OLS window (eliminates refill-dip noise)
+    VELOCITY_MAX_SAMPLES = 64                   # Ring buffer capacity covering 60-minute window
     ERV_ETA_L_DEFAULT = 0.55                    # Fallback ERV latent recovery effectiveness when gradient <= 1.5 g/kg
     ERV_ETA_L_MIN = 0.35                        # Lower clamp on live ERV latent effectiveness (enthalpy/ERV core)
     ERV_ETA_L_MAX = 0.70                        # Upper clamp on live ERV latent effectiveness (enthalpy/ERV core)
@@ -1617,6 +1656,7 @@ class HapsicController(hass.Hass):
         if self.fsm_state == "FAULT":
             if hasattr(self, "_physics_rolling"):
                 self._physics_rolling.clear()
+            self._reset_observed_duty_factor()
             self._reset_adaptive_leakage_window(clear_persisted_partial=True)
 
     def _reset_adaptive_leakage_window(self, clear_persisted_partial=False):
@@ -1626,6 +1666,7 @@ class HapsicController(hass.Hass):
         self._leak_int_steam_kg = 0.0
         self._leak_int_vent_kg = 0.0
         self._leak_int_grad = 0.0
+        self._leak_int_grad_wf = 0.0
         self._leak_last_checkpoint_sec = 0.0
         if clear_persisted_partial and had_partial:
             self._save_adaptive_leakage(include_partial=False)
@@ -1635,7 +1676,13 @@ class HapsicController(hass.Hass):
             return
         try:
             record = self.leakage_store.load()
-            if not isinstance(record, dict) or record.get("v") != 1:
+            if not isinstance(record, dict) or record.get("v") != self.ADAPTIVE_LEAKAGE_SCHEMA_VERSION:
+                if isinstance(record, dict) and record.get("v") == 1:
+                    self.log(
+                        "Ignoring legacy v1 adaptive leakage checkpoint (unnormalized effective leakage); "
+                        "recalibrating weather-normalized v2 baseline.",
+                        level="INFO",
+                    )
                 return
             leak_m3h = float(record["leakage_m3_h"])
             ema_num = float(record["ema_num"])
@@ -1649,6 +1696,7 @@ class HapsicController(hass.Hass):
             ):
                 self.leakage_m3_h = leak_m3h
                 self.natural_infiltration_cfm = leak_m3h * 0.5886
+                self.effective_leakage_m3_h = self._effective_leakage_m3_h()
                 self.ema_leak_num = ema_num
                 self.ema_leak_grad = ema_grad
                 self.adaptive_leakage_windows = windows
@@ -1674,6 +1722,17 @@ class HapsicController(hass.Hass):
                         self._leak_int_steam_kg = int_steam
                         self._leak_int_vent_kg = int_vent
                         self._leak_int_grad = int_grad
+                        raw_gwf = partial.get("int_grad_wf")
+                        if raw_gwf is not None and not isinstance(raw_gwf, bool):
+                            try:
+                                gwf_val = float(raw_gwf)
+                                self._leak_int_grad_wf = (
+                                    gwf_val if math.isfinite(gwf_val) and gwf_val > 0.0 else int_grad
+                                )
+                            except (ValueError, TypeError):
+                                self._leak_int_grad_wf = int_grad
+                        else:
+                            self._leak_int_grad_wf = int_grad
                         self._leak_last_checkpoint_sec = win_sec
         except (FileNotFoundError, OSError, ValueError, TypeError, KeyError):
             pass
@@ -1683,7 +1742,7 @@ class HapsicController(hass.Hass):
         if store is None:
             return
         payload = dict(
-            v=1,
+            v=self.ADAPTIVE_LEAKAGE_SCHEMA_VERSION,
             leakage_m3_h=round(self.leakage_m3_h, 3),
             ema_num=self.ema_leak_num,
             ema_grad=self.ema_leak_grad,
@@ -1701,11 +1760,212 @@ class HapsicController(hass.Hass):
                 int_steam_kg=self._leak_int_steam_kg,
                 int_vent_kg=self._leak_int_vent_kg,
                 int_grad=self._leak_int_grad,
+                int_grad_wf=getattr(self, "_leak_int_grad_wf", self._leak_int_grad),
             )
         try:
             store.save(payload)
         except OSError as error:
             self.log(f"Adaptive leakage checkpoint failed: {error}", level="WARNING")
+
+    def _read_wind_speed_mph(self):
+        entity = getattr(self, "wind_weather_entity", "weather.kama")
+        if not entity:
+            return math.nan
+        try:
+            state = self.get_state(entity)
+        except (TypeError, ValueError):
+            return math.nan
+        if self.is_invalid_state(state):
+            return math.nan
+        try:
+            raw = self.get_state(entity, attribute="wind_speed")
+        except (TypeError, ValueError):
+            return math.nan
+        if raw is None or isinstance(raw, bool):
+            return math.nan
+        try:
+            speed = float(raw)
+        except (ValueError, TypeError):
+            return math.nan
+        if not math.isfinite(speed) or speed < 0.0:
+            return math.nan
+        unit = ""
+        try:
+            raw_unit = self.get_state(entity, attribute="wind_speed_unit")
+            if isinstance(raw_unit, str):
+                unit = raw_unit.strip().lower()
+        except (TypeError, ValueError):
+            unit = ""
+        if unit in ("", "mph", "mi/h"):
+            pass
+        elif unit in ("km/h", "kmh", "kph"):
+            speed *= 0.621371
+        elif unit in ("m/s", "mps"):
+            speed *= 2.23694
+        elif unit in ("kn", "kt", "kts", "knots"):
+            speed *= 1.15078
+        elif unit in ("ft/s", "fps"):
+            speed *= 0.681818
+        else:
+            return math.nan
+        if not math.isfinite(speed) or speed < 0.0 or speed > self.WIND_SPEED_MAX_VALID_MPH:
+            return math.nan
+        return speed
+
+    @classmethod
+    def _calc_wind_leakage_factor(cls, wind_mph, room_t_f, outdoor_t_f):
+        if (
+            not math.isfinite(wind_mph)
+            or wind_mph < 0.0
+            or wind_mph > cls.WIND_SPEED_MAX_VALID_MPH
+            or not math.isfinite(room_t_f)
+            or not math.isfinite(outdoor_t_f)
+        ):
+            return 1.0
+        dt_f = min(150.0, abs(room_t_f - outdoor_t_f))
+        ref = math.sqrt(
+            cls.WIND_STACK_CS * cls.WIND_STACK_REF_DT_F
+            + cls.WIND_STACK_CW * (cls.WIND_STACK_REF_WIND_MPH ** 2)
+        )
+        cur = math.sqrt(cls.WIND_STACK_CS * dt_f + cls.WIND_STACK_CW * (wind_mph ** 2))
+        if ref <= 0.0:
+            return 1.0
+        return max(cls.WIND_FACTOR_MIN, min(cls.WIND_FACTOR_MAX, cur / ref))
+
+    def _effective_leakage_m3_h(self):
+        base_m3h = max(0.0, getattr(self, "natural_infiltration_cfm", 30.0) / 0.5886)
+        if getattr(self, "adaptive_leakage_pinned", False):
+            return base_m3h
+        wind_mph = getattr(self, "wind_speed_mph", math.nan)
+        if not math.isfinite(wind_mph) or wind_mph < 0.0 or base_m3h <= 0.0:
+            return base_m3h
+        factor = getattr(self, "leakage_wind_factor", 1.0)
+        if not math.isfinite(factor) or factor <= 0.0:
+            factor = 1.0
+        max_eff = self.ADAPTIVE_LEAKAGE_MAX_M3H * self.WIND_FACTOR_MAX
+        return max(self.ADAPTIVE_LEAKAGE_MIN_M3H, min(max_eff, base_m3h * factor))
+
+    def _effective_infiltration_cfm(self):
+        return self._effective_leakage_m3_h() * 0.5886
+
+    def _expected_steam_at_voltage(self, voltage):
+        if not math.isfinite(voltage) or voltage < 3.5:
+            return 0.0
+        bin_idx = self._boiler_curve_bin_idx(voltage)
+        if (
+            bin_idx >= 0
+            and self.boiler_curve_counts[bin_idx] >= self.BOILER_CURVE_MIN_SAMPLES
+            and math.isfinite(self.boiler_curve[bin_idx])
+            and self.boiler_curve[bin_idx] > 0.0
+        ):
+            return self.boiler_curve[bin_idx]
+        cap = self.get_effective_max_capacity()
+        return max(0.0, (voltage / 10.0) * cap) if math.isfinite(cap) else 0.0
+
+    def _reset_observed_duty_factor(self):
+        if hasattr(self, "_duty_ratios"):
+            self._duty_ratios.clear()
+        self._duty_idle_ticks = 0
+        self.effective_duty_factor = self.SUSTAINED_DUTY_FACTOR
+
+    def _update_observed_duty_factor(self):
+        """Track rolling 60-minute voltage-normalized canister duty factor during active demand.
+        Compares live measured steam against expected delivery at the current commanded voltage
+        so legitimate 78% duct-RH step-downs stay at 1.0 while canister refill dips reduce duty."""
+        if not hasattr(self, "_duty_ratios"):
+            self._duty_ratios = deque(maxlen=self.DUTY_OBS_WINDOW_TICKS)
+        if not hasattr(self, "_duty_idle_ticks"):
+            self._duty_idle_ticks = 0
+
+        if self.fsm_state == "FAULT":
+            self._reset_observed_duty_factor()
+            return
+
+        rec = getattr(self, "recovery", None)
+        recovery_normal = rec is None or getattr(rec, "state", "NORMAL") == "NORMAL"
+        demanding = (
+            self.fsm_state in ("ACTIVE_CRUISE", "ACTIVE_TURBO")
+            and recovery_normal
+            and bool(getattr(self, "boil_achieved", False))
+            and not bool(getattr(self, "stasis_active", False))
+            and not bool(getattr(self, "duct_temp_fallback_active", False))
+            and math.isfinite(getattr(self, "supply_flow", math.nan))
+            and self.supply_flow >= 20.0
+            and math.isfinite(getattr(self, "steam_voltage", math.nan))
+            and self.steam_voltage >= 3.5
+            and math.isfinite(getattr(self, "room_dp", math.nan))
+            and math.isfinite(getattr(self, "target_room_dp", math.nan))
+            and self.room_dp < (self.target_room_dp - 0.5)
+        )
+        if not demanding:
+            if self.fsm_state in ("STANDBY", "HYGIENIC_PURGE"):
+                self._duty_idle_ticks += 1
+                if self._duty_idle_ticks >= self.DUTY_IDLE_RESET_TICKS:
+                    self._reset_observed_duty_factor()
+            return
+
+        self._duty_idle_ticks = 0
+        expected = self._expected_steam_at_voltage(self.steam_voltage)
+        if not math.isfinite(expected) or expected < 0.5:
+            return
+        meas = float(getattr(self, "_last_measured_steam", 0.0))
+        if not math.isfinite(meas) or meas < 0.0:
+            meas = 0.0
+        ratio = max(0.0, min(1.0, meas / expected))
+        self._duty_ratios.append(ratio)
+        if len(self._duty_ratios) >= self.DUTY_OBS_MIN_TICKS:
+            avg_ratio = sum(self._duty_ratios) / len(self._duty_ratios)
+            self.effective_duty_factor = max(
+                self.DUTY_OBS_MIN_FACTOR,
+                min(self.SUSTAINED_DUTY_FACTOR, avg_ratio),
+            )
+        else:
+            self.effective_duty_factor = self.SUSTAINED_DUTY_FACTOR
+
+    def _record_velocity_sample(self, room_dp, now_sec=None):
+        """Record timestamped (monotonic_sec, room_dp) at >=60s intervals into a 60-min window."""
+        if not math.isfinite(room_dp):
+            return
+        if not hasattr(self, "_room_dp_vel_samples"):
+            self._room_dp_vel_samples = deque(maxlen=self.VELOCITY_MAX_SAMPLES)
+        ts = float(time.monotonic() if now_sec is None else now_sec)
+        if not math.isfinite(ts):
+            return
+        if self._room_dp_vel_samples and ts < self._room_dp_vel_samples[-1][0]:
+            self._room_dp_vel_samples.clear()
+        cutoff = ts - self.VELOCITY_WINDOW_SEC
+        while self._room_dp_vel_samples and self._room_dp_vel_samples[0][0] < cutoff:
+            self._room_dp_vel_samples.popleft()
+        if (
+            not self._room_dp_vel_samples
+            or (ts - self._room_dp_vel_samples[-1][0]) >= self.VELOCITY_SAMPLE_INTERVAL_SEC - 1e-6
+        ):
+            self._room_dp_vel_samples.append((ts, float(room_dp)))
+
+    def calc_structure_velocity(self):
+        """Return timestamped 60-minute OLS slope in degF/hr (0.0 until >=15 samples & >=14 min span)."""
+        samples = getattr(self, "_room_dp_vel_samples", None)
+        if not samples or len(samples) < self.VELOCITY_MIN_SAMPLES:
+            return 0.0
+        t0 = samples[0][0]
+        span = samples[-1][0] - t0
+        if span < self.VELOCITY_MIN_SPAN_SEC:
+            return 0.0
+        n = len(samples)
+        sum_x = 0.0
+        sum_x2 = 0.0
+        sum_y = 0.0
+        sum_xy = 0.0
+        for ts, y in samples:
+            x = (ts - t0) / 60.0
+            sum_x += x
+            sum_x2 += x * x
+            sum_y += y
+            sum_xy += x * y
+        denom = n * sum_x2 - sum_x * sum_x
+        if denom <= 1e-9:
+            return 0.0
+        return ((n * sum_xy - sum_x * sum_y) / denom) * 60.0
 
     def _adaptive_leakage_steam_lb_h(self):
         """Return actual physical steam entering the duct (never phantom preheat/nameplate)."""
@@ -1750,9 +2010,12 @@ class HapsicController(hass.Hass):
         self._leak_int_vent_kg += (
             self.ADAPTIVE_LEAKAGE_RHO_SI * self.supply_flow * (w_room - w_supply)
         ) * elapsed_h
-        self._leak_int_grad += (
-            self.ADAPTIVE_LEAKAGE_RHO_SI * (w_room - w_outdoor)
-        ) * elapsed_h
+        grad_step = self.ADAPTIVE_LEAKAGE_RHO_SI * (w_room - w_outdoor)
+        self._leak_int_grad += grad_step * elapsed_h
+        cur_wf = getattr(self, "leakage_wind_factor", 1.0)
+        if not math.isfinite(cur_wf) or cur_wf <= 0.0:
+            cur_wf = 1.0
+        self._leak_int_grad_wf = getattr(self, "_leak_int_grad_wf", 0.0) + (grad_step * cur_wf) * elapsed_h
         self._leak_window_sec += dt
 
         if self._leak_window_sec < (self.ADAPTIVE_LEAKAGE_WINDOW_H * 3600.0) - 0.01:
@@ -1783,9 +2046,12 @@ class HapsicController(hass.Hass):
             and mean_steam >= self.ADAPTIVE_LEAKAGE_MIN_STEAM_KG_H
             and mean_grad >= self.ADAPTIVE_LEAKAGE_MIN_GRAD
         ):
+            int_gwf = getattr(self, "_leak_int_grad_wf", 0.0)
+            denom_gwf = int_gwf if (math.isfinite(int_gwf) and int_gwf > 1e-9) else self._leak_int_grad
+            raw_q_base = leak_kg / denom_gwf
             q_win = max(
                 self.ADAPTIVE_LEAKAGE_WIN_CLIP_LO,
-                min(self.ADAPTIVE_LEAKAGE_WIN_CLIP_HI, (leak_kg / window_h) / mean_grad),
+                min(self.ADAPTIVE_LEAKAGE_WIN_CLIP_HI, raw_q_base),
             )
             alpha_steady = min(1.0, window_h / self.ADAPTIVE_LEAKAGE_TAU_H)
             alpha = max(alpha_steady, 1.0 / (self.adaptive_leakage_windows + 4))
@@ -1869,7 +2135,8 @@ class HapsicController(hass.Hass):
         self.integrator_b = 0.0
         self.last_tick_ts = time.time()
         self.startup_ts = time.time()
-        self.room_dp_buffer = []        # 15-minute rolling ring-buffer
+        self.room_dp_buffer = []        # 15-minute rolling ring-buffer (legacy telemetry attribute)
+        self._room_dp_vel_samples = deque(maxlen=self.VELOCITY_MAX_SAMPLES)
         self.duct_dp_buffer = []        # 60-second rolling ring-buffer
 
         # --- 2.2 Signal Conditioning Memory (EMA) ---
@@ -1966,6 +2233,13 @@ class HapsicController(hass.Hass):
         self.adaptive_leakage_enabled = (not self.adaptive_leakage_pinned) and bool(cfg.get("adaptive_leakage", True))
         self.natural_infiltration_cfm = float(cfg.get("natural_infiltration_cfm", self.ADAPTIVE_LEAKAGE_DEFAULT_CFM))
         self.leakage_m3_h = self.natural_infiltration_cfm / 0.5886
+        self.wind_weather_entity = cfg.get("wind_weather_entity", "weather.kama")
+        self.wind_speed_mph = math.nan
+        self.leakage_wind_factor = 1.0
+        self.effective_leakage_m3_h = self.leakage_m3_h
+        self.effective_duty_factor = self.SUSTAINED_DUTY_FACTOR
+        self._duty_ratios = deque(maxlen=self.DUTY_OBS_WINDOW_TICKS)
+        self._duty_idle_ticks = 0
         self.ema_leak_grad = self.ADAPTIVE_LEAKAGE_PRIOR_GRAD
         self.ema_leak_num = self.leakage_m3_h * self.ema_leak_grad
         self.adaptive_leakage_windows = 0
@@ -2382,6 +2656,7 @@ class HapsicController(hass.Hass):
                 if dp is None:
                     return False
                 self.outdoor_dp, self.outdoor_w = dp, mixing_ratio
+                self.outdoor_t = effective_out_t
                 self.last_valid_outdoor_time = now_time
             else:
                 cache_age = now_time - self.last_valid_outdoor_time
@@ -2540,10 +2815,20 @@ class HapsicController(hass.Hass):
                 return False
 
             # --- 2.4 Mass Balance & Feasibility Horizon Engine ---
-            cfm_nat = getattr(self, "natural_infiltration_cfm", 30.0)
+            self.wind_speed_mph = self._read_wind_speed_mph()
+            self.leakage_wind_factor = self._calc_wind_leakage_factor(
+                self.wind_speed_mph,
+                getattr(self, "room_temp_avg", math.nan),
+                getattr(self, "outdoor_t", math.nan),
+            )
+            self.effective_leakage_m3_h = self._effective_leakage_m3_h()
+            cfm_nat = self.effective_leakage_m3_h * 0.5886
             vent_mass_factor = ((self.supply_flow * 0.5886) * 60 * self.RHO) / 7000.0
             infil_mass_factor = (cfm_nat * 60 * self.RHO) / 7000.0
             total_mass_factor = vent_mass_factor + infil_mass_factor
+            duty_factor = getattr(self, "effective_duty_factor", self.SUSTAINED_DUTY_FACTOR)
+            if not math.isfinite(duty_factor) or duty_factor <= 0.0:
+                duty_factor = self.SUSTAINED_DUTY_FACTOR
 
             if total_mass_factor > 0:
                 # Estimate live ERV latent recovery effectiveness (eta_l) so steady-state equilibrium
@@ -2563,7 +2848,7 @@ class HapsicController(hass.Hass):
 
                 eff_loss_factor = vent_mass_factor * (1.0 - eta_l) + infil_mass_factor
                 boiler_max = self.get_effective_max_capacity()
-                sustained_boiler = boiler_max * self.SUSTAINED_DUTY_FACTOR
+                sustained_boiler = boiler_max * duty_factor
                 max_room_w = self.outdoor_w + (sustained_boiler / eff_loss_factor)
 
                 duct_cap_78 = math.nan
@@ -2575,15 +2860,15 @@ class HapsicController(hass.Hass):
                     if w_78 is not None and math.isfinite(w_78):
                         # Closed-form steady-state equilibrium under 78%-RH duct cap at sustained duty D
                         duct_denom = (
-                            vent_mass_factor * (1.0 - (1.0 - self.SUSTAINED_DUTY_FACTOR) * eta_l)
+                            vent_mass_factor * (1.0 - (1.0 - duty_factor) * eta_l)
                             + infil_mass_factor
                         )
                         max_room_w_duct = self.outdoor_w + (
-                            self.SUSTAINED_DUTY_FACTOR * vent_mass_factor * max(0.0, w_78 - self.outdoor_w)
+                            duty_factor * vent_mass_factor * max(0.0, w_78 - self.outdoor_w)
                         ) / duct_denom
                         duct_cap_78 = (
                             eff_loss_factor * max(0.0, max_room_w_duct - self.outdoor_w)
-                        ) / self.SUSTAINED_DUTY_FACTOR
+                        ) / duty_factor
                         max_room_w = min(max_room_w, max_room_w_duct)
 
                 self._last_boiler_max_lb_h = boiler_max
@@ -2776,6 +3061,7 @@ class HapsicController(hass.Hass):
         self.room_dp_buffer.append(self.room_dp)
         if len(self.room_dp_buffer) > 180:
             self.room_dp_buffer.pop(0)
+        self._record_velocity_sample(self.room_dp)
 
         # 60-Second Duct EMA Rolling Buffer for Boil-Detect Derivative
         self.duct_dp_buffer.append(self.duct_dp)
@@ -2846,6 +3132,7 @@ class HapsicController(hass.Hass):
 
         self.write_output()
         self.run_diagnostics()
+        self._update_observed_duty_factor()
         self.update_economy_advisory()
         self.publish_telemetry()
 
@@ -2878,7 +3165,7 @@ class HapsicController(hass.Hass):
             and math.isfinite(boiler_max)
             and (duct_cap + 0.05) < boiler_max
         )
-        leak_m3h = getattr(self, "natural_infiltration_cfm", 30.0) / 0.5886
+        leak_m3h = self._effective_leakage_m3_h()
         high_infil = math.isfinite(leak_m3h) and leak_m3h >= self.ECO_TARGET_HIGH_INFIL_M3H
         if duct_limited and high_infil:
             return "COLD_SUPPLY_AND_INFILTRATION"
@@ -3156,6 +3443,7 @@ class HapsicController(hass.Hass):
         self.upward_rate_ticks = 0
         self.downward_rate_ticks = 0
         self.request_output_off()
+        self._reset_observed_duty_factor()
         self._release_owned_high("FAULT_HANDBACK")
         if hasattr(self, "recovery"):
             self._apply_recovery(False)
@@ -3984,7 +4272,7 @@ class HapsicController(hass.Hass):
         self.chi_instant = 0.0
         self.calc_steam_mass = (self.steam_voltage / 10.0) * self.MAX_CAPACITY
 
-        cfm_nat = getattr(self, "natural_infiltration_cfm", 30.0)
+        cfm_nat = self._effective_infiltration_cfm()
 
         vent_mass_factor = ((self.supply_flow * 0.5886) * 60 * self.RHO) / 7000.0
         infil_mass_factor = (cfm_nat * 60 * self.RHO) / 7000.0
@@ -4168,9 +4456,7 @@ class HapsicController(hass.Hass):
             self.boil_status = "UNKNOWN"
         elif self.steam_voltage <= 0:
             self.boil_status = "COLD"
-        struct_vel = 0.0
-        if len(self.room_dp_buffer) > 0:
-            struct_vel = (self.room_dp - self.room_dp_buffer[0]) * 4
+        struct_vel = self.calc_structure_velocity()
 
         rolling = getattr(self, "_physics_rolling", None)
         if rolling:
@@ -4184,7 +4470,11 @@ class HapsicController(hass.Hass):
             vent_avg = getattr(self, "calc_loss_vent", 0.0)
             infil_avg = getattr(self, "calc_loss_infil", 0.0)
             flux_avg = getattr(self, "calc_flux", 0.0)
-        leakage_m3h = round(getattr(self, "natural_infiltration_cfm", 30.0) / 0.5886, 1)
+        leakage_base_m3h = round(getattr(self, "natural_infiltration_cfm", 30.0) / 0.5886, 1)
+        leakage_m3h = round(self._effective_leakage_m3_h(), 1)
+        wind_factor = round(getattr(self, "leakage_wind_factor", 1.0), 3)
+        wind_mph = getattr(self, "wind_speed_mph", math.nan)
+        eff_duty = round(getattr(self, "effective_duty_factor", self.SUSTAINED_DUTY_FACTOR), 3)
         if getattr(self, "adaptive_leakage_pinned", False):
             leakage_source = "configured"
         elif getattr(self, "adaptive_leakage_windows", 0) > 0:
@@ -4271,6 +4561,10 @@ class HapsicController(hass.Hass):
                 "loss_infil_avg": round(infil_avg, 2),
                 "effective_steam_avg": round(eff_avg, 2),
                 "leakage_m3_h": leakage_m3h,
+                "leakage_base_m3_h": leakage_base_m3h,
+                "leakage_wind_factor": wind_factor,
+                "wind_speed_mph": round(wind_mph, 1) if math.isfinite(wind_mph) else None,
+                "effective_duty_factor": eff_duty,
                 "leakage_source": leakage_source,
                 "leakage_windows": getattr(self, "adaptive_leakage_windows", 0),
             },

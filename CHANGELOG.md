@@ -3,6 +3,15 @@
 All notable changes to the HAPSIC Controller are documented here.
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## [v2.19.0] — 2026-12-24
+
+### Wind-modulated envelope leakage, voltage-normalized canister duty cycle, 60-min OLS velocity & equilibrium approach ETA (Python + ESPHome parity)
+
+- **Sherman-Grimsrud wind & stack modulation (`_calc_wind_leakage_factor` / `calc_wind_leakage_factor`, Python + C++):** Modulates adaptive calm-reference envelope leakage instantaneously using ASHRAE 2-story Shelter Class 3 coefficients (`C_s = 0.0299`, `C_w = 0.0086`, clamped `[0.55, 2.50]`, rejecting corrupt/unavailable/unrecognized-unit wind readings and >150 mph spikes; `M = 1.0` when wind sensor is absent or leakage is pinned). Adaptive 2-hour calibration now integrates `∫ ρ(W_room - W_out)·M(t) dt` directly so windy frontal passages remain completely unbiased and never inflate the calm baseline. Optional `wind_speed_sensor` wired in ESPHome (`components/hapsic/__init__.py`) and matching `leakage_base_m3_h`, `leakage_wind_factor`, `wind_speed_mph`, and `effective_duty_factor` telemetry emitted in both Python and C++.
+- **Voltage-normalized observed canister duty cycle (`_update_observed_duty_factor` / `update_observed_duty_factor`, Python + C++):** Tracks the rolling 60-minute ratio of live measured steam against expected steady-state delivery at the current commanded voltage (`_expected_steam_at_voltage` via learned boiler curve / effective max capacity) during active `NORMAL` cruising below the human target (`target_room_dp - 0.5°F`). Discounts `max_achievable_dp` cleanly into `[0.65, 0.90]` when periodic canister refill dips reduce sustained output, without double-discounting legitimate 78% duct-RH voltage step-downs, poisoning during `DUCT_HOLD`, or latching under `eco_target_active`, `FAULT`, or 15-min `STANDBY`.
+- **Timestamped 60-minute OLS `structure_velocity` (Python + C++):** Replaces the noisy 15-minute two-point endpoint difference `(room_dp - dp_15m_ago) * 4` (which amplified refill ripples and startup transients) with a timestamped 60-minute ordinary least-squares regression slope (`°F/hr` Python, `°C/hr` C++, returning `0.0` until `>= 15` samples and `>= 14 min` true span, immune to outage gaps).
+- **Equilibrium approach ETA (`MoistureForecast.solve` & `components/hapsic_diagnostics/forecast.h`):** When `status` is `above_estimate`, `unreachable`, or `uncertain` with `delivery_kg_h <= required_kg_h`, adds `target_shortfall_kg_h`, `approach_eta_h` (dual-store time to reach 85% of the remaining climb toward `limit_c` when net gaining `> 0.02 kg/h`), and `approach_dp_c` so operators see exact climb time toward the achievable ceiling even when the human goal is above current capacity.
+
 ## [v2.18.3] — 2026-12-24
 
 ### Restart-resilient warm resume & ignition fan-downshift guard (Python + ESPHome parity)
