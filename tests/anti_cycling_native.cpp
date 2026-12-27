@@ -436,7 +436,7 @@ int main() {
   const float inv_lo_f = fd.max_achievable_dp_ * 1.8f + 32.0f;
   assert(std::abs(inv_hi_f - inv_lo_f) < 0.05f);
 
-  // 13. Loop A anti-windup freeze when eco anti-dryout lifts effective_target_dp_ above max_achievable_dp_
+  // 13. Loop A anti-windup freezes on physical saturation (9.5V / 78% duct cap), NOT while loafing at 4V
   HapsicController la;
   la.fsm_state_ = HapsicController::ACTIVE_CRUISE;
   la.is_target_infeasible_ = true;
@@ -445,12 +445,14 @@ int main() {
   la.effective_target_dp_ = (48.1f - 32.0f) / 1.8f;
   la.room_dp_ = (47.0f - 32.0f) / 1.8f;
   la.supply_dp_ = (35.0f - 32.0f) / 1.8f;
+  la.ema_duct_temp_ = (65.0f - 32.0f) / 1.8f;
+  la.ema_duct_initialized_ = true;
+  la.steam_voltage_ = 9.5f;  // Physically saturated at max boiler voltage -> MUST freeze
   la.integrator_a_ = 0.0f;
   la.execute_loop_a();
   assert(std::abs(la.integrator_a_) < 1e-5f);
-  // Conversely, when effective_target_dp_ <= max_achievable_dp_, Loop A integrates normally
-  la.effective_target_dp_ = (46.5f - 32.0f) / 1.8f;
-  la.room_dp_ = (45.0f - 32.0f) / 1.8f;
+  // Conversely, when boiler/duct still has headroom (4.0V, below 78% duct cap), Loop A integrates normally
+  la.steam_voltage_ = 4.0f;
   la.execute_loop_a();
   assert(la.integrator_a_ > 0.5f);
 

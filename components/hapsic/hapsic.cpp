@@ -1394,17 +1394,23 @@ void HapsicController::execute_loop_a() {
   float min_clamp = std::max(MIN_DUCT_DP, supply_dp_);
   float max_clamp = MAX_DUCT_DP;
 
-  bool saturated_high = proposed_val >= max_clamp;
-  bool saturated_low = proposed_val <= min_clamp;
+  float effective_upper = max_clamp;
+  if (ema_duct_initialized_ && std::isfinite(ema_duct_temp_)) {
+    auto cap_psych = MagnusTetens::calculate(ema_duct_temp_, 78.0f, P_ATM);
+    if (cap_psych.is_valid && std::isfinite(cap_psych.dew_point_c)) {
+      effective_upper = std::min(max_clamp, cap_psych.dew_point_c);
+    }
+  }
 
-  // Anti-Windup Strict Directional Freeze
-  if (saturated_high && error > 0) {
+  bool saturated_low = proposed_val <= min_clamp;
+  bool physically_saturated_high = (proposed_val >= effective_upper) || (steam_voltage_ >= 9.5f);
+
+  // Anti-Windup Strict Directional Freeze (physical saturation only; never freeze
+  // solely on is_target_infeasible while the duct and boiler still have headroom)
+  if (physically_saturated_high && error > 0) {
     // Freeze
   } else if (saturated_low && error < 0) {
     // Freeze
-  } else if (is_target_infeasible_ &&
-             (!eco_target_active_ || active_target_dp > (max_achievable_dp_ + (0.1f / 1.8f))) && error > 0) {
-    // Feasibility Freeze
   } else if (recovery_.record.mode == RecoveryMode::NORMAL) {
     integrator_a_ += error * dt_factor;
   }
@@ -2054,12 +2060,35 @@ void HapsicController::execute_loop_b() {
       }
     } else {
       upward_rate_ticks_ = 0;
-      downward_rate_ticks_++;
-      if (downward_rate_ticks_ >= DOWN_SLEW_TICKS) {
-        next_voltage = prev_voltage - 0.5f;
+      const float eff_rh = std::isfinite(raw_rh) ? std::max(duct_rh_, raw_rh) : duct_rh_;
+      const float active_room_target = std::isfinite(effective_target_dp_) ? effective_target_dp_ : target_room_dp_;
+      const bool room_needs_moisture = std::isfinite(room_dp_) && std::isfinite(active_room_target) &&
+                                       room_dp_ < (active_room_target - (0.1f / 1.8f));
+      const bool duct_safe_for_min_fire = std::isfinite(eff_rh) && eff_rh < 76.0f;
+      const bool min_fire_hold_allowed =
+          prev_voltage >= SOLENOID_MIN && boil_achieved_ && !stasis_active_ &&
+          recovery_.record.mode == RecoveryMode::NORMAL &&
+          (fsm_state_ == ACTIVE_CRUISE || fsm_state_ == ACTIVE_TURBO || fsm_state_ == TURBO_PENDING) &&
+          room_needs_moisture && duct_safe_for_min_fire;
+      if (min_fire_hold_allowed && prev_voltage <= SOLENOID_MIN) {
         downward_rate_ticks_ = 0;
+        next_voltage = SOLENOID_MIN;
+        active_limit_ = "MIN_FIRE_HOLD";
+      } else {
+        downward_rate_ticks_++;
+        if (downward_rate_ticks_ >= DOWN_SLEW_TICKS) {
+          next_voltage = prev_voltage - 0.5f;
+          if (min_fire_hold_allowed && next_voltage < SOLENOID_MIN) {
+            next_voltage = SOLENOID_MIN;
+            active_limit_ = "MIN_FIRE_HOLD";
+          } else {
+            active_limit_ = "DOWN_SLEW";
+          }
+          downward_rate_ticks_ = 0;
+        } else {
+          active_limit_ = "DOWN_SLEW";
+        }
       }
-      active_limit_ = "DOWN_SLEW";
     }
   } else {
     upward_rate_ticks_ = 0;
