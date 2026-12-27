@@ -3,6 +3,16 @@
 All notable changes to the HAPSIC Controller are documented here.
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## [v2.20.1] — 2026-12-27
+
+### Eliminate Loop A premature freeze, hold 3.5 V min-fire while dry, and fix cold-duct High ↔ Medium ping-pong & startup-screen deadlocks (Python + ESPHome parity)
+
+- **Loop A physical saturation anti-windup (`execute_loop_a`, Python + C++):** Replaces the blind `is_target_infeasible` integrator freeze (which pinned `target_duct_dp` down at `52.5–52.8°F` whenever the eco anti-dryout floor sat marginally above `max_achievable_dp` while the boiler loafed at `4 V` and `68%` duct RH) with true physical saturation freezing (`ideal_output >= min(max_clamp, cap_dp_78)` using finite/initialized duct temperature, or `steam_voltage >= 9.5 V`).
+- **Loop B continuous `3.5 V` minimum-fire hold (`execute_loop_b`, Python + C++):** Holds continuous `3.5 V` (`MIN_FIRE_HOLD`) instead of stepping `3.5 V → 0.0 V` into a 5-minute ASCT lockout whenever already firing (`prev_voltage >= 3.5 V`), `boil_achieved`, `recovery == NORMAL`, active cruise/turbo, `room_dp < active_room_target - 0.1°F`, and `max(duct_rh, raw_rh) < 76.0%`. Also clamps continuous `(3.5, 4.0)` down-slew cleanly to `3.5 V` while preserving ASCT lockout (`0.0 V` never ignites), satisfied-room shutoffs, `>= 76%` RH release, early brake, `82%` safety ceiling, and `NaN`/unboiled/`STANDBY` fail-closed guards.
+- **Cold-duct `High ↔ Medium` ping-pong & `144-min` startup-screen deadlock fix (`evaluate_optimal_fan_speed`, `_run_fan_optimizer`, `_update_anti_cycle_state`, Python + C++):**
+  - Adds learned-min-fire `MED_MIN_FIRE_CHOKED` and `MED_MIN_FIRE_RESCUE` guards (`>= 76%` RH) on `Medium`/`High` plus a 60-minute `MED_BRAKE_COOLDOWN` (`fan_medium_lockout_until_ticks`) after `MED_EARLY_BRAKE` and `HOLD_HIGH_LIVE_LOAD`, stopping 15-minute `High ↔ Medium` ping-pong into cold `58°F` supply ducts.
+  - Adds `MED_STARTUP_BLOCKED` escalation (`Medium → High`) and `HOLD_HIGH_FOR_START` when `Medium` saturates under the startup plume while `High` does not, plus a 15-minute (`180`-tick) `-0.25 lb/h` relaxation of `startup_pulse_lb_h` toward baseline during continuous `startup_screen_blocked` ticks so adapted pulses can never cause an unbounded Catch-22 `0.0 V` deadlock even when `High` is disabled.
+
 ## [v2.20.0] — 2026-12-25
 
 ### Enable automatic eco target adjustment, fix winter canister/delivery diagnostics deadlocks & round Mission Control cards (Python + ESPHome parity)

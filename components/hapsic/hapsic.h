@@ -618,6 +618,7 @@ class HapsicController : public PollingComponent {
   bool anti_cycle_braked_ = false;
   float startup_pulse_lb_h_ = 4.0f;
   bool startup_screen_blocked_ = false;
+  int startup_screen_blocked_ticks_ = 0;
   float baseline_startup_pulse() const;
   bool startup_plume_saturates_at(float flow_m3h) const;
   bool startup_plume_saturates() const;
@@ -636,6 +637,7 @@ class HapsicController : public PollingComponent {
   int fan_low_brake_lockout_ticks_ = 720;
   int fan_optimizer_last_switch_ticks_ = -180;
   int fan_low_lockout_until_ticks_ = -1;
+  int fan_medium_lockout_until_ticks_ = -1;
   int fan_ignition_settle_until_ticks_ = -1;
   std::string fan_optimizer_recommended_ = "Medium";
   std::string fan_optimizer_reason_ = "UNINITIALIZED";

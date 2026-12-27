@@ -2374,6 +2374,7 @@ class HapsicController(hass.Hass):
         self.anti_cycle_braked = False
         self.startup_pulse_lb_h = 4.0
         self.startup_screen_blocked = False
+        self.startup_screen_blocked_ticks = 0
         self._curve_last_bin = -1
         self._curve_bin_dwell_sec = 0.0
         self._curve_settle_required_sec = 0.0
@@ -2391,6 +2392,7 @@ class HapsicController(hass.Hass):
         self.fan_low_brake_lockout_ticks = int(cfg.get("fan_low_brake_lockout_ticks", 720))  # 60 min @ 5s
         self.fan_optimizer_last_switch_ticks = -self.fan_optimizer_dwell_ticks
         self.fan_low_lockout_until_ticks = -1
+        self.fan_medium_lockout_until_ticks = -1
         self.fan_ignition_settle_until_ticks = -1
         self.fan_optimizer_recommended = "Medium"
         self.fan_net_low_lb_h = 0.0
@@ -3153,6 +3155,9 @@ class HapsicController(hass.Hass):
             and self._startup_plume_saturates()
         ):
             recovery_demand = False
+            self.startup_screen_blocked = True
+        elif guard.state != "NORMAL":
+            self.startup_screen_blocked = False
         guard.step(now, rh, flow, report, enabled, recovery_demand, ceiling, self.recovery_firing)
         guarded = previous != "NORMAL" or guard.state != "NORMAL"
         if guarded:
@@ -3330,6 +3335,8 @@ class HapsicController(hass.Hass):
             self.stasis_timer = 0
             self.upward_rate_ticks = 0
             self.downward_rate_ticks = 0
+            self.startup_screen_blocked = False
+            self.startup_screen_blocked_ticks = 0
             if self.fsm_state == "FAULT" or self.zero_volt_ticks >= 180:
                 self.boil_achieved = False
                 self._warm_boot_pending = False
@@ -3539,6 +3546,8 @@ class HapsicController(hass.Hass):
                 self._fan_handback_last_retry_tick = None
                 self.integrator_a = 0.0
                 self.integrator_b = 0.0
+                self.startup_screen_blocked = False
+                self.startup_screen_blocked_ticks = 0
                 self.call_service("switch/turn_off", entity_id="switch.zehnder_comfoair_q_a4cb9c_auto_ventilation")
                 self.call_service(
                     "select/select_option",
@@ -3553,6 +3562,11 @@ class HapsicController(hass.Hass):
                 if hasattr(self, "fan_low_lockout_until_ticks"):
                     remaining = self.fan_low_lockout_until_ticks - old_tick
                     self.fan_low_lockout_until_ticks = (self.tick_counter + remaining) if remaining > 0 else -1
+                if hasattr(self, "fan_medium_lockout_until_ticks"):
+                    remaining_med = self.fan_medium_lockout_until_ticks - old_tick
+                    self.fan_medium_lockout_until_ticks = (
+                        (self.tick_counter + remaining_med) if remaining_med > 0 else -1
+                    )
                 if hasattr(self, "fan_ignition_settle_until_ticks"):
                     remaining_ign = self.fan_ignition_settle_until_ticks - old_tick
                     self.fan_ignition_settle_until_ticks = (
@@ -3648,6 +3662,8 @@ class HapsicController(hass.Hass):
         self._pending_auto_ventilation_on = False
         self.upward_rate_ticks = 0
         self.downward_rate_ticks = 0
+        self.startup_screen_blocked = False
+        self.startup_screen_blocked_ticks = 0
         self.request_output_off()
         self._reset_observed_duty_factor()
         self._reset_refill_and_slope_state(clear_curve_recover=True)
@@ -3904,7 +3920,7 @@ class HapsicController(hass.Hass):
         net_lo, cap_lo_78 = eval_at(self.fan_low_m3h)
         net_med, cap_med_78 = eval_at(self.fan_medium_m3h)
         fan_high_m3h = getattr(self, "fan_high_m3h", 547.0)
-        net_hi, _ = eval_at(fan_high_m3h)
+        net_hi, cap_hi_78 = eval_at(fan_high_m3h)
         self.fan_net_low_lb_h = net_lo
         self.fan_net_medium_lb_h = net_med
         self.fan_net_high_lb_h = net_hi
@@ -3918,9 +3934,29 @@ class HapsicController(hass.Hass):
         min_fire_threshold = (min_fire - margin) if current_speed == "Low" else min_fire
         low_choked = cap_lo_78 < min_fire_threshold
 
-        # Consider High when enabled and strictly advantageous in duct-RH limited cold regimes.
+        # Consider High when enabled and strictly advantageous in duct-RH limited cold regimes,
+        # or when Medium itself cannot absorb a learned 3.5 V min-fire without crossing 78% RH
+        # (prevents High <-> Medium 15-min cold-duct ping-pong without skipping Medium from Low).
         high_enabled = getattr(self, "fan_high_enabled", False) and fan_high_m3h > self.fan_medium_m3h
+        min_fire_learned = bool(
+            getattr(self, "boiler_curve_counts", None)
+            and self.boiler_curve_counts[0] >= getattr(self, "BOILER_CURVE_MIN_SAMPLES", 50)
+            and getattr(self, "boiler_curve", None)
+            and self.boiler_curve[0] > 0
+        )
         if high_enabled:
+            med_min_fire_threshold = (min_fire - margin) if current_speed == "Medium" else min_fire
+            hi_min_fire_threshold = (min_fire - margin) if current_speed == "High" else min_fire
+            med_choked = (
+                min_fire_learned
+                and current_speed in ("Medium", "High")
+                and cap_med_78 < med_min_fire_threshold
+                and cap_hi_78 >= hi_min_fire_threshold
+            )
+            if med_choked:
+                self.fan_optimizer_recommended = "High"
+                self.fan_optimizer_reason = "MED_MIN_FIRE_CHOKED"
+                return "High", net_lo, net_med
             best_lower_net = net_med if low_choked else max(net_lo, net_med)
             if current_speed == "High":
                 if net_hi > best_lower_net:
@@ -3995,21 +4031,46 @@ class HapsicController(hass.Hass):
 
         choice, net_lo, net_med = self.evaluate_optimal_fan_speed(speed)
         low_min_fire_choked = self.fan_optimizer_reason == "LOW_MIN_FIRE_CHOKED"
+        med_min_fire_choked = self.fan_optimizer_reason == "MED_MIN_FIRE_CHOKED"
+        fan_high_m3h = getattr(self, "fan_high_m3h", 547.0)
+        high_enabled = getattr(self, "fan_high_enabled", False) and fan_high_m3h > self.fan_medium_m3h
         low_startup_blocked = (
             self.steam_voltage < 3.5
             and (getattr(self, "startup_screen_blocked", False) or self._startup_plume_saturates_at(self.fan_low_m3h))
+        )
+        med_startup_blocked = (
+            high_enabled
+            and self.steam_voltage < 3.5
+            and (
+                (speed == "Medium" and getattr(self, "startup_screen_blocked", False))
+                or self._startup_plume_saturates_at(self.fan_medium_m3h)
+            )
+            and not self._startup_plume_saturates_at(fan_high_m3h)
         )
         low_braked = speed == "Low" and getattr(self, "anti_cycle_braked", False)
         med_braked = (
             speed == "Medium"
             and getattr(self, "anti_cycle_braked", False)
-            and getattr(self, "fan_high_enabled", False)
+            and high_enabled
         )
         duct_rh = getattr(self, "duct_rh", 0.0)
         raw_rh = getattr(self, "raw_duct_rh", math.nan)
         effective_rh = max(duct_rh, raw_rh) if (math.isfinite(duct_rh) and math.isfinite(raw_rh)) else (
             raw_rh if math.isfinite(raw_rh) else duct_rh
         )
+
+        def _live_min_fire_load_exceeds(cap_lb_h):
+            if (
+                0.0 < self.steam_voltage <= 3.5
+                and getattr(self, "boil_achieved", False)
+                and math.isfinite(getattr(self, "duct_w", math.nan))
+                and math.isfinite(getattr(self, "supply_w", math.nan))
+                and math.isfinite(getattr(self, "supply_flow", math.nan))
+                and self.duct_w > self.supply_w
+            ):
+                live_lb_h = (1.041 / 0.45359237) * self.supply_flow * (self.duct_w - self.supply_w) / 7000.0
+                return live_lb_h > cap_lb_h
+            return False
 
         def low_block_reason():
             if low_startup_blocked:
@@ -4028,17 +4089,19 @@ class HapsicController(hass.Hass):
                 and self.duct_derivative >= self.LOW_DOWNSHIFT_MAX_DUCT_DERIV_F
             ):
                 return "HOLD_MED_RISING_PLUME"
-            if (
-                0.0 < self.steam_voltage <= 3.5
-                and getattr(self, "boil_achieved", False)
-                and math.isfinite(getattr(self, "duct_w", math.nan))
-                and math.isfinite(getattr(self, "supply_w", math.nan))
-                and math.isfinite(getattr(self, "supply_flow", math.nan))
-                and self.duct_w > self.supply_w
-            ):
-                live_lb_h = (1.041 / 0.45359237) * self.supply_flow * (self.duct_w - self.supply_w) / 7000.0
-                if live_lb_h > getattr(self, "fan_low_cap_lb_h", 0.0):
-                    return "HOLD_MED_LIVE_LOAD"
+            if _live_min_fire_load_exceeds(getattr(self, "fan_low_cap_lb_h", 0.0)):
+                return "HOLD_MED_LIVE_LOAD"
+            return None
+
+        def med_block_reason():
+            if self.steam_voltage >= 3.5 and math.isfinite(effective_rh) and effective_rh >= 78.0:
+                return "HOLD_HIGH_RH"
+            if med_startup_blocked:
+                return "HOLD_HIGH_FOR_START"
+            if self.tick_counter < getattr(self, "fan_medium_lockout_until_ticks", -1):
+                return "MED_BRAKE_COOLDOWN"
+            if _live_min_fire_load_exceeds(getattr(self, "fan_medium_cap_lb_h", 0.0)):
+                return "HOLD_HIGH_LIVE_LOAD"
             return None
 
         urgent_reason = None
@@ -4052,11 +4115,18 @@ class HapsicController(hass.Hass):
         elif med_braked:
             choice = "High"
             self.fan_optimizer_recommended = "High"
+            self.fan_medium_lockout_until_ticks = self.tick_counter + getattr(
+                self, "fan_low_brake_lockout_ticks", 720
+            )
             urgent_reason = "MED_EARLY_BRAKE"
         elif speed == "Low" and low_startup_blocked:
             choice = "Medium"
             self.fan_optimizer_recommended = "Medium"
             urgent_reason = "LOW_STARTUP_BLOCKED"
+        elif speed == "Medium" and med_startup_blocked:
+            choice = "High"
+            self.fan_optimizer_recommended = "High"
+            urgent_reason = "MED_STARTUP_BLOCKED"
         elif (
             speed == "Low"
             and low_min_fire_choked
@@ -4067,11 +4137,22 @@ class HapsicController(hass.Hass):
             choice = "Medium"
             self.fan_optimizer_recommended = "Medium"
             urgent_reason = "LOW_MIN_FIRE_RESCUE"
+        elif (
+            speed == "Medium"
+            and med_min_fire_choked
+            and self.steam_voltage >= 3.5
+            and math.isfinite(effective_rh)
+            and effective_rh >= 76.0
+        ):
+            choice = "High"
+            self.fan_optimizer_recommended = "High"
+            urgent_reason = "MED_MIN_FIRE_RESCUE"
         elif speed == "High" and choice in ("Low", "Medium"):
-            if self.steam_voltage >= 3.5 and math.isfinite(effective_rh) and effective_rh >= 78.0:
+            high_blocked = med_block_reason()
+            if high_blocked is not None:
                 choice = "High"
                 self.fan_optimizer_recommended = "High"
-                self.fan_optimizer_reason = "HOLD_HIGH_RH"
+                self.fan_optimizer_reason = high_blocked
             elif choice == "Low" and low_block_reason() is not None:
                 choice = "Medium"
                 self.fan_optimizer_recommended = "Medium"
@@ -4081,6 +4162,16 @@ class HapsicController(hass.Hass):
                 choice = "Medium"
                 self.fan_optimizer_recommended = "Medium"
                 self.fan_optimizer_reason = blocked
+        elif (
+            speed == "Medium"
+            and choice == "High"
+            and med_min_fire_choked
+            and self.steam_voltage < 3.5
+            and self._startup_plume_saturates_at(fan_high_m3h)
+        ):
+            choice = "Medium"
+            self.fan_optimizer_recommended = "Medium"
+            self.fan_optimizer_reason = "HIGH_STARTUP_SATURATES"
 
         if choice == speed:
             return
@@ -4131,11 +4222,13 @@ class HapsicController(hass.Hass):
         pulse = max(baseline, getattr(self, "startup_pulse_lb_h", baseline))
         if self.steam_voltage >= 3.5:
             self.ever_fired = True
+            self.startup_screen_blocked_ticks = 0
             self.anti_cycle_run_ticks = getattr(self, "anti_cycle_run_ticks", 0) + 1
             if self.anti_cycle_run_ticks == 60:
                 pulse = max(baseline, pulse - 0.25)
         else:
             if was_firing:
+                self.startup_screen_blocked_ticks = 0
                 raw_rh = getattr(self, "raw_duct_rh", getattr(self, "duct_rh", 0.0))
                 early_wet_stop = getattr(self, "anti_cycle_braked", False) or (
                     getattr(self, "anti_cycle_run_ticks", 0) < 36
@@ -4144,6 +4237,19 @@ class HapsicController(hass.Hass):
                 )
                 if early_wet_stop:
                     pulse = min(5.25, pulse + 0.50)
+            elif getattr(self, "startup_screen_blocked", False) and (
+                getattr(getattr(self, "recovery", None), "state", "NORMAL") == "NORMAL"
+                or getattr(getattr(self, "recovery", None), "remaining", 0.0) <= 0.0
+            ):
+                # Break Catch-22 deadlock when adapted pulse blocks ignition at 0 V without firing:
+                # relax -0.25 lb/h toward baseline every 15 min (180 ticks) of continuous block
+                # (never during active RETRY_BACKOFF / DRYING / AIRFLOW_HOLD countdowns).
+                self.startup_screen_blocked_ticks = getattr(self, "startup_screen_blocked_ticks", 0) + 1
+                if self.startup_screen_blocked_ticks >= 180:
+                    pulse = max(baseline, pulse - 0.25)
+                    self.startup_screen_blocked_ticks = 0
+            else:
+                self.startup_screen_blocked_ticks = 0
             self.anti_cycle_run_ticks = 0
         self.startup_pulse_lb_h = pulse
 

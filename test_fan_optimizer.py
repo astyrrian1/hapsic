@@ -598,6 +598,271 @@ def test_blocks_medium_to_low_during_ignition_stasis_and_rising_plume(tmp_path):
     assert [kw["option"] for svc, kw in app_hi.calls if svc == "select/select_option"] == ["Medium"]
 
 
+def test_prevents_cold_duct_high_medium_ping_pong_and_med_startup_deadlock(tmp_path):
+    """Reproduces Dec 27 02:10-06:45 live failure: cold 58.3F duct ping-pong & 144m startup deadlock."""
+    curve = '{"v":2,"curve":[2.88,3.42,4.45,4.66],"counts":[1004,4047,1960,3764]}'
+
+    # 1. Cold 58.3F supply air where learned 3.5 V min-fire (2.88 lb/h) chokes Medium (cap ~2.5 lb/h):
+    #    Owned High must NOT drop back to Medium after 15-min dwell, and Medium >=76% RH rescues immediately.
+    app = make_app(
+        tmp_path / "cold_choke",
+        states_override={
+            "input_text.hapsic_boiler_curve": curve,
+            "sensor.zehnder_comfoair_q_a4cb9c_fan_level": "High",
+        },
+    )
+    app.fan_optimizer_owned_high = True
+    app.supply_flow = 547.0
+    app.supply_t = 58.3
+    app.supply_rh = 55.0
+    app.duct_ema_t = 59.0
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+    app.steam_voltage = 3.5
+    app.duct_rh = 68.0
+    app.fan_optimizer_last_switch_ticks = 0
+    app.tick_counter = 200  # past 15-min dwell
+    app._run_fan_optimizer()
+    assert not [kw for svc, kw in app.calls if svc == "select/select_option"]
+    assert app.fan_optimizer_reason == "MED_MIN_FIRE_CHOKED"
+
+    # Medium at >=76% RH with choked min-fire rescues immediately even inside 15-min dwell.
+    app_med = make_app(
+        tmp_path / "med_rescue",
+        states_override={
+            "input_text.hapsic_boiler_curve": curve,
+            "sensor.zehnder_comfoair_q_a4cb9c_fan_level": "Medium",
+        },
+    )
+    app_med.supply_flow = 355.0
+    app_med.supply_t = 58.3
+    app_med.supply_rh = 55.0
+    app_med.duct_ema_t = 59.0
+    _, app_med.supply_w = app_med.calc_psychrometrics(app_med.supply_t, app_med.supply_rh)
+    app_med.steam_voltage = 3.5
+    app_med.duct_rh = 76.5
+    app_med.fan_optimizer_last_switch_ticks = 195
+    app_med.tick_counter = 200
+    app_med._run_fan_optimizer()
+    assert [kw["option"] for svc, kw in app_med.calls if svc == "select/select_option"] == ["High"]
+    assert app_med.fan_optimizer_reason == "MED_MIN_FIRE_RESCUE"
+
+    # 2. MED_EARLY_BRAKE sets 60-min fan_medium_lockout_until_ticks so High holds MED_BRAKE_COOLDOWN
+    #    after 15-min dwell even if air warms up.
+    app_brk = make_app(
+        tmp_path / "med_brake_cd",
+        states_override={
+            "input_text.hapsic_boiler_curve": curve,
+            "sensor.zehnder_comfoair_q_a4cb9c_fan_level": "Medium",
+        },
+    )
+    app_brk.supply_flow = 355.0
+    app_brk.supply_t = 66.0
+    app_brk.supply_rh = 35.0
+    app_brk.duct_ema_t = 68.0
+    _, app_brk.supply_w = app_brk.calc_psychrometrics(app_brk.supply_t, app_brk.supply_rh)
+    app_brk.tick_counter = 200
+    app_brk.anti_cycle_braked = True
+    app_brk._run_fan_optimizer()
+    assert [kw["option"] for svc, kw in app_brk.calls if svc == "select/select_option"] == ["High"]
+    assert app_brk.fan_medium_lockout_until_ticks == 920
+
+    app_brk.calls.clear()
+    app_brk.anti_cycle_braked = False
+    app_brk.states["sensor.zehnder_comfoair_q_a4cb9c_fan_level"] = "High"
+    app_brk.supply_flow = 547.0
+    app_brk.steam_voltage = 5.0
+    app_brk.duct_rh = 65.0
+    app_brk.tick_counter = 400  # 16.7 min later (>15m dwell, <60m cooldown)
+    app_brk._run_fan_optimizer()
+    assert not [kw for svc, kw in app_brk.calls if svc == "select/select_option"]
+    assert app_brk.fan_optimizer_reason == "MED_BRAKE_COOLDOWN"
+
+    # 3. Dec 27 04:21-06:45 deadlock: Medium(355) blocked by 5.25 lb/h startup plume at 58.3F ->
+    #    immediately escalates to High (MED_STARTUP_BLOCKED), and High holds HOLD_HIGH_FOR_START.
+    app_blk = make_app(
+        tmp_path / "med_startup_blk",
+        states_override={
+            "input_text.hapsic_boiler_curve": curve,
+            "sensor.zehnder_comfoair_q_a4cb9c_fan_level": "Medium",
+        },
+    )
+    app_blk.supply_flow = 355.0
+    app_blk.supply_t = 58.3
+    app_blk.supply_rh = 50.0
+    app_blk.duct_ema_t = 62.0  # warm enough that cap_med_78 > min_fire, isolating startup_screen_blocked
+    _, app_blk.supply_w = app_blk.calc_psychrometrics(app_blk.supply_t, app_blk.supply_rh)
+    app_blk.steam_voltage = 0.0
+    app_blk.startup_pulse_lb_h = 5.25
+    app_blk.startup_screen_blocked = True
+    app_blk.fan_optimizer_last_switch_ticks = 195
+    app_blk.tick_counter = 200
+    app_blk._run_fan_optimizer()
+    assert [kw["option"] for svc, kw in app_blk.calls if svc == "select/select_option"] == ["High"]
+    assert app_blk.fan_optimizer_reason == "MED_STARTUP_BLOCKED"
+
+    app_blk.calls.clear()
+    app_blk.states["sensor.zehnder_comfoair_q_a4cb9c_fan_level"] = "High"
+    app_blk.supply_flow = 547.0
+    app_blk.startup_screen_blocked = False
+    app_blk.tick_counter = 450
+    app_blk._run_fan_optimizer()
+    assert not [kw for svc, kw in app_blk.calls if svc == "select/select_option"]
+    assert app_blk.fan_optimizer_reason == "HOLD_HIGH_FOR_START"
+
+    # 4. Catch-22 fallback when High is disabled (or also saturates): startup_pulse_lb_h relaxes
+    #    -0.25 lb/h every 180 continuous blocked ticks (15 min) toward baseline, never during <15m dwell.
+    app_fb = make_app(
+        tmp_path / "startup_decay",
+        states_override={"input_text.hapsic_boiler_curve": curve},
+        args_override={"fan_high_enabled": False},
+    )
+    app_fb.supply_flow = 355.0
+    app_fb.supply_t = 58.3
+    app_fb.supply_rh = 50.0
+    app_fb.duct_ema_t = 62.0
+    _, app_fb.supply_w = app_fb.calc_psychrometrics(app_fb.supply_t, app_fb.supply_rh)
+    app_fb.steam_voltage = 0.0
+    app_fb.startup_pulse_lb_h = 5.25
+    app_fb.startup_screen_blocked = True
+    app_fb._run_fan_optimizer()
+    assert not [kw for svc, kw in app_fb.calls if svc == "select/select_option"]
+
+    for _ in range(179):
+        app_fb._update_anti_cycle_state(was_firing=False)
+    assert app_fb.startup_pulse_lb_h == pytest.approx(5.25)
+    app_fb._update_anti_cycle_state(was_firing=False)
+    assert app_fb.startup_pulse_lb_h == pytest.approx(5.00)
+    assert app_fb.startup_screen_blocked_ticks == 0
+
+    # 5. BLOCKING-3 regression: active RETRY_BACKOFF (remaining > 0) must NOT decay startup_pulse_lb_h.
+    app_fb.recovery.state = "RETRY_BACKOFF"
+    app_fb.recovery.remaining = 600.0
+    app_fb.startup_screen_blocked = True
+    for _ in range(200):
+        app_fb._update_anti_cycle_state(was_firing=False)
+    assert app_fb.startup_pulse_lb_h == pytest.approx(5.00)
+    assert app_fb.startup_screen_blocked_ticks == 0
+
+    # Baseline floor: continuous blocked decay stops at baseline_startup_pulse() and resets when firing.
+    app_fb.recovery.state = "NORMAL"
+    app_fb.recovery.remaining = 0.0
+    for _ in range(180 * 10):
+        app_fb._update_anti_cycle_state(was_firing=False)
+    assert app_fb.startup_pulse_lb_h == pytest.approx(app_fb.baseline_startup_pulse())
+
+    # 6. BLOCKING-2 regression: extreme cold/moist air (52F / 70% RH) where High ALSO chokes & saturates
+    #    must NOT escalate Medium -> High.
+    app_ext = make_app(
+        tmp_path / "high_also_choked",
+        states_override={
+            "input_text.hapsic_boiler_curve": curve,
+            "sensor.zehnder_comfoair_q_a4cb9c_fan_level": "Medium",
+        },
+    )
+    app_ext.supply_flow = 355.0
+    app_ext.supply_t = 52.0
+    app_ext.supply_rh = 70.0
+    app_ext.duct_ema_t = 52.5
+    _, app_ext.supply_w = app_ext.calc_psychrometrics(app_ext.supply_t, app_ext.supply_rh)
+    app_ext.steam_voltage = 0.0
+    app_ext.startup_pulse_lb_h = 4.5
+    app_ext.startup_screen_blocked = True
+    app_ext.tick_counter = 500
+    app_ext._run_fan_optimizer()
+    assert not [kw for svc, kw in app_ext.calls if svc == "select/select_option"]
+
+    # 7. Unlearned boiler curve (counts[0] < 50) does NOT fire MED_MIN_FIRE_CHOKED.
+    app_unl = make_app(
+        tmp_path / "unlearned",
+        states_override={"sensor.zehnder_comfoair_q_a4cb9c_fan_level": "Medium"},
+    )
+    app_unl.boiler_curve = [2.88, 3.42, 4.45, 4.66]
+    app_unl.boiler_curve_counts = [10, 10, 10, 10]
+    app_unl.supply_flow = 355.0
+    app_unl.supply_t = 58.3
+    app_unl.supply_rh = 55.0
+    app_unl.duct_ema_t = 59.0
+    _, app_unl.supply_w = app_unl.calc_psychrometrics(app_unl.supply_t, app_unl.supply_rh)
+    app_unl.evaluate_optimal_fan_speed("Medium")
+    assert app_unl.fan_optimizer_reason != "MED_MIN_FIRE_CHOKED"
+
+    # 8. Isolated MED_MIN_FIRE_CHOKED where net_med >= net_hi (cold dry outdoor air, 70F/48% room),
+    #    proving MED_MIN_FIRE_CHOKED alone holds High when MASS_BALANCE would prefer Medium.
+    app_iso = make_app(
+        tmp_path / "iso_choke",
+        states_override={
+            "input_text.hapsic_boiler_curve": '{"v":2,"curve":[3.40,3.60,4.45,4.66],"counts":[1004,4047,1960,3764]}',
+            "sensor.zehnder_comfoair_q_a4cb9c_fan_level": "High",
+        },
+    )
+    app_iso.fan_optimizer_owned_high = True
+    app_iso.outdoor_t = 10.0
+    app_iso.outdoor_rh = 50.0
+    _, app_iso.outdoor_w = app_iso.calc_psychrometrics(app_iso.outdoor_t, app_iso.outdoor_rh)
+    app_iso.room_t = 70.0
+    app_iso.room_rh = 48.0
+    _, app_iso.room_w = app_iso.calc_psychrometrics(app_iso.room_t, app_iso.room_rh)
+    app_iso.supply_flow = 547.0
+    app_iso.supply_t = 59.5
+    app_iso.supply_rh = 45.0
+    app_iso.duct_ema_t = 60.5
+    _, app_iso.supply_w = app_iso.calc_psychrometrics(app_iso.supply_t, app_iso.supply_rh)
+    choice_iso, _, _ = app_iso.evaluate_optimal_fan_speed("High")
+    assert app_iso.fan_net_medium_lb_h >= app_iso.fan_net_high_lb_h
+    assert choice_iso == "High"
+    assert app_iso.fan_optimizer_reason == "MED_MIN_FIRE_CHOKED"
+
+    # 9. HOLD_HIGH_LIVE_LOAD holds High at 3.5V when live steam > cap_med_78, passes when V > 3.5V.
+    app_ll = make_app(
+        tmp_path / "high_live_load",
+        states_override={
+            "input_text.hapsic_boiler_curve": curve,
+            "sensor.zehnder_comfoair_q_a4cb9c_fan_level": "High",
+        },
+    )
+    app_ll.fan_optimizer_owned_high = True
+    app_ll.supply_flow = 547.0
+    app_ll.supply_t = 63.0
+    app_ll.supply_rh = 45.0
+    app_ll.duct_ema_t = 64.0
+    _, app_ll.supply_w = app_ll.calc_psychrometrics(app_ll.supply_t, app_ll.supply_rh)
+    app_ll.boil_achieved = True
+    app_ll.steam_voltage = 3.5
+    app_ll.duct_rh = 75.0
+    app_ll.raw_duct_rh = 75.0
+    _, app_ll.duct_w = app_ll.calc_psychrometrics(64.0, 75.0)
+    app_ll.tick_counter = 500
+    app_ll._run_fan_optimizer()
+    assert not [kw for svc, kw in app_ll.calls if svc == "select/select_option"]
+    assert app_ll.fan_optimizer_reason == "HOLD_HIGH_LIVE_LOAD"
+
+    # At V > 3.5 V (able to modulate down), HOLD_HIGH_LIVE_LOAD releases cleanly to Medium.
+    app_ll.steam_voltage = 5.0
+    app_ll._run_fan_optimizer()
+    assert [kw["option"] for svc, kw in app_ll.calls if svc == "select/select_option"] == ["Medium"]
+
+    # 10. MED_BRAKE_COOLDOWN expires after 720 ticks and rebases cleanly across STANDBY -> ACTIVE_CRUISE.
+    app_brk.tick_counter = 920
+    app_brk._run_fan_optimizer()
+    assert [kw["option"] for svc, kw in app_brk.calls if svc == "select/select_option"] == ["Low"]
+
+    app_rb = make_app(tmp_path / "rebase_med_cd")
+    app_rb.dt = 5.0
+    app_rb.fsm_state = "STANDBY"
+    app_rb.room_dp = 45.0
+    app_rb.target_room_dp = 50.0
+    app_rb.effective_target_dp = 50.0
+    app_rb.tick_counter = 500
+    app_rb.fan_medium_lockout_until_ticks = 900
+    app_rb.startup_screen_blocked = True
+    app_rb.startup_screen_blocked_ticks = 120
+    app_rb.evaluate_fsm()
+    assert app_rb.fsm_state == "ACTIVE_CRUISE"
+    assert app_rb.fan_medium_lockout_until_ticks == 401
+    assert app_rb.startup_screen_blocked is False
+    assert app_rb.startup_screen_blocked_ticks == 0
+
+
 def test_python_and_native_cpp_fan_optimizer_parity(tmp_path):
     binary = tmp_path / "fan-optimizer-native"
     subprocess.run(
