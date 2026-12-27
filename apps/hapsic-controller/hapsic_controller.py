@@ -3681,18 +3681,29 @@ class HapsicController(hass.Hass):
         min_clamp = max(30.0, self.supply_dp)
         max_clamp = self.MAX_DUCT_DP
 
-        # Strict Directional Freezing (Feasibility & Hardware Clamps)
+        # Strict Directional Freezing (Physical Saturation & Hardware Clamps)
+        # Freeze positive windup only when physically saturated (hardware max_clamp,
+        # warmed-duct 78% RH cap, or max 9.5 V boiler output) — never freeze solely
+        # because is_target_infeasible is True while the boiler/duct still has headroom.
         freeze_integrator = False
 
-        if (
-            self.is_target_infeasible
-            and (not getattr(self, "eco_target_active", False) or active_target_dp > (self.max_achievable_dp + 0.1))
-            and error > 0
-        ):
+        duct_ema_t = getattr(self, "duct_ema_t", None)
+        cap_dp_78 = None
+        if duct_ema_t is not None and math.isfinite(duct_ema_t):
+            cap_dp_78 = self.calc_psychrometrics(duct_ema_t, 78.0)[0]
+        effective_upper = (
+            min(max_clamp, cap_dp_78)
+            if (cap_dp_78 is not None and math.isfinite(cap_dp_78))
+            else max_clamp
+        )
+        physically_saturated_high = (
+            ideal_output >= effective_upper
+            or self.steam_voltage >= 9.5
+        )
+
+        if physically_saturated_high and error > 0:
             freeze_integrator = True
         elif ideal_output < min_clamp and error < 0:
-            freeze_integrator = True
-        elif ideal_output > max_clamp and error > 0:
             freeze_integrator = True
 
         if not freeze_integrator and self.recovery.state == "NORMAL":
@@ -4407,10 +4418,37 @@ class HapsicController(hass.Hass):
                         self.upward_rate_ticks = 0
             elif quantized_target < prev_voltage:
                 self.upward_rate_ticks = 0
-                self.downward_rate_ticks += 1
-                if self.downward_rate_ticks >= self.DOWN_SLEW_TICKS:
-                    next_voltage = prev_voltage - 0.5
+                eff_rh = max(self.duct_rh, raw_rh) if math.isfinite(raw_rh) else self.duct_rh
+                active_room_target = getattr(self, "effective_target_dp", self.target_room_dp)
+                if active_room_target is None or not math.isfinite(active_room_target) or active_room_target <= 0.0:
+                    active_room_target = self.target_room_dp
+                room_needs_moisture = (
+                    self.room_dp is not None
+                    and active_room_target is not None
+                    and math.isfinite(self.room_dp)
+                    and math.isfinite(active_room_target)
+                    and self.room_dp < (active_room_target - 0.1)
+                )
+                duct_safe_for_min_fire = math.isfinite(eff_rh) and eff_rh < 76.0
+                min_fire_hold_allowed = (
+                    prev_voltage >= 3.5
+                    and self.boil_achieved
+                    and not self.stasis_active
+                    and self.recovery.state == "NORMAL"
+                    and getattr(self, "fsm_state", None) in ("ACTIVE_CRUISE", "ACTIVE_TURBO", "TURBO_PENDING")
+                    and room_needs_moisture
+                    and duct_safe_for_min_fire
+                )
+                if min_fire_hold_allowed and prev_voltage <= 3.5:
                     self.downward_rate_ticks = 0
+                    next_voltage = 3.5
+                else:
+                    self.downward_rate_ticks += 1
+                    if self.downward_rate_ticks >= self.DOWN_SLEW_TICKS:
+                        next_voltage = prev_voltage - 0.5
+                        if min_fire_hold_allowed and next_voltage < 3.5:
+                            next_voltage = 3.5
+                        self.downward_rate_ticks = 0
         else:
             self.upward_rate_ticks = 0
             self.downward_rate_ticks = 0

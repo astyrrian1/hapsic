@@ -598,6 +598,7 @@ def test_four_hour_coupled_erv_closed_loop_no_death_spiral(tmp_path, monkeypatch
 
     min_dp = _dp_from_w_gr(room_w)
     standby_ticks = 0
+    int_a_hour2 = None
     for tick in range(2880):  # 4 hours at 5s/tick
         sup_w = out_w + eta_l_true * (room_w - out_w)
         sup_rh = _rh_from_t_w(sup_t, sup_w)
@@ -622,6 +623,9 @@ def test_four_hour_coupled_erv_closed_loop_no_death_spiral(tmp_path, monkeypatch
         c.last_tick_ts = clock[0] - 5.0
         c.master_tick({})
 
+        if tick == 1440:
+            int_a_hour2 = c.integrator_a
+
         loss_lb_h = (vent_lb_h * (room_w - sup_w) + infil_lb_h * (room_w - out_w)) / 7000.0
         room_w = max(out_w, room_w + ((steam_lb_h - loss_lb_h) * dt_h * 7000.0) / air_mass_lb)
         min_dp = min(min_dp, _dp_from_w_gr(room_w))
@@ -634,8 +638,13 @@ def test_four_hour_coupled_erv_closed_loop_no_death_spiral(tmp_path, monkeypatch
     assert min_dp >= expected_floor, f"Room DP dried out to {min_dp:.2f}F (end={end_dp:.2f}F)"
     assert end_dp >= expected_floor, f"Room DP ended too low at {end_dp:.2f}F"
     if eta_l_true < 0.50:
-        # Anti-windup freeze must hold integrator_a frozen when anti-dryout lifts target above max_achievable_dp
-        assert c.integrator_a < 5.0, f"Unexpected integrator_a windup: {c.integrator_a:.2f}"
+        # Physical anti-windup must bound target_duct_dp and halt integrator_a drift once saturated
+        cap_78 = c.calc_psychrometrics(c.duct_ema_t, 78.0)[0]
+        assert c.target_duct_dp <= min(c.MAX_DUCT_DP, cap_78) + 0.5
+        assert int_a_hour2 is not None
+        assert abs(c.integrator_a - int_a_hour2) < 5.0, (
+            f"Runaway integrator_a drift after saturation: hour2={int_a_hour2:.2f} -> hour4={c.integrator_a:.2f}"
+        )
     assert c.target_duct_dp <= c.MAX_DUCT_DP
 
 
