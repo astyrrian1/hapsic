@@ -79,24 +79,62 @@ int main() {
   assert(c.steam_voltage_ == 0.0f);
   assert(c.anti_cycle_braked_);
 
-  // 5. Adaptive startup pulse screen
-  assert(std::abs(c.baseline_startup_pulse() - 4.0f) < 1e-4f);
+  // 5. Adaptive startup pulse screen (calibrated to 1.15x learned min-fire, physics reset, zero fixed clocks)
+  const float exp_base = 2.64f * 1.15f;
+  assert(std::abs(c.baseline_startup_pulse() - exp_base) < 1e-4f);
   c.supply_flow_ = 321.0f;
   c.supply_t_ = (61.7f - 32.0f) * 5.0f / 9.0f;
   c.supply_rh_ = 53.0f;
   c.supply_w_ = MagnusTetens::calculate(c.supply_t_, c.supply_rh_, c.P_ATM).mixing_ratio_g_kg;
   assert(!c.startup_plume_saturates());
-  for (float expected : {4.5f, 5.0f, 5.25f}) {
+  const float max_pulse = std::min(c.startup_pulse_hardware_cap(), exp_base + 1.00f);
+  for (float expected : {exp_base + 0.35f, exp_base + 0.70f, max_pulse}) {
     c.anti_cycle_braked_ = true;
     c.steam_voltage_ = 0.0f;
     c.update_anti_cycle_state(true);
     assert(std::abs(c.startup_pulse_lb_h_ - expected) < 1e-4f);
   }
+  c.supply_flow_ = 290.0f;
+  c.supply_t_ = (58.0f - 32.0f) * 5.0f / 9.0f;
+  c.supply_rh_ = 55.0f;
+  c.supply_w_ = MagnusTetens::calculate(c.supply_t_, c.supply_rh_, c.P_ATM).mixing_ratio_g_kg;
   assert(c.startup_plume_saturates());
+  // Warm-restart Tick 1 (duct_w_ == supply_w_) and refill freeze MUST NOT wipe adapted pulse!
   c.steam_voltage_ = 3.5f;
-  c.anti_cycle_run_ticks_ = 59;
+  c.boil_achieved_ = true;
+  c.stasis_active_ = false;
+  c.duct_rh_ = 55.0f;
+  c.raw_duct_rh_ = 55.0f;
+  c.duct_derivative_ = 0.0f;
+  c.duct_w_ = c.supply_w_;
   c.update_anti_cycle_state(true);
-  assert(std::abs(c.startup_pulse_lb_h_ - 5.0f) < 1e-4f);
+  assert(std::abs(c.startup_pulse_lb_h_ - max_pulse) < 1e-4f);
+
+  c.supply_flow_ = 355.0f;
+  c.supply_t_ = (66.0f - 32.0f) * 5.0f / 9.0f;
+  c.supply_rh_ = 35.0f;
+  c.supply_w_ = MagnusTetens::calculate(c.supply_t_, c.supply_rh_, c.P_ATM).mixing_ratio_g_kg;
+  c.duct_rh_ = 68.0f;
+  c.raw_duct_rh_ = 68.0f;
+  c.duct_w_ = MagnusTetens::calculate((68.0f - 32.0f) * 5.0f / 9.0f, 68.0f, c.P_ATM).mixing_ratio_g_kg;
+  c.refill_freeze_ticks_ = 10;
+  c.update_anti_cycle_state(true);
+  assert(std::abs(c.startup_pulse_lb_h_ - max_pulse) < 1e-4f);
+
+  c.refill_freeze_ticks_ = 0;
+  c.update_anti_cycle_state(true);
+  assert(std::abs(c.startup_pulse_lb_h_ - exp_base) < 1e-4f);
+
+  // Bin-0-only trained curve on 4.61 lb/h unit must NOT paralyze baseline or adaptation!
+  HapsicController b0;
+  b0.max_capacity_ = 4.61f * 0.453592f;
+  b0.boiler_curve_[0] = 2.88f;
+  b0.boiler_curve_counts_[0] = 100;
+  assert(std::abs(b0.baseline_startup_pulse() - (2.88f * 1.15f)) < 1e-4f);
+  b0.anti_cycle_braked_ = true;
+  b0.steam_voltage_ = 0.0f;
+  b0.update_anti_cycle_state(true);
+  assert(std::abs(b0.startup_pulse_lb_h_ - (2.88f * 1.15f + 0.35f)) < 1e-4f);
 
   // 6. Soft-start stasis ignition voltage: tight duct capped (< 6.5 V), wide-open duct stays 9.5 V
   HapsicController s;

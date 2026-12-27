@@ -3,6 +3,13 @@
 All notable changes to the HAPSIC Controller are documented here.
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## [v2.20.2] — 2026-12-27
+
+### Remove fixed brake-cooldown & startup-pulse decay clocks and calibrate startup plume to learned min-fire (Python + ESPHome parity)
+
+- **Physics-based brake guards replace 60-minute fixed cooldown clocks (`_run_fan_optimizer`, Python + C++):** Removes `fan_low_lockout_until_ticks`, `fan_medium_lockout_until_ticks`, and `fan_low_brake_lockout_ticks` (`720` ticks). `LOW_EARLY_BRAKE` and `MED_EARLY_BRAKE` now latch the failed `78%`-RH duct capacity (`fan_low_brake_cap_lb_h` / `fan_medium_brake_cap_lb_h`, reasons `LOW_BRAKE_GUARD` / `MED_BRAKE_GUARD`) and clear immediately on physics — either when duct capacity improves by `>= +0.30 lb/h` (warmer/drier supply air) or when confirmed settled steaming cruise (`boil_achieved`, `refill_freeze == 0`, `live_steam >= 0.75 * min_fire`, `effective_rh < 74%`, `|dDP/dt| < 0.5°F/min`, learned min-fire) proves `>= +0.50 lb/h` capacity headroom above min-fire (plus clean reset on `STANDBY`/`FAULT`/`DISABLED`).
+- **Calibrated startup plume baseline & zero fixed decay clocks (`baseline_startup_pulse`, `_update_anti_cycle_state`, Python + C++):** Replaces the hardcoded `4.0–4.6 lb/h` floor / `5.25 lb/h` cap and both the `180`-tick (`15 min`) and `60`-tick (`5 min`) pulse relaxation timers with a learned-curve baseline (`min(hw_cap, max(2.0, min_fire * 1.15))`, initialized at `0.0` so `max(baseline, startup_pulse_lb_h)` tracks real `3.5 V` output, e.g. `3.31 lb/h` for `2.88 lb/h` bin 0, bounded by physical hardware capacity so partial-bin learning never paralyzes adaptation). Early wet stops adapt upward by `+0.35 lb/h` up to `min(hw_cap, baseline + 1.0)` and reset cleanly to `baseline` on physics — either on confirmed settled steaming cruise or when the canister has cooled (`not boil_achieved` outside active recovery countdowns).
+
 ## [v2.20.1] — 2026-12-27
 
 ### Eliminate Loop A premature freeze, hold 3.5 V min-fire while dry, and fix cold-duct High ↔ Medium ping-pong & startup-screen deadlocks (Python + ESPHome parity)

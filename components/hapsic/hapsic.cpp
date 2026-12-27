@@ -261,7 +261,8 @@ void HapsicController::update() {
     upward_rate_ticks_ = 0;
     downward_rate_ticks_ = 0;
     startup_screen_blocked_ = false;
-    startup_screen_blocked_ticks_ = 0;
+    fan_low_brake_cap_lb_h_ = -1.0f;
+    fan_medium_brake_cap_lb_h_ = -1.0f;
     zero_volt_ticks_++;
     if (zero_volt_ticks_ >= 180) {
       boil_achieved_ = false;
@@ -308,7 +309,8 @@ void HapsicController::update() {
     upward_rate_ticks_ = 0;
     downward_rate_ticks_ = 0;
     startup_screen_blocked_ = false;
-    startup_screen_blocked_ticks_ = 0;
+    fan_low_brake_cap_lb_h_ = -1.0f;
+    fan_medium_brake_cap_lb_h_ = -1.0f;
     zero_volt_ticks_++;
     if (zero_volt_ticks_ >= 180 || fsm_state_ == FAULT || fsm_state_ == MAINTENANCE_LOCKOUT) {
       boil_achieved_ = false;
@@ -336,7 +338,8 @@ void HapsicController::update() {
     upward_rate_ticks_ = 0;
     downward_rate_ticks_ = 0;
     startup_screen_blocked_ = false;
-    startup_screen_blocked_ticks_ = 0;
+    fan_low_brake_cap_lb_h_ = -1.0f;
+    fan_medium_brake_cap_lb_h_ = -1.0f;
     zero_volt_ticks_++;
     if (zero_volt_ticks_ >= 180 || fsm_state_ == FAULT || fsm_state_ == MAINTENANCE_LOCKOUT) {
       boil_achieved_ = false;
@@ -791,6 +794,9 @@ void HapsicController::trigger_fault(const std::string &reason) {
   stasis_timer_sec_ = 0;
   upward_rate_ticks_ = 0;
   downward_rate_ticks_ = 0;
+  startup_screen_blocked_ = false;
+  fan_low_brake_cap_lb_h_ = -1.0f;
+  fan_medium_brake_cap_lb_h_ = -1.0f;
   boil_achieved_ = false;
   warm_boot_pending_ = false;
   reset_adaptive_leakage_window();
@@ -850,7 +856,8 @@ void HapsicController::reset_control_state() {
   turbo_wait_ticks_ = 0;
   purge_ticks_ = 0;
   startup_screen_blocked_ = false;
-  startup_screen_blocked_ticks_ = 0;
+  fan_low_brake_cap_lb_h_ = -1.0f;
+  fan_medium_brake_cap_lb_h_ = -1.0f;
   reset_refill_and_slope_state(true);
 }
 
@@ -1283,10 +1290,6 @@ void HapsicController::evaluate_fsm() {
         const int new_tick = static_cast<int>(tick_counter_);
         const int elapsed = std::max(0, old_tick - fan_optimizer_last_switch_ticks_);
         fan_optimizer_last_switch_ticks_ = new_tick - elapsed;
-        const int rem = fan_low_lockout_until_ticks_ - old_tick;
-        fan_low_lockout_until_ticks_ = (rem > 0) ? (new_tick + rem) : -1;
-        const int rem_med = fan_medium_lockout_until_ticks_ - old_tick;
-        fan_medium_lockout_until_ticks_ = (rem_med > 0) ? (new_tick + rem_med) : -1;
         const int rem_ign = fan_ignition_settle_until_ticks_ - old_tick;
         fan_ignition_settle_until_ticks_ = (rem_ign > 0) ? (new_tick + rem_ign) : -1;
       }
@@ -1438,11 +1441,52 @@ void HapsicController::execute_loop_a() {
 // LOOP B — TACTICIAN (every tick)
 // =============================================================================
 
-float HapsicController::baseline_startup_pulse() const {
-  if (boiler_curve_counts_[0] >= BOILER_CURVE_MIN_SAMPLES && boiler_curve_[0] > 0.0f) {
-    return std::min(4.6f, std::max(4.0f, boiler_curve_[0] * 1.4f));
+float HapsicController::startup_pulse_hardware_cap() const {
+  float best = 0.0f;
+  for (int i = 0; i < BOILER_CURVE_BINS; i++) {
+    if (boiler_curve_counts_[i] >= BOILER_CURVE_MIN_SAMPLES && boiler_curve_[i] > best) {
+      best = boiler_curve_[i];
+    }
   }
-  return 4.0f;
+  const float nameplate = max_capacity_ / 0.453592f;
+  const float eff_cap = (best > 0.0f) ? best : (nameplate * chi_ema_);
+  float hw_cap = 0.0f;
+  if (std::isfinite(eff_cap) && eff_cap > 0.0f)
+    hw_cap = std::max(hw_cap, eff_cap);
+  if (std::isfinite(nameplate) && nameplate > 0.0f)
+    hw_cap = std::max(hw_cap, nameplate);
+  return hw_cap;
+}
+
+float HapsicController::baseline_startup_pulse() const {
+  const float min_fire = get_min_fire_steam_rate();
+  const float hw_cap = startup_pulse_hardware_cap();
+  const float raw_base = std::max(2.0f, min_fire * 1.15f);
+  if (hw_cap > 0.0f) {
+    return std::min(hw_cap, raw_base);
+  }
+  return raw_base;
+}
+
+bool HapsicController::is_settled_steaming_cruise() const {
+  if (!boil_achieved_ || stasis_active_ || steam_voltage_ < SOLENOID_MIN || refill_freeze_ticks_ > 0 ||
+      refill_rebound_grace_ticks_ > 0 || duct_temp_fallback_active_) {
+    return false;
+  }
+  const float eff_rh = (std::isfinite(duct_rh_) && std::isfinite(raw_duct_rh_))
+                           ? std::max(duct_rh_, raw_duct_rh_)
+                           : (std::isfinite(raw_duct_rh_) ? raw_duct_rh_ : duct_rh_);
+  if (!std::isfinite(eff_rh) || eff_rh >= 74.0f || !std::isfinite(duct_derivative_) ||
+      std::abs(duct_derivative_) >= (0.5f / 1.8f)) {
+    return false;
+  }
+  if (!std::isfinite(duct_w_) || !std::isfinite(supply_w_) || !std::isfinite(supply_flow_) || supply_flow_ < 20.0f ||
+      duct_w_ <= supply_w_) {
+    return false;
+  }
+  const double live_lb_h =
+      (1.041 / 0.45359237) * static_cast<double>(supply_flow_) * static_cast<double>(duct_w_ - supply_w_) / 1000.0;
+  return live_lb_h >= 0.75 * static_cast<double>(get_min_fire_steam_rate());
 }
 
 bool HapsicController::startup_plume_saturates_at(float flow_m3h) const {
@@ -1634,6 +1678,8 @@ std::string HapsicController::evaluate_optimal_fan_speed(const std::string &curr
 void HapsicController::run_fan_optimizer() {
   if (!fan_optimizer_enabled_) {
     release_owned_high("DISABLED");
+    fan_low_brake_cap_lb_h_ = -1.0f;
+    fan_medium_brake_cap_lb_h_ = -1.0f;
     fan_optimizer_reason_ = "DISABLED";
     return;
   }
@@ -1703,11 +1749,31 @@ void HapsicController::run_fan_optimizer() {
     return false;
   };
 
+  // Condition-based brake guard release (no fixed cooldown clocks):
+  // clear when duct 78%-RH capacity gains >=0.30 lb/h OR settled steaming cruise (learned min-fire) proves >=0.50 lb/h.
+  const float min_fire = get_min_fire_steam_rate();
+  const bool min_fire_learned = (boiler_curve_counts_[0] >= BOILER_CURVE_MIN_SAMPLES) && (boiler_curve_[0] > 0.0f);
+  const bool settled_cruise = min_fire_learned && is_settled_steaming_cruise();
+  if (fan_low_brake_cap_lb_h_ >= 0.0f) {
+    if (fan_low_cap_lb_h_ >= fan_low_brake_cap_lb_h_ + 0.30f ||
+        (settled_cruise && fan_low_cap_lb_h_ >= min_fire + 0.50f &&
+         !live_min_fire_load_exceeds(fan_low_cap_lb_h_ - 0.30f))) {
+      fan_low_brake_cap_lb_h_ = -1.0f;
+    }
+  }
+  if (fan_medium_brake_cap_lb_h_ >= 0.0f) {
+    if (fan_medium_cap_lb_h_ >= fan_medium_brake_cap_lb_h_ + 0.30f ||
+        (settled_cruise && fan_medium_cap_lb_h_ >= min_fire + 0.50f &&
+         !live_min_fire_load_exceeds(fan_medium_cap_lb_h_ - 0.30f))) {
+      fan_medium_brake_cap_lb_h_ = -1.0f;
+    }
+  }
+
   auto low_block_reason = [&]() -> const char * {
     if (low_startup_blocked)
       return "HOLD_MED_FOR_START";
-    if (static_cast<int>(tick_counter_) < fan_low_lockout_until_ticks_)
-      return "LOW_BRAKE_COOLDOWN";
+    if (fan_low_brake_cap_lb_h_ >= 0.0f)
+      return "LOW_BRAKE_GUARD";
     if (stasis_active_ || static_cast<int>(tick_counter_) < fan_ignition_settle_until_ticks_)
       return "HOLD_MED_FOR_IGNITION";
     if (steam_voltage_ >= SOLENOID_MIN && std::isfinite(effective_rh) && effective_rh >= 78.0f)
@@ -1725,8 +1791,8 @@ void HapsicController::run_fan_optimizer() {
       return "HOLD_HIGH_RH";
     if (med_startup_blocked)
       return "HOLD_HIGH_FOR_START";
-    if (static_cast<int>(tick_counter_) < fan_medium_lockout_until_ticks_)
-      return "MED_BRAKE_COOLDOWN";
+    if (fan_medium_brake_cap_lb_h_ >= 0.0f)
+      return "MED_BRAKE_GUARD";
     if (live_min_fire_load_exceeds(fan_medium_cap_lb_h_))
       return "HOLD_HIGH_LIVE_LOAD";
     return nullptr;
@@ -1736,13 +1802,13 @@ void HapsicController::run_fan_optimizer() {
   if (low_braked) {
     choice = "Medium";
     fan_optimizer_recommended_ = "Medium";
-    fan_low_lockout_until_ticks_ = static_cast<int>(tick_counter_) + fan_low_brake_lockout_ticks_;
+    fan_low_brake_cap_lb_h_ = std::max(0.0f, fan_low_cap_lb_h_);
     fan_optimizer_reason_ = "LOW_EARLY_BRAKE";
     urgent = true;
   } else if (med_braked) {
     choice = "High";
     fan_optimizer_recommended_ = "High";
-    fan_medium_lockout_until_ticks_ = static_cast<int>(tick_counter_) + fan_low_brake_lockout_ticks_;
+    fan_medium_brake_cap_lb_h_ = std::max(0.0f, fan_medium_cap_lb_h_);
     fan_optimizer_reason_ = "MED_EARLY_BRAKE";
     urgent = true;
   } else if (current == "Low" && low_startup_blocked) {
@@ -1822,31 +1888,28 @@ void HapsicController::run_fan_optimizer() {
 
 void HapsicController::update_anti_cycle_state(bool was_firing) {
   const float baseline = baseline_startup_pulse();
+  const float hw_cap = startup_pulse_hardware_cap();
+  float max_pulse = baseline + 1.0f;
+  if (hw_cap > 0.0f) {
+    max_pulse = std::min(hw_cap, max_pulse);
+  }
   float pulse = std::max(baseline, startup_pulse_lb_h_);
   if (steam_voltage_ >= SOLENOID_MIN) {
     ever_fired_ = true;
-    startup_screen_blocked_ticks_ = 0;
     anti_cycle_run_ticks_++;
-    if (anti_cycle_run_ticks_ == 60) {
-      pulse = std::max(baseline, pulse - 0.25f);
+    if (is_settled_steaming_cruise()) {
+      pulse = baseline;
     }
   } else {
     if (was_firing) {
-      startup_screen_blocked_ticks_ = 0;
       const float raw_rh = std::isfinite(raw_duct_rh_) ? raw_duct_rh_ : duct_rh_;
       const bool early_wet_stop =
           anti_cycle_braked_ || (anti_cycle_run_ticks_ < 36 && std::isfinite(raw_rh) && raw_rh >= 80.0f);
       if (early_wet_stop) {
-        pulse = std::min(5.25f, pulse + 0.50f);
+        pulse = std::min(max_pulse, pulse + 0.35f);
       }
-    } else if (startup_screen_blocked_ && (recovery_.record.mode == RecoveryMode::NORMAL || recovery_.remaining <= 0)) {
-      startup_screen_blocked_ticks_++;
-      if (startup_screen_blocked_ticks_ >= 180) {
-        pulse = std::max(baseline, pulse - 0.25f);
-        startup_screen_blocked_ticks_ = 0;
-      }
-    } else {
-      startup_screen_blocked_ticks_ = 0;
+    } else if (!boil_achieved_ && (recovery_.record.mode == RecoveryMode::NORMAL || recovery_.remaining <= 0)) {
+      pulse = baseline;
     }
     anti_cycle_run_ticks_ = 0;
   }

@@ -139,25 +139,31 @@ def test_predictive_taper_early_brake_and_integrator_rebase(tmp_path):
 
 def test_adaptive_startup_pulse_screen_replaces_hardcoded_525(tmp_path):
     app = make_controller(tmp_path)
-    # Learned bin 0 = 2.64 -> baseline = max(4.0, 1.4*2.64=3.696) = 4.0 lb/h (NOT hardcoded 5.25!).
-    assert app.baseline_startup_pulse() == pytest.approx(4.0)
-    assert app.startup_pulse_lb_h == pytest.approx(4.0)
+    # Learned bin 0 = 2.64 -> baseline = 2.64 * 1.15 = 3.036 lb/h (calibrated to real min-fire, NOT 4.0/5.25!).
+    expected_base = 2.64 * 1.15
+    assert app.baseline_startup_pulse() == pytest.approx(expected_base)
+    assert app.startup_pulse_lb_h == pytest.approx(0.0)
 
-    # Real Dec 22 house condition (321 m3/h, 61.7F, 53% RH) where 5.25 lb/h falsely predicted 107% RH
-    # but actual duct peaked at 84.8%: baseline 4.0 lb/h MUST admit the restart!
+    # Real Dec 22 house condition (321 m3/h, 61.7F, 53% RH): calibrated baseline 3.036 lb/h admits restart!
     app.supply_flow = 321.0
     app.supply_t = 61.7
     app.supply_rh = 53.0
     _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
     assert app._startup_plume_saturates() is False
 
-    # Simulate 3 early-brake aborts -> pulse adapts upward: 4.0 -> 4.5 -> 5.0 -> 5.25 lb/h.
-    for expected in (4.5, 5.0, 5.25):
+    # Simulate 3 early-brake aborts -> pulse adapts upward +0.35 lb/h capped at min(hw_cap, baseline + 1.0).
+    hw_cap = app._startup_pulse_hardware_cap()
+    max_pulse = min(hw_cap, expected_base + 1.00)
+    for expected in (expected_base + 0.35, expected_base + 0.70, max_pulse):
         app.anti_cycle_braked = True
         app._update_anti_cycle_state(was_firing=True)
         assert app.startup_pulse_lb_h == pytest.approx(expected)
 
-    # At adapted 5.25 lb/h on wet 61.7F/53% RH inlet, restart is now screened out!
+    # On a colder/wetter duct (58.0F/55% RH at 290 m3/h), adapted max_pulse screens out hot restart!
+    app.supply_flow = 290.0
+    app.supply_t = 58.0
+    app.supply_rh = 55.0
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
     assert app._startup_plume_saturates() is True
     app.ever_fired = True
     app.boil_achieved = True
@@ -168,11 +174,51 @@ def test_adaptive_startup_pulse_screen_replaces_hardcoded_525(tmp_path):
     app.execute_loop_b()
     assert app.steam_voltage == 0.0
 
-    # After 60 consecutive firing ticks (300s clean run), pulse relaxes -0.25 lb/h toward baseline.
+    # Warm-restart Tick 1 (duct_w == supply_w, no steam arrived yet) MUST NOT wipe adapted startup_pulse_lb_h!
     app.steam_voltage = 3.5
-    app.anti_cycle_run_ticks = 59
+    app.boil_achieved = True
+    app.stasis_active = False
+    app.duct_rh = 55.0
+    app.raw_duct_rh = 55.0
+    app.duct_derivative = 0.0
+    app.duct_w = app.supply_w
     app._update_anti_cycle_state(was_firing=True)
-    assert app.startup_pulse_lb_h == pytest.approx(5.0)
+    assert app.startup_pulse_lb_h == pytest.approx(max_pulse)
+
+    # Active refill freeze MUST NOT wipe adapted startup_pulse_lb_h!
+    app.supply_flow = 355.0
+    app.supply_t = 66.0
+    app.supply_rh = 35.0
+    _, app.supply_w = app.calc_psychrometrics(66.0, 35.0)
+    app.duct_rh = 68.0
+    app.raw_duct_rh = 68.0
+    _, app.duct_w = app.calc_psychrometrics(68.0, 68.0)
+    app.refill_freeze_ticks = 10
+    app._update_anti_cycle_state(was_firing=True)
+    assert app.startup_pulse_lb_h == pytest.approx(max_pulse)
+
+    # Once real steaming cruise settles (>=0.75*min_fire in duct, <74% RH, refill clear), relaxes to baseline!
+    app.refill_freeze_ticks = 0
+    app._update_anti_cycle_state(was_firing=True)
+    assert app.startup_pulse_lb_h == pytest.approx(expected_base)
+
+    # BLOCKING-2 regression: bin-0-only trained curve [2.88, 0, 0, 0] on 4.61 lb/h unit must NOT paralyze adaptation!
+    app_b0 = make_controller(tmp_path / "bin0_only")
+    app_b0.MAX_CAPACITY = 4.61
+    app_b0.boiler_curve = [2.88, 0.0, 0.0, 0.0]
+    app_b0.boiler_curve_counts = [100, 0, 0, 0]
+    assert app_b0.baseline_startup_pulse() == pytest.approx(2.88 * 1.15)
+    app_b0.anti_cycle_braked = True
+    app_b0.steam_voltage = 0.0
+    app_b0._update_anti_cycle_state(was_firing=True)
+    assert app_b0.startup_pulse_lb_h == pytest.approx(2.88 * 1.15 + 0.35)
+
+    # Low-capacity unit (<2.0 lb/h) stays bounded by physical hardware capacity.
+    app_lo = make_controller(tmp_path / "low_cap")
+    app_lo.MAX_CAPACITY = 1.5
+    app_lo.boiler_curve = [0.0, 0.0, 0.0, 0.0]
+    app_lo.boiler_curve_counts = [0, 0, 0, 0]
+    assert app_lo.baseline_startup_pulse() == pytest.approx(1.5)
 
 
 def test_soft_start_ignition_caps_tight_duct_and_keeps_9_5_on_open_duct(tmp_path):

@@ -477,6 +477,9 @@ def test_item6_wind_denom_gwf_guard_pinned_wind_telemetry_and_warm_boot_latch(mo
             "sensor.hapsic_supply_flow": "290.0",
             "sensor.hapsic_extract_flow": "290.0",
             "sensor.zehnder_comfoair_q_a4cb9c_fan_level": "Low",
+            "input_text.hapsic_boiler_curve": (
+                '{"v":2,"curve":[2.88,3.42,4.45,4.66],"counts":[1000,1000,1000,1000]}'
+            ),
         },
     )
     clock["wall"] += 5.0

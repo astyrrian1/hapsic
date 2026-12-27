@@ -87,7 +87,7 @@ int main() {
   assert(actuated == "Medium");
   assert(c.fan_optimizer_reason_ == "LOW_MIN_FIRE_RESCUE");
 
-  // Case 6: 60-min LOW_BRAKE_COOLDOWN after LOW_EARLY_BRAKE blocks warm/dry retry at 20 min
+  // Case 6: Physics-based LOW_BRAKE_GUARD holds on unchanged air (no fixed clock!), clears on +0.30 lb/h gain
   actuated.clear();
   c.boiler_curve_[0] = 2.64f;
   c.supply_t_ = (66.0f - 32.0f) * 5.0f / 9.0f;
@@ -96,23 +96,29 @@ int main() {
   c.supply_w_ = MagnusTetens::calculate(c.supply_t_, c.supply_rh_, c.P_ATM).mixing_ratio_g_kg;
   c.supply_flow_ = 290.0f;
   c.extract_flow_ = 290.0f;
+  c.steam_voltage_ = 0.0f;
+  c.boil_achieved_ = false;
   c.anti_cycle_braked_ = true;
   c.tick_counter_ = 200;
   c.run_fan_optimizer();
   assert(actuated == "Medium");
   assert(c.fan_optimizer_reason_ == "LOW_EARLY_BRAKE");
+  assert(c.fan_low_brake_cap_lb_h_ > 0.0f);
   actuated.clear();
   c.anti_cycle_braked_ = false;
   c.supply_flow_ = 355.0f;
   c.extract_flow_ = 355.0f;
   c.duct_rh_ = 65.0f;
-  c.tick_counter_ = 440;  // 20 min later (< 60 min cooldown)
+  c.tick_counter_ = 1800;  // 2 hours later on unchanged air -> still held (no blind timer!)
   c.run_fan_optimizer();
   assert(actuated.empty());
-  assert(c.fan_optimizer_reason_ == "LOW_BRAKE_COOLDOWN");
-  c.tick_counter_ = 920;  // 60 min later -> allowed
+  assert(c.fan_optimizer_reason_ == "LOW_BRAKE_GUARD");
+  c.supply_t_ = (69.0f - 32.0f) * 5.0f / 9.0f;
+  c.ema_duct_temp_ = (71.0f - 32.0f) * 5.0f / 9.0f;
+  c.supply_w_ = MagnusTetens::calculate(c.supply_t_, c.supply_rh_, c.P_ATM).mixing_ratio_g_kg;
   c.run_fan_optimizer();
   assert(actuated == "Low");
+  assert(c.fan_low_brake_cap_lb_h_ < 0.0f);
 
   // Case 7: HOLD_MED_LIVE_LOAD blocks downshift during 3.5V live refill surge
   actuated.clear();
@@ -267,7 +273,8 @@ int main() {
   c.ema_duct_temp_ = (68.0f - 32.0f) / 1.8f;
   c.duct_rh_ = 60.0f;
   c.raw_duct_rh_ = 60.0f;
-  c.fan_low_lockout_until_ticks_ = -1;
+  c.fan_low_brake_cap_lb_h_ = -1.0f;
+  c.fan_medium_brake_cap_lb_h_ = -1.0f;
   c.fan_optimizer_last_switch_ticks_ = 0;
   c.tick_counter_ = 2000;
   c.stasis_active_ = true;
@@ -309,7 +316,7 @@ int main() {
   c.run_fan_optimizer();
   assert(actuated == "Medium");
 
-  // Case 17: Dec 27 cold-duct MED_MIN_FIRE_CHOKED, MED_MIN_FIRE_RESCUE, and MED_BRAKE_COOLDOWN parity
+  // Case 17: Dec 27 cold-duct MED_MIN_FIRE_CHOKED, MED_MIN_FIRE_RESCUE, and MED_BRAKE_GUARD parity
   actuated.clear();
   c.room_w_ = MagnusTetens::calculate((70.0f - 32.0f) * 5.0f / 9.0f, 46.0f, c.P_ATM).mixing_ratio_g_kg;
   c.outdoor_w_ = MagnusTetens::calculate((32.0f - 32.0f) * 5.0f / 9.0f, 60.0f, c.P_ATM).mixing_ratio_g_kg;
@@ -344,7 +351,7 @@ int main() {
   assert(actuated == "High");
   assert(c.fan_optimizer_reason_ == "MED_MIN_FIRE_RESCUE");
 
-  // Case 18: MED_EARLY_BRAKE sets 60-min fan_medium_lockout_until_ticks_ -> holds High on warm air
+  // Case 18: Physics-based MED_BRAKE_GUARD latches failed capacity, holds on unchanged air, clears on +0.30 lb/h gain
   actuated.clear();
   c.fan_optimizer_owned_high_ = false;
   c.supply_flow_ = 355.0f;
@@ -353,39 +360,87 @@ int main() {
   c.supply_rh_ = 35.0f;
   c.supply_w_ = MagnusTetens::calculate(c.supply_t_, c.supply_rh_, c.P_ATM).mixing_ratio_g_kg;
   c.ema_duct_temp_ = (68.0f - 32.0f) / 1.8f;
+  c.steam_voltage_ = 0.0f;
+  c.boil_achieved_ = false;
   c.anti_cycle_braked_ = true;
   c.tick_counter_ = 3200;
   c.run_fan_optimizer();
   assert(actuated == "High");
-  assert(c.fan_medium_lockout_until_ticks_ == 3920);
+  assert(c.fan_medium_brake_cap_lb_h_ > 0.0f);
 
   actuated.clear();
   c.anti_cycle_braked_ = false;
   c.supply_flow_ = 547.0f;
   c.extract_flow_ = 547.0f;
-  c.steam_voltage_ = 5.0f;
   c.duct_rh_ = 65.0f;
   c.raw_duct_rh_ = 65.0f;
-  c.tick_counter_ = 3400;
+  c.tick_counter_ = 4800;  // 2 hours later on unchanged air -> still held by MED_BRAKE_GUARD
   c.run_fan_optimizer();
   assert(actuated.empty());
-  assert(c.fan_optimizer_reason_ == "MED_BRAKE_COOLDOWN");
+  assert(c.fan_optimizer_reason_ == "MED_BRAKE_GUARD");
 
-  // Case 19: Dec 27 04:21-06:45 MED_STARTUP_BLOCKED escalation, HOLD_HIGH_FOR_START, and 15-min pulse decay
+  // Air warms (+4F at constant dew point -> >= +0.30 lb/h gain) -> clears immediately
+  c.supply_t_ = (70.0f - 32.0f) / 1.8f;
+  c.supply_rh_ = 30.0f;
+  c.supply_w_ = MagnusTetens::calculate(c.supply_t_, c.supply_rh_, c.P_ATM).mixing_ratio_g_kg;
+  c.ema_duct_temp_ = (72.0f - 32.0f) / 1.8f;
+  c.run_fan_optimizer();
+  assert(actuated == "Low");
+  assert(c.fan_medium_brake_cap_lb_h_ < 0.0f);
+
+  // Warm-restart Tick 1 (duct_w == supply_w) and refill_freeze must NOT clear MED_BRAKE_GUARD;
+  // confirmed settled steaming cruise DOES clear MED_BRAKE_GUARD!
   actuated.clear();
-  c.fan_medium_lockout_until_ticks_ = -1;
+  c.fan_optimizer_owned_high_ = true;
+  c.supply_flow_ = 547.0f;
+  c.extract_flow_ = 547.0f;
+  c.supply_t_ = (66.0f - 32.0f) / 1.8f;
+  c.supply_rh_ = 35.0f;
+  c.supply_w_ = MagnusTetens::calculate(c.supply_t_, c.supply_rh_, c.P_ATM).mixing_ratio_g_kg;
+  c.ema_duct_temp_ = (68.0f - 32.0f) / 1.8f;
+  c.evaluate_optimal_fan_speed("High");
+  c.fan_medium_brake_cap_lb_h_ = c.fan_medium_cap_lb_h_;
+  c.boil_achieved_ = true;
+  c.stasis_active_ = false;
+  c.steam_voltage_ = 3.5f;
+  c.duct_rh_ = 50.0f;
+  c.raw_duct_rh_ = 50.0f;
+  c.duct_derivative_ = 0.0f;
+  c.duct_w_ = c.supply_w_;
+  c.tick_counter_ = 5050;
+  c.run_fan_optimizer();
+  assert(actuated.empty());
+  assert(c.fan_optimizer_reason_ == "MED_BRAKE_GUARD");
+
+  c.duct_rh_ = 68.0f;
+  c.raw_duct_rh_ = 68.0f;
+  c.duct_w_ = MagnusTetens::calculate((68.0f - 32.0f) / 1.8f, 68.0f, c.P_ATM).mixing_ratio_g_kg;
+  c.refill_freeze_ticks_ = 5;
+  c.run_fan_optimizer();
+  assert(actuated.empty());
+  assert(c.fan_optimizer_reason_ == "MED_BRAKE_GUARD");
+
+  c.refill_freeze_ticks_ = 0;
+  c.steam_voltage_ = 5.0f;
+  c.run_fan_optimizer();
+  assert(actuated == "Low");
+  assert(c.fan_medium_brake_cap_lb_h_ < 0.0f);
+
+  // Case 19: Dec 27 04:21-06:45 MED_STARTUP_BLOCKED escalation, HOLD_HIGH_FOR_START, and cold-canister pulse reset
+  actuated.clear();
+  c.fan_medium_brake_cap_lb_h_ = -1.0f;
   c.fan_optimizer_owned_high_ = false;
   c.supply_flow_ = 355.0f;
   c.extract_flow_ = 355.0f;
   c.supply_t_ = (58.3f - 32.0f) / 1.8f;
-  c.supply_rh_ = 50.0f;
+  c.supply_rh_ = 55.0f;
   c.supply_w_ = MagnusTetens::calculate(c.supply_t_, c.supply_rh_, c.P_ATM).mixing_ratio_g_kg;
-  c.ema_duct_temp_ = (62.0f - 32.0f) / 1.8f;
+  c.ema_duct_temp_ = (65.0f - 32.0f) / 1.8f;
   c.steam_voltage_ = 0.0f;
-  c.startup_pulse_lb_h_ = 5.25f;
+  c.startup_pulse_lb_h_ = 4.31f;
   c.startup_screen_blocked_ = true;
-  c.fan_optimizer_last_switch_ticks_ = 3395;
-  c.tick_counter_ = 3400;
+  c.fan_optimizer_last_switch_ticks_ = 5295;
+  c.tick_counter_ = 5300;
   c.run_fan_optimizer();
   assert(actuated == "High");
   assert(c.fan_optimizer_reason_ == "MED_STARTUP_BLOCKED");
@@ -394,30 +449,28 @@ int main() {
   c.supply_flow_ = 547.0f;
   c.extract_flow_ = 547.0f;
   c.startup_screen_blocked_ = false;
-  c.tick_counter_ = 3650;
+  c.tick_counter_ = 5550;
   c.run_fan_optimizer();
   assert(actuated.empty());
   assert(c.fan_optimizer_reason_ == "HOLD_HIGH_FOR_START");
 
-  c.startup_screen_blocked_ = true;
-  c.startup_screen_blocked_ticks_ = 0;
-  for (int i = 0; i < 179; ++i) {
-    c.update_anti_cycle_state(false);
-  }
-  assert(std::abs(c.startup_pulse_lb_h_ - 5.25f) < 1e-4f);
+  // While hot (boil_achieved_ == true), adapted pulse holds; active RETRY_BACKOFF also holds;
+  // once cold outside active recovery countdown -> resets immediately to calibrated baseline (2.88 * 1.15).
+  c.boil_achieved_ = true;
   c.update_anti_cycle_state(false);
-  assert(std::abs(c.startup_pulse_lb_h_ - 5.00f) < 1e-4f);
-  assert(c.startup_screen_blocked_ticks_ == 0);
+  assert(std::abs(c.startup_pulse_lb_h_ - 4.31f) < 1e-4f);
 
-  // Case 20: Active RETRY_BACKOFF (remaining > 0) must NOT decay startup_pulse_lb_h_; baseline floor respected
+  // Case 20: Active RETRY_BACKOFF (remaining > 0) must NOT reset startup_pulse_lb_h_
+  c.boil_achieved_ = false;
   c.recovery_.record.mode = RecoveryMode::RETRY_BACKOFF;
   c.recovery_.remaining = 600.0;
-  c.startup_screen_blocked_ = true;
-  for (int i = 0; i < 200; ++i) {
-    c.update_anti_cycle_state(false);
-  }
-  assert(std::abs(c.startup_pulse_lb_h_ - 5.00f) < 1e-4f);
-  assert(c.startup_screen_blocked_ticks_ == 0);
+  c.update_anti_cycle_state(false);
+  assert(std::abs(c.startup_pulse_lb_h_ - 4.31f) < 1e-4f);
+
+  c.recovery_.record.mode = RecoveryMode::NORMAL;
+  c.recovery_.remaining = 0.0;
+  c.update_anti_cycle_state(false);
+  assert(std::abs(c.startup_pulse_lb_h_ - (2.88f * 1.15f)) < 1e-4f);
 
   // Case 21: Extreme cold/moist air (52F/70% RH) where High also chokes -> NO futile Medium -> High escalation
   actuated.clear();
@@ -433,7 +486,7 @@ int main() {
   c.steam_voltage_ = 0.0f;
   c.startup_pulse_lb_h_ = 4.5f;
   c.startup_screen_blocked_ = true;
-  c.tick_counter_ = 4000;
+  c.tick_counter_ = 5800;
   c.run_fan_optimizer();
   assert(actuated.empty());
 
@@ -451,7 +504,7 @@ int main() {
   c.duct_rh_ = 75.0f;
   c.raw_duct_rh_ = 75.0f;
   c.duct_w_ = MagnusTetens::calculate((64.0f - 32.0f) / 1.8f, 75.0f, c.P_ATM).mixing_ratio_g_kg;
-  c.tick_counter_ = 4500;
+  c.tick_counter_ = 6100;
   c.run_fan_optimizer();
   assert(actuated.empty());
   assert(c.fan_optimizer_reason_ == "HOLD_HIGH_LIVE_LOAD");
@@ -460,12 +513,22 @@ int main() {
   c.run_fan_optimizer();
   assert(actuated == "Medium");
 
-  // Case 23: reset_control_state clears both startup_screen_blocked_ and startup_screen_blocked_ticks_
+  // Case 23: reset_control_state & trigger_fault clear startup_screen_blocked_ and brake guards
   c.startup_screen_blocked_ = true;
-  c.startup_screen_blocked_ticks_ = 77;
+  c.fan_low_brake_cap_lb_h_ = 3.2f;
+  c.fan_medium_brake_cap_lb_h_ = 2.8f;
   c.reset_control_state();
   assert(!c.startup_screen_blocked_);
-  assert(c.startup_screen_blocked_ticks_ == 0);
+  assert(c.fan_low_brake_cap_lb_h_ < 0.0f);
+  assert(c.fan_medium_brake_cap_lb_h_ < 0.0f);
+
+  c.startup_screen_blocked_ = true;
+  c.fan_low_brake_cap_lb_h_ = 3.2f;
+  c.fan_medium_brake_cap_lb_h_ = 2.8f;
+  c.trigger_fault("Sensor Fault");
+  assert(!c.startup_screen_blocked_);
+  assert(c.fan_low_brake_cap_lb_h_ < 0.0f);
+  assert(c.fan_medium_brake_cap_lb_h_ < 0.0f);
 
   std::cout << "FAN_OPTIMIZER_PARITY_OK\n";
   return 0;

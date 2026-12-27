@@ -2372,9 +2372,8 @@ class HapsicController(hass.Hass):
         self.refill_rebound_grace_ticks = 0
         self.anti_cycle_run_ticks = 0
         self.anti_cycle_braked = False
-        self.startup_pulse_lb_h = 4.0
+        self.startup_pulse_lb_h = 0.0
         self.startup_screen_blocked = False
-        self.startup_screen_blocked_ticks = 0
         self._curve_last_bin = -1
         self._curve_bin_dwell_sec = 0.0
         self._curve_settle_required_sec = 0.0
@@ -2389,10 +2388,9 @@ class HapsicController(hass.Hass):
         self.fan_high_enabled = bool(cfg.get("fan_high_enabled", True))
         self.fan_optimizer_margin_lb_h = float(cfg.get("fan_optimizer_margin_lb_h", 0.15))
         self.fan_optimizer_dwell_ticks = int(cfg.get("fan_optimizer_dwell_ticks", 180))  # 15 min @ 5s
-        self.fan_low_brake_lockout_ticks = int(cfg.get("fan_low_brake_lockout_ticks", 720))  # 60 min @ 5s
         self.fan_optimizer_last_switch_ticks = -self.fan_optimizer_dwell_ticks
-        self.fan_low_lockout_until_ticks = -1
-        self.fan_medium_lockout_until_ticks = -1
+        self.fan_low_brake_cap_lb_h = -1.0
+        self.fan_medium_brake_cap_lb_h = -1.0
         self.fan_ignition_settle_until_ticks = -1
         self.fan_optimizer_recommended = "Medium"
         self.fan_net_low_lb_h = 0.0
@@ -3336,7 +3334,8 @@ class HapsicController(hass.Hass):
             self.upward_rate_ticks = 0
             self.downward_rate_ticks = 0
             self.startup_screen_blocked = False
-            self.startup_screen_blocked_ticks = 0
+            self.fan_low_brake_cap_lb_h = -1.0
+            self.fan_medium_brake_cap_lb_h = -1.0
             if self.fsm_state == "FAULT" or self.zero_volt_ticks >= 180:
                 self.boil_achieved = False
                 self._warm_boot_pending = False
@@ -3547,7 +3546,8 @@ class HapsicController(hass.Hass):
                 self.integrator_a = 0.0
                 self.integrator_b = 0.0
                 self.startup_screen_blocked = False
-                self.startup_screen_blocked_ticks = 0
+                self.fan_low_brake_cap_lb_h = -1.0
+                self.fan_medium_brake_cap_lb_h = -1.0
                 self.call_service("switch/turn_off", entity_id="switch.zehnder_comfoair_q_a4cb9c_auto_ventilation")
                 self.call_service(
                     "select/select_option",
@@ -3559,14 +3559,6 @@ class HapsicController(hass.Hass):
                 if hasattr(self, "fan_optimizer_last_switch_ticks"):
                     elapsed = max(0, old_tick - self.fan_optimizer_last_switch_ticks)
                     self.fan_optimizer_last_switch_ticks = self.tick_counter - elapsed
-                if hasattr(self, "fan_low_lockout_until_ticks"):
-                    remaining = self.fan_low_lockout_until_ticks - old_tick
-                    self.fan_low_lockout_until_ticks = (self.tick_counter + remaining) if remaining > 0 else -1
-                if hasattr(self, "fan_medium_lockout_until_ticks"):
-                    remaining_med = self.fan_medium_lockout_until_ticks - old_tick
-                    self.fan_medium_lockout_until_ticks = (
-                        (self.tick_counter + remaining_med) if remaining_med > 0 else -1
-                    )
                 if hasattr(self, "fan_ignition_settle_until_ticks"):
                     remaining_ign = self.fan_ignition_settle_until_ticks - old_tick
                     self.fan_ignition_settle_until_ticks = (
@@ -3663,7 +3655,8 @@ class HapsicController(hass.Hass):
         self.upward_rate_ticks = 0
         self.downward_rate_ticks = 0
         self.startup_screen_blocked = False
-        self.startup_screen_blocked_ticks = 0
+        self.fan_low_brake_cap_lb_h = -1.0
+        self.fan_medium_brake_cap_lb_h = -1.0
         self.request_output_off()
         self._reset_observed_duty_factor()
         self._reset_refill_and_slope_state(clear_curve_recover=True)
@@ -3729,14 +3722,56 @@ class HapsicController(hass.Hass):
 
         self.target_duct_dp = max(min_clamp, min(max_clamp, output_dp))
 
+    def _startup_pulse_hardware_cap(self):
+        """Physical hardware ceiling (lb/h) for startup plume bounds even when only lower curve bins are trained."""
+        eff_cap = self.get_effective_max_capacity()
+        nameplate = float(getattr(self, "MAX_CAPACITY", 0.0))
+        caps = [v for v in (eff_cap, nameplate) if math.isfinite(v) and v > 0.0]
+        return max(caps) if caps else 0.0
+
     def baseline_startup_pulse(self):
-        """Calibrated 3.5 V startup plume baseline (lb/h) anchored to learned bin 0."""
-        counts = getattr(self, "boiler_curve_counts", None)
-        curve = getattr(self, "boiler_curve", None)
-        min_samples = getattr(self, "BOILER_CURVE_MIN_SAMPLES", 50)
-        if counts and curve and counts[0] >= min_samples and curve[0] > 0:
-            return min(4.6, max(4.0, curve[0] * 1.4))
-        return 4.0
+        """Calibrated 3.5 V startup plume baseline (lb/h) anchored to learned min-fire output."""
+        min_fire = self.get_min_fire_steam_rate()
+        hw_cap = self._startup_pulse_hardware_cap()
+        raw_base = max(2.0, min_fire * 1.15)
+        if hw_cap > 0.0:
+            return min(hw_cap, raw_base)
+        return raw_base
+
+    def _is_settled_steaming_cruise(self):
+        """Return True only when active, un-depressed steaming is physically confirmed in the duct."""
+        if (
+            not getattr(self, "boil_achieved", False)
+            or getattr(self, "stasis_active", False)
+            or self.steam_voltage < 3.5
+            or getattr(self, "refill_freeze_ticks", 0) > 0
+            or getattr(self, "refill_rebound_grace_ticks", 0) > 0
+            or bool(getattr(self, "duct_temp_fallback_active", False))
+        ):
+            return False
+        duct_rh = getattr(self, "duct_rh", math.nan)
+        raw_rh = getattr(self, "raw_duct_rh", math.nan)
+        eff_rh = (
+            max(duct_rh, raw_rh)
+            if (math.isfinite(duct_rh) and math.isfinite(raw_rh))
+            else (raw_rh if math.isfinite(raw_rh) else duct_rh)
+        )
+        duct_deriv = getattr(self, "duct_derivative", math.nan)
+        if not (math.isfinite(eff_rh) and eff_rh < 74.0 and math.isfinite(duct_deriv) and abs(duct_deriv) < 0.5):
+            return False
+        duct_w = getattr(self, "duct_w", math.nan)
+        supply_w = getattr(self, "supply_w", math.nan)
+        flow = getattr(self, "supply_flow", math.nan)
+        if not (
+            math.isfinite(duct_w)
+            and math.isfinite(supply_w)
+            and math.isfinite(flow)
+            and flow >= 20.0
+            and duct_w > supply_w
+        ):
+            return False
+        live_lb_h = (1.041 / 0.45359237) * flow * (duct_w - supply_w) / 7000.0
+        return live_lb_h >= 0.75 * self.get_min_fire_steam_rate()
 
     def _startup_plume_saturates_at(self, flow_m3h):
         """Return True if an unheated startup plume at flow_m3h would reach >=100% RH."""
@@ -3744,7 +3779,7 @@ class HapsicController(hass.Hass):
         supply_w = getattr(self, "supply_w", math.nan)
         if not (math.isfinite(flow_m3h) and flow_m3h >= 20.0 and math.isfinite(supply_t) and math.isfinite(supply_w)):
             return False
-        pulse = max(self.baseline_startup_pulse(), getattr(self, "startup_pulse_lb_h", 4.0))
+        pulse = max(self.baseline_startup_pulse(), getattr(self, "startup_pulse_lb_h", 0.0))
         temp_c = (supply_t - 32.0) * 5.0 / 9.0 - 0.25
         sat_vp = self.get_saturation_vapor_pressure(temp_c)
         if sat_vp <= 0:
@@ -3985,6 +4020,8 @@ class HapsicController(hass.Hass):
         """Actuate Low <-> Medium <-> High during ACTIVE_CRUISE with year-round clean handback."""
         if not getattr(self, "fan_optimizer_enabled", False):
             self._release_owned_high("DISABLED")
+            self.fan_low_brake_cap_lb_h = -1.0
+            self.fan_medium_brake_cap_lb_h = -1.0
             self.fan_optimizer_reason = "DISABLED"
             return
         if self.fsm_state in ("HYGIENIC_PURGE", "TURBO_PENDING", "ACTIVE_TURBO"):
@@ -4072,11 +4109,41 @@ class HapsicController(hass.Hass):
                 return live_lb_h > cap_lb_h
             return False
 
+        # Condition-based brake guard release (no fixed cooldown clocks):
+        # clear a latched brake guard as soon as duct 78%-RH capacity gains >=0.30 lb/h
+        # OR settled steaming cruise (with learned min-fire) proves >=0.50 lb/h headroom.
+        min_fire = self.get_min_fire_steam_rate()
+        min_fire_learned = bool(
+            getattr(self, "boiler_curve_counts", None)
+            and self.boiler_curve_counts[0] >= getattr(self, "BOILER_CURVE_MIN_SAMPLES", 50)
+            and getattr(self, "boiler_curve", None)
+            and self.boiler_curve[0] > 0
+        )
+        settled_cruise = min_fire_learned and self._is_settled_steaming_cruise()
+        low_brake_cap = getattr(self, "fan_low_brake_cap_lb_h", -1.0)
+        if low_brake_cap >= 0.0:
+            cap_lo = getattr(self, "fan_low_cap_lb_h", 0.0)
+            if cap_lo >= low_brake_cap + 0.30 or (
+                settled_cruise
+                and cap_lo >= min_fire + 0.50
+                and not _live_min_fire_load_exceeds(cap_lo - 0.30)
+            ):
+                self.fan_low_brake_cap_lb_h = -1.0
+        med_brake_cap = getattr(self, "fan_medium_brake_cap_lb_h", -1.0)
+        if med_brake_cap >= 0.0:
+            cap_med = getattr(self, "fan_medium_cap_lb_h", 0.0)
+            if cap_med >= med_brake_cap + 0.30 or (
+                settled_cruise
+                and cap_med >= min_fire + 0.50
+                and not _live_min_fire_load_exceeds(cap_med - 0.30)
+            ):
+                self.fan_medium_brake_cap_lb_h = -1.0
+
         def low_block_reason():
             if low_startup_blocked:
                 return "HOLD_MED_FOR_START"
-            if self.tick_counter < getattr(self, "fan_low_lockout_until_ticks", -1):
-                return "LOW_BRAKE_COOLDOWN"
+            if getattr(self, "fan_low_brake_cap_lb_h", -1.0) >= 0.0:
+                return "LOW_BRAKE_GUARD"
             if getattr(self, "stasis_active", False) or self.tick_counter < getattr(
                 self, "fan_ignition_settle_until_ticks", -1
             ):
@@ -4098,8 +4165,8 @@ class HapsicController(hass.Hass):
                 return "HOLD_HIGH_RH"
             if med_startup_blocked:
                 return "HOLD_HIGH_FOR_START"
-            if self.tick_counter < getattr(self, "fan_medium_lockout_until_ticks", -1):
-                return "MED_BRAKE_COOLDOWN"
+            if getattr(self, "fan_medium_brake_cap_lb_h", -1.0) >= 0.0:
+                return "MED_BRAKE_GUARD"
             if _live_min_fire_load_exceeds(getattr(self, "fan_medium_cap_lb_h", 0.0)):
                 return "HOLD_HIGH_LIVE_LOAD"
             return None
@@ -4108,16 +4175,12 @@ class HapsicController(hass.Hass):
         if low_braked:
             choice = "Medium"
             self.fan_optimizer_recommended = "Medium"
-            self.fan_low_lockout_until_ticks = self.tick_counter + getattr(
-                self, "fan_low_brake_lockout_ticks", 720
-            )
+            self.fan_low_brake_cap_lb_h = max(0.0, getattr(self, "fan_low_cap_lb_h", 0.0))
             urgent_reason = "LOW_EARLY_BRAKE"
         elif med_braked:
             choice = "High"
             self.fan_optimizer_recommended = "High"
-            self.fan_medium_lockout_until_ticks = self.tick_counter + getattr(
-                self, "fan_low_brake_lockout_ticks", 720
-            )
+            self.fan_medium_brake_cap_lb_h = max(0.0, getattr(self, "fan_medium_cap_lb_h", 0.0))
             urgent_reason = "MED_EARLY_BRAKE"
         elif speed == "Low" and low_startup_blocked:
             choice = "Medium"
@@ -4217,39 +4280,36 @@ class HapsicController(hass.Hass):
         )
 
     def _update_anti_cycle_state(self, was_firing):
-        """Adapt startup plume estimate from observed early-brake/wet stops vs clean sustained runs."""
+        """Adapt startup plume estimate from observed early-brake/wet stops vs settled/cold physics."""
         baseline = self.baseline_startup_pulse()
-        pulse = max(baseline, getattr(self, "startup_pulse_lb_h", baseline))
+        hw_cap = self._startup_pulse_hardware_cap()
+        max_pulse = baseline + 1.0
+        if hw_cap > 0.0:
+            max_pulse = min(hw_cap, max_pulse)
+        pulse = max(baseline, getattr(self, "startup_pulse_lb_h", 0.0))
         if self.steam_voltage >= 3.5:
             self.ever_fired = True
-            self.startup_screen_blocked_ticks = 0
             self.anti_cycle_run_ticks = getattr(self, "anti_cycle_run_ticks", 0) + 1
-            if self.anti_cycle_run_ticks == 60:
-                pulse = max(baseline, pulse - 0.25)
+            if self._is_settled_steaming_cruise():
+                pulse = baseline
         else:
             if was_firing:
-                self.startup_screen_blocked_ticks = 0
-                raw_rh = getattr(self, "raw_duct_rh", getattr(self, "duct_rh", 0.0))
+                raw_rh = getattr(self, "raw_duct_rh", math.nan)
+                if not math.isfinite(raw_rh):
+                    raw_rh = getattr(self, "duct_rh", math.nan)
                 early_wet_stop = getattr(self, "anti_cycle_braked", False) or (
                     getattr(self, "anti_cycle_run_ticks", 0) < 36
                     and math.isfinite(raw_rh)
                     and raw_rh >= 80.0
                 )
                 if early_wet_stop:
-                    pulse = min(5.25, pulse + 0.50)
-            elif getattr(self, "startup_screen_blocked", False) and (
+                    pulse = min(max_pulse, pulse + 0.35)
+            elif not getattr(self, "boil_achieved", False) and (
                 getattr(getattr(self, "recovery", None), "state", "NORMAL") == "NORMAL"
                 or getattr(getattr(self, "recovery", None), "remaining", 0.0) <= 0.0
             ):
-                # Break Catch-22 deadlock when adapted pulse blocks ignition at 0 V without firing:
-                # relax -0.25 lb/h toward baseline every 15 min (180 ticks) of continuous block
-                # (never during active RETRY_BACKOFF / DRYING / AIRFLOW_HOLD countdowns).
-                self.startup_screen_blocked_ticks = getattr(self, "startup_screen_blocked_ticks", 0) + 1
-                if self.startup_screen_blocked_ticks >= 180:
-                    pulse = max(baseline, pulse - 0.25)
-                    self.startup_screen_blocked_ticks = 0
-            else:
-                self.startup_screen_blocked_ticks = 0
+                # Cold canister has no residual hot-water startup slug -> reset to calibrated baseline.
+                pulse = baseline
             self.anti_cycle_run_ticks = 0
         self.startup_pulse_lb_h = pulse
 

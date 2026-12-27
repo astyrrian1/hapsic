@@ -265,7 +265,8 @@ def test_proactively_rescues_low_when_supply_cools_and_duct_rh_climbs(tmp_path):
     assert app.fan_optimizer_reason == "LOW_MIN_FIRE_RESCUE"
 
 
-def test_low_early_brake_enforces_60min_cooldown_before_retrying_low(tmp_path):
+def test_low_early_brake_uses_physics_capacity_guard_not_fixed_clock(tmp_path):
+    """LOW_EARLY_BRAKE latches failed capacity; clears on +0.30 lb/h gain or settled cruise (no fixed clock)."""
     app = make_app(tmp_path, states_override={"sensor.zehnder_comfoair_q_a4cb9c_fan_level": "Low"})
     app.supply_flow = 290.0
     app.supply_t = 66.0
@@ -273,25 +274,68 @@ def test_low_early_brake_enforces_60min_cooldown_before_retrying_low(tmp_path):
     app.duct_ema_t = 68.0
     _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
     app.anti_cycle_braked = True
+    app.steam_voltage = 0.0
+    app.boil_achieved = False
     app.tick_counter = 200
     app._run_fan_optimizer()
     assert [kw["option"] for svc, kw in app.calls if svc == "select/select_option"] == ["Medium"]
     assert app.fan_optimizer_reason == "LOW_EARLY_BRAKE"
+    assert app.fan_low_brake_cap_lb_h > 0.0
 
-    # 20 min later (240 ticks > 180 dwell, < 720 cooldown) on warm/dry air -> still held on Medium!
+    # Even 2 hours later at 0 V / unchanged capacity -> STILL held by LOW_BRAKE_GUARD (no blind timer expiry!).
     app.calls.clear()
     app.anti_cycle_braked = False
     app.states["sensor.zehnder_comfoair_q_a4cb9c_fan_level"] = "Medium"
     app.supply_flow = 355.0
-    app.tick_counter = 440
+    app.tick_counter = 1800
     app._run_fan_optimizer()
     assert not [kw for svc, kw in app.calls if svc == "select/select_option"]
-    assert app.fan_optimizer_reason == "LOW_BRAKE_COOLDOWN"
+    assert app.fan_optimizer_reason == "LOW_BRAKE_GUARD"
 
-    # At 60 min (920 ticks) -> Low downshift permitted again.
-    app.tick_counter = 920
+    # As soon as duct warms (gaining >=0.30 lb/h capacity), LOW_BRAKE_GUARD clears immediately -> Low allowed!
+    app.supply_t = 69.0
+    app.duct_ema_t = 71.0
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
     app._run_fan_optimizer()
     assert [kw["option"] for svc, kw in app.calls if svc == "select/select_option"] == ["Low"]
+    assert app.fan_low_brake_cap_lb_h < 0.0
+
+    # Warm-restart Tick 1 (duct_w == supply_w, no steam in duct yet) and refill freeze MUST NOT clear guard!
+    app.calls.clear()
+    app.states["sensor.zehnder_comfoair_q_a4cb9c_fan_level"] = "Medium"
+    app.supply_flow = 355.0
+    app.supply_t = 66.0
+    app.duct_ema_t = 68.0
+    _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
+    app.evaluate_optimal_fan_speed("Medium")
+    app.fan_low_brake_cap_lb_h = app.fan_low_cap_lb_h
+    app.boil_achieved = True
+    app.stasis_active = False
+    app.steam_voltage = 3.5
+    app.duct_rh = 50.0
+    app.raw_duct_rh = 50.0
+    app.duct_derivative = 0.0
+    app.duct_w = app.supply_w  # No steam arrived yet -> NOT settled_steaming_cruise!
+    app.tick_counter = 2200
+    app._run_fan_optimizer()
+    assert not [kw for svc, kw in app.calls if svc == "select/select_option"]
+    assert app.fan_optimizer_reason == "LOW_BRAKE_GUARD"
+
+    # Active refill freeze (even with duct_w > supply_w) MUST NOT clear LOW_BRAKE_GUARD!
+    app.duct_rh = 68.0
+    app.raw_duct_rh = 68.0
+    _, app.duct_w = app.calc_psychrometrics(68.0, 68.0)
+    app.refill_freeze_ticks = 5
+    app._run_fan_optimizer()
+    assert not [kw for svc, kw in app.calls if svc == "select/select_option"]
+    assert app.fan_optimizer_reason == "LOW_BRAKE_GUARD"
+
+    # Settled steaming cruise (refill clear, live steam >= 0.75*min_fire, <74% RH, |dDP/dt|<0.5) clears guard!
+    app.refill_freeze_ticks = 0
+    app.steam_voltage = 5.0
+    app._run_fan_optimizer()
+    assert [kw["option"] for svc, kw in app.calls if svc == "select/select_option"] == ["Low"]
+    assert app.fan_low_brake_cap_lb_h < 0.0
 
 
 def test_blocks_medium_to_low_on_high_rh_or_live_surge_at_min_fire(tmp_path):
@@ -343,10 +387,10 @@ def test_standby_tick_counter_reset_preserves_dwell_and_cooldown(tmp_path):
     app.supply_rh = 35.0
     app.duct_ema_t = 68.0
     _, app.supply_w = app.calc_psychrometrics(app.supply_t, app.supply_rh)
-    # Simulate 3 days of uptime (50,000 ticks), expired old lockout, recent switch 200 ticks ago
+    # Simulate 3 days of uptime (50,000 ticks), latched brake guard, recent switch 200 ticks ago
     app.tick_counter = 50000
     app.fan_optimizer_last_switch_ticks = 49800
-    app.fan_low_lockout_until_ticks = 20000  # already expired long ago!
+    app.fan_low_brake_cap_lb_h = 3.5
     app.fsm_state = "STANDBY"
     app.dt = 5.0
     app.room_dp = 45.0
@@ -354,10 +398,10 @@ def test_standby_tick_counter_reset_preserves_dwell_and_cooldown(tmp_path):
     app.evaluate_fsm()
     assert app.fsm_state == "ACTIVE_CRUISE"
     assert app.tick_counter == 1
-    assert app.fan_low_lockout_until_ticks == -1
+    assert app.fan_low_brake_cap_lb_h == -1.0
     assert app.tick_counter - app.fan_optimizer_last_switch_ticks == 200
 
-    # Must NOT be stuck in multi-day DWELL_HOLD or LOW_BRAKE_COOLDOWN!
+    # Must NOT be stuck in multi-day DWELL_HOLD or LOW_BRAKE_GUARD!
     app.calls.clear()
     app._run_fan_optimizer()
     assert [kw["option"] for svc, kw in app.calls if svc == "select/select_option"] == ["Low"]
@@ -446,10 +490,11 @@ def test_respects_external_high_and_purge_and_high_downshift_guards(tmp_path):
     assert not [kw for svc, kw in app.calls if svc == "select/select_option"]
     assert app.fan_optimizer_reason == "HOLD_HIGH_RH"
 
-    # 3. Owned High with Low on cooldown -> safely steps down to Medium (not Low) and caps voltage to 3.5V.
+    # 3. Owned High with Low brake guard active -> safely steps down to Medium (not Low) and caps voltage to 3.5V.
     app.duct_rh = 70.0
     app.steam_voltage = 8.0
-    app.fan_low_lockout_until_ticks = 900
+    app.boil_achieved = False
+    app.fan_low_brake_cap_lb_h = 10.0  # higher than current cap -> stays latched
     app._run_fan_optimizer()
     assert [kw["option"] for svc, kw in app.calls if svc == "select/select_option"] == ["Medium"]
     assert app.steam_voltage == pytest.approx(3.5)
@@ -646,10 +691,10 @@ def test_prevents_cold_duct_high_medium_ping_pong_and_med_startup_deadlock(tmp_p
     assert [kw["option"] for svc, kw in app_med.calls if svc == "select/select_option"] == ["High"]
     assert app_med.fan_optimizer_reason == "MED_MIN_FIRE_RESCUE"
 
-    # 2. MED_EARLY_BRAKE sets 60-min fan_medium_lockout_until_ticks so High holds MED_BRAKE_COOLDOWN
-    #    after 15-min dwell even if air warms up.
+    # 2. MED_EARLY_BRAKE latches failed Medium capacity (no fixed 60-min clock!):
+    #    holds High via MED_BRAKE_GUARD while unsettled/unchanged, clears immediately on +0.30 lb/h gain.
     app_brk = make_app(
-        tmp_path / "med_brake_cd",
+        tmp_path / "med_brake_guard",
         states_override={
             "input_text.hapsic_boiler_curve": curve,
             "sensor.zehnder_comfoair_q_a4cb9c_fan_level": "Medium",
@@ -660,24 +705,35 @@ def test_prevents_cold_duct_high_medium_ping_pong_and_med_startup_deadlock(tmp_p
     app_brk.supply_rh = 35.0
     app_brk.duct_ema_t = 68.0
     _, app_brk.supply_w = app_brk.calc_psychrometrics(app_brk.supply_t, app_brk.supply_rh)
+    app_brk.steam_voltage = 0.0
+    app_brk.boil_achieved = False
     app_brk.tick_counter = 200
     app_brk.anti_cycle_braked = True
     app_brk._run_fan_optimizer()
     assert [kw["option"] for svc, kw in app_brk.calls if svc == "select/select_option"] == ["High"]
-    assert app_brk.fan_medium_lockout_until_ticks == 920
+    assert app_brk.fan_medium_brake_cap_lb_h > 0.0
 
+    # Even 2 hours later on unchanged air at 0V -> STILL held by MED_BRAKE_GUARD!
     app_brk.calls.clear()
     app_brk.anti_cycle_braked = False
     app_brk.states["sensor.zehnder_comfoair_q_a4cb9c_fan_level"] = "High"
     app_brk.supply_flow = 547.0
-    app_brk.steam_voltage = 5.0
     app_brk.duct_rh = 65.0
-    app_brk.tick_counter = 400  # 16.7 min later (>15m dwell, <60m cooldown)
+    app_brk.tick_counter = 1800
     app_brk._run_fan_optimizer()
     assert not [kw for svc, kw in app_brk.calls if svc == "select/select_option"]
-    assert app_brk.fan_optimizer_reason == "MED_BRAKE_COOLDOWN"
+    assert app_brk.fan_optimizer_reason == "MED_BRAKE_GUARD"
 
-    # 3. Dec 27 04:21-06:45 deadlock: Medium(355) blocked by 5.25 lb/h startup plume at 58.3F ->
+    # Supply air warms (+4F at constant dew point -> >= +0.30 lb/h capacity gain) -> MED_BRAKE_GUARD clears immediately!
+    app_brk.supply_t = 70.0
+    app_brk.supply_rh = 30.0
+    app_brk.duct_ema_t = 72.0
+    _, app_brk.supply_w = app_brk.calc_psychrometrics(app_brk.supply_t, app_brk.supply_rh)
+    app_brk._run_fan_optimizer()
+    assert [kw["option"] for svc, kw in app_brk.calls if svc == "select/select_option"] == ["Low"]
+    assert app_brk.fan_medium_brake_cap_lb_h < 0.0
+
+    # 3. Dec 27 04:21-06:45 deadlock: Medium(355) blocked by adapted startup plume at 58.3F ->
     #    immediately escalates to High (MED_STARTUP_BLOCKED), and High holds HOLD_HIGH_FOR_START.
     app_blk = make_app(
         tmp_path / "med_startup_blk",
@@ -688,11 +744,11 @@ def test_prevents_cold_duct_high_medium_ping_pong_and_med_startup_deadlock(tmp_p
     )
     app_blk.supply_flow = 355.0
     app_blk.supply_t = 58.3
-    app_blk.supply_rh = 50.0
-    app_blk.duct_ema_t = 62.0  # warm enough that cap_med_78 > min_fire, isolating startup_screen_blocked
+    app_blk.supply_rh = 55.0
+    app_blk.duct_ema_t = 65.0  # warm enough that Medium wins MASS_BALANCE, isolating startup_screen_blocked
     _, app_blk.supply_w = app_blk.calc_psychrometrics(app_blk.supply_t, app_blk.supply_rh)
     app_blk.steam_voltage = 0.0
-    app_blk.startup_pulse_lb_h = 5.25
+    app_blk.startup_pulse_lb_h = 4.31
     app_blk.startup_screen_blocked = True
     app_blk.fan_optimizer_last_switch_ticks = 195
     app_blk.tick_counter = 200
@@ -709,10 +765,10 @@ def test_prevents_cold_duct_high_medium_ping_pong_and_med_startup_deadlock(tmp_p
     assert not [kw for svc, kw in app_blk.calls if svc == "select/select_option"]
     assert app_blk.fan_optimizer_reason == "HOLD_HIGH_FOR_START"
 
-    # 4. Catch-22 fallback when High is disabled (or also saturates): startup_pulse_lb_h relaxes
-    #    -0.25 lb/h every 180 continuous blocked ticks (15 min) toward baseline, never during <15m dwell.
+    # 4. Catch-22 fallback without fixed clocks: while hot (boil_achieved=True), adapted pulse holds;
+    #    once canister cools (boil_achieved=False) outside active recovery countdown, resets to calibrated baseline.
     app_fb = make_app(
-        tmp_path / "startup_decay",
+        tmp_path / "startup_cold_reset",
         states_override={"input_text.hapsic_boiler_curve": curve},
         args_override={"fan_high_enabled": False},
     )
@@ -722,33 +778,26 @@ def test_prevents_cold_duct_high_medium_ping_pong_and_med_startup_deadlock(tmp_p
     app_fb.duct_ema_t = 62.0
     _, app_fb.supply_w = app_fb.calc_psychrometrics(app_fb.supply_t, app_fb.supply_rh)
     app_fb.steam_voltage = 0.0
-    app_fb.startup_pulse_lb_h = 5.25
+    app_fb.boil_achieved = True
+    app_fb.startup_pulse_lb_h = 4.31
     app_fb.startup_screen_blocked = True
     app_fb._run_fan_optimizer()
     assert not [kw for svc, kw in app_fb.calls if svc == "select/select_option"]
-
-    for _ in range(179):
-        app_fb._update_anti_cycle_state(was_firing=False)
-    assert app_fb.startup_pulse_lb_h == pytest.approx(5.25)
     app_fb._update_anti_cycle_state(was_firing=False)
-    assert app_fb.startup_pulse_lb_h == pytest.approx(5.00)
-    assert app_fb.startup_screen_blocked_ticks == 0
+    assert app_fb.startup_pulse_lb_h == pytest.approx(4.31)
 
-    # 5. BLOCKING-3 regression: active RETRY_BACKOFF (remaining > 0) must NOT decay startup_pulse_lb_h.
+    # 5. Active RETRY_BACKOFF (remaining > 0) must NOT reset startup_pulse_lb_h even if boil_achieved=False.
+    app_fb.boil_achieved = False
     app_fb.recovery.state = "RETRY_BACKOFF"
     app_fb.recovery.remaining = 600.0
-    app_fb.startup_screen_blocked = True
-    for _ in range(200):
-        app_fb._update_anti_cycle_state(was_firing=False)
-    assert app_fb.startup_pulse_lb_h == pytest.approx(5.00)
-    assert app_fb.startup_screen_blocked_ticks == 0
+    app_fb._update_anti_cycle_state(was_firing=False)
+    assert app_fb.startup_pulse_lb_h == pytest.approx(4.31)
 
-    # Baseline floor: continuous blocked decay stops at baseline_startup_pulse() and resets when firing.
+    # Cold canister outside active recovery countdown -> resets cleanly to calibrated baseline (2.88 * 1.15 = 3.312).
     app_fb.recovery.state = "NORMAL"
     app_fb.recovery.remaining = 0.0
-    for _ in range(180 * 10):
-        app_fb._update_anti_cycle_state(was_firing=False)
-    assert app_fb.startup_pulse_lb_h == pytest.approx(app_fb.baseline_startup_pulse())
+    app_fb._update_anti_cycle_state(was_firing=False)
+    assert app_fb.startup_pulse_lb_h == pytest.approx(2.88 * 1.15)
 
     # 6. BLOCKING-2 regression: extreme cold/moist air (52F / 70% RH) where High ALSO chokes & saturates
     #    must NOT escalate Medium -> High.
@@ -841,26 +890,33 @@ def test_prevents_cold_duct_high_medium_ping_pong_and_med_startup_deadlock(tmp_p
     app_ll._run_fan_optimizer()
     assert [kw["option"] for svc, kw in app_ll.calls if svc == "select/select_option"] == ["Medium"]
 
-    # 10. MED_BRAKE_COOLDOWN expires after 720 ticks and rebases cleanly across STANDBY -> ACTIVE_CRUISE.
-    app_brk.tick_counter = 920
-    app_brk._run_fan_optimizer()
-    assert [kw["option"] for svc, kw in app_brk.calls if svc == "select/select_option"] == ["Low"]
-
-    app_rb = make_app(tmp_path / "rebase_med_cd")
+    # 10. STANDBY -> ACTIVE_CRUISE, FAULT, and DISABLED clear brake guards cleanly.
+    app_rb = make_app(tmp_path / "rebase_med_guard")
     app_rb.dt = 5.0
     app_rb.fsm_state = "STANDBY"
     app_rb.room_dp = 45.0
     app_rb.target_room_dp = 50.0
     app_rb.effective_target_dp = 50.0
     app_rb.tick_counter = 500
-    app_rb.fan_medium_lockout_until_ticks = 900
+    app_rb.fan_medium_brake_cap_lb_h = 3.1
     app_rb.startup_screen_blocked = True
-    app_rb.startup_screen_blocked_ticks = 120
     app_rb.evaluate_fsm()
     assert app_rb.fsm_state == "ACTIVE_CRUISE"
-    assert app_rb.fan_medium_lockout_until_ticks == 401
+    assert app_rb.fan_medium_brake_cap_lb_h == -1.0
     assert app_rb.startup_screen_blocked is False
-    assert app_rb.startup_screen_blocked_ticks == 0
+
+    app_rb.fan_low_brake_cap_lb_h = 3.0
+    app_rb.fan_medium_brake_cap_lb_h = 3.5
+    app_rb.fan_optimizer_enabled = False
+    app_rb._run_fan_optimizer()
+    assert app_rb.fan_low_brake_cap_lb_h == -1.0
+    assert app_rb.fan_medium_brake_cap_lb_h == -1.0
+
+    app_rb.fan_low_brake_cap_lb_h = 3.0
+    app_rb.fan_medium_brake_cap_lb_h = 3.5
+    app_rb.trigger_fault("Sensor Fault")
+    assert app_rb.fan_low_brake_cap_lb_h == -1.0
+    assert app_rb.fan_medium_brake_cap_lb_h == -1.0
 
 
 def test_python_and_native_cpp_fan_optimizer_parity(tmp_path):

@@ -574,6 +574,12 @@ int main(int argc, char **argv) {
     ccold.set_target_dew_point_sensor(&c_tgt);
     ccold.set_max_capacity_sensor(&c_cap);
     ccold.setup();
+    ccold.boiler_curve_[0] = 2.88f;
+    ccold.boiler_curve_[1] = 3.42f;
+    ccold.boiler_curve_[2] = 4.45f;
+    ccold.boiler_curve_[3] = 4.66f;
+    for (int i = 0; i < 4; ++i)
+      ccold.boiler_curve_counts_[i] = 1000;
     c_sf.state = 290.0f;
     c_ef.state = 290.0f;
     c_bp.state = 0.0f;
