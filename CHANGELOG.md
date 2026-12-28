@@ -3,6 +3,13 @@
 All notable changes to the HAPSIC Controller are documented here.
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## [v2.20.3] — 2026-12-27
+
+### Add 60 s Shelly hardware watchdog keepalive & on-device Shelly Gen3 failsafe script
+
+- **Shelly native `auto_off` watchdog keepalive (`HapsicController._write_output`, `SHELLY_WATCHDOG_REFRESH_SECONDS = 60.0`):** Periodically re-dispatches `light/turn_on` at the active brightness every 60 seconds during steady-state cruise (in addition to brightness changes, `off` recovery, and recovery from transient Shelly offline blips), resetting the Shelly Dimmer 0/1-10V PM Gen3's native hardware `auto_off` timer (`auto_off_delay: 300 s`). If AppDaemon stalls, crashes, blocks on a down plugin, or HA/Wi-Fi drops, the Shelly autonomously cuts the 0–10 V steam output to `0 V` on-device instead of staying stuck open-loop. Preserves `output_commands.uncertain` interlocks, resets refresh state on OFF, and retries on the next tick if a refresh call fails.
+- **On-device Shelly Gen3 failsafe script (`scripts/shelly_failsafe.js`):** Autonomous local mJS/Espruino safety script for the Shelly Dimmer 0/1-10V PM Gen3 that polls the locally wired Add-On duct RH probe (`input:100`, validating finite `[0, 100]` readings and empty `errors`) every 5 s and cuts `light:0` to `0 V` if duct RH sustains `>= 86.0%` for 30 s (or `>= 88.0%` for 10 s), strictly above HAPSIC's `85.75%` EMA zero-volt ceiling (and aligned with HAPSIC's `88.0%` raw high-limit) so normal `3.5 V` min-fire operation is untouched while preventing condensation even if HAPSIC and HA are completely offline. Holds latched until duct RH clears below `84.0%` (with deadband decay) so transient RPC failures or stale commands re-cut in 5 s.
+
 ## [v2.20.2] — 2026-12-27
 
 ### Remove fixed brake-cooldown & startup-pulse decay clocks and calibrate startup plume to learned min-fire (Python + ESPHome parity)

@@ -1560,6 +1560,7 @@ class HapsicController(hass.Hass):
     HAPSIC_DUCT_TEMP_ENTITY = "sensor.hapsic_cleansed_post_steam_temp"
     HAPSIC_DUCT_RH_ENTITY = "sensor.hapsic_cleansed_post_steam_rh"
     SHELLY_OFFLINE_FAULT_SECONDS = 60.0
+    SHELLY_WATCHDOG_REFRESH_SECONDS = 60.0
     SENSOR_LOSS_GRACE_SECONDS = 60.0
     ADAPTIVE_LEAKAGE_DEFAULT_CFM = 30.0
     ADAPTIVE_LEAKAGE_MIN_M3H = 20.0
@@ -2345,6 +2346,7 @@ class HapsicController(hass.Hass):
         self.turbo_wait_ticks = 0
         self.tick_counter = 0
         self.last_brightness = -1
+        self.last_output_dispatch_mono = None
         self.turbo_lockout_ticks = 0
         self.fault_clear_ticks = 0
         self.fault_reason = "NONE"
@@ -2541,6 +2543,7 @@ class HapsicController(hass.Hass):
             return False
         self._off_dispatch_failed = False
         self.last_brightness = 0
+        self.last_output_dispatch_mono = None
         return True
 
     def park_ventilation(self):
@@ -2706,6 +2709,9 @@ class HapsicController(hass.Hass):
         offline = {**control_offline, **duct_rh_offline}
 
         if not offline:
+            if self.shelly_offline_since != 0:
+                # Force an immediate watchdog keepalive after recovering from a transient blip.
+                self.last_output_dispatch_mono = None
             self.shelly_offline_since = 0
             self.pending_fault_reason = None
             return True
@@ -4806,12 +4812,19 @@ class HapsicController(hass.Hass):
         brightness = int((physical_volts / 10.0) * 255)
         brightness = max(0, min(255, brightness))
 
-        # Closed-loop override logic
+        # Closed-loop override logic + periodic Shelly hardware auto_off keepalive
         ha_state = self.get_state(self.SHELLY_LIGHT_ENTITY)
+        now_mono = time.monotonic()
+        last_dispatch = getattr(self, "last_output_dispatch_mono", None)
+        watchdog_refresh_due = (
+            last_dispatch is None
+            or (now_mono - last_dispatch) >= self.SHELLY_WATCHDOG_REFRESH_SECONDS
+        )
 
-        if brightness != self.last_brightness or ha_state == "off":
+        if brightness != self.last_brightness or ha_state == "off" or watchdog_refresh_due:
             self.dispatch_output(brightness)
             self.last_brightness = brightness
+            self.last_output_dispatch_mono = now_mono
 
     # =========================================================================
     # 8 & 9. DIAGNOSTICS & TELEMETRY
